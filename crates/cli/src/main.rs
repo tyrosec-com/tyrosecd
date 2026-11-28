@@ -6,6 +6,12 @@
 mod actions;
 mod credaccess;
 mod decoy;
+mod execguard;
+mod commands;
+mod isolate;
+mod keepout;
+mod procs;
+mod sshapproval;
 mod harden;
 mod monitor;
 mod yara_rules;
@@ -191,6 +197,36 @@ enum Cmd {
     Actions {
         #[command(subcommand)]
         action: ActionsCmd,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: String,
+    },
+    /// Safe mode: switch off every active rule (execution guard, held processes, isolation, IP blocks, SSH
+    /// approval) – e.g. from the hoster's console when the central server is unreachable. Stays on until `off`.
+    SafeMode {
+        /// on | off | status
+        action: String,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: String,
+    },
+    /// Called by PAM (pam_exec, account phase) for SSH logins when SSH approval is enabled: asks the agent
+    PamCheck {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: String,
+    },
+    /// Overview of every command an admin types on the server, each with how to undo it
+    Commands,
+    /// SSH approval by phone: enable | disable | status | allow-user/remove-user <name> | allow-net/remove-net <net>
+    SshApproval {
+        action: String,
+        value: Option<String>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: String,
+    },
+    /// Phones for SSH approval: list | add <code> | remove <code>
+    Devices {
+        #[arg(default_value = "list")]
+        action: String,
+        code: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: String,
     },
@@ -447,6 +483,49 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::PamCheck { config } => {
+            let dd = AgentConfig::load(&config).map(|c| c.data_dir).unwrap_or_else(|_| "/var/lib/tyrosecd".into());
+            std::process::exit(sshapproval::pam_check(&dd));
+        }
+        Cmd::Commands => {
+            print!("{}", commands::OVERVIEW);
+            Ok(())
+        }
+        Cmd::SshApproval { action, value, config } => {
+            let dd = AgentConfig::load(&config).map(|c| c.data_dir).unwrap_or_else(|_| "/var/lib/tyrosecd".into());
+            sshapproval::cli(&dd, &action, value.as_deref())
+        }
+        Cmd::Devices { action, code, config } => {
+            let dd = AgentConfig::load(&config).map(|c| c.data_dir).unwrap_or_else(|_| "/var/lib/tyrosecd".into());
+            sshapproval::devices(&dd, &action, code.as_deref())
+        }
+        Cmd::SafeMode { action, config } => {
+            let dd = AgentConfig::load(&config).map(|c| c.data_dir).unwrap_or_else(|_| "/var/lib/tyrosecd".into());
+            let flag = tyrosd_core::safemode::flag_path(&dd);
+            match action.as_str() {
+                "on" => {
+                    std::fs::write(&flag, b"switched on locally\n").with_context(|| flag.clone())?;
+                    log("Safe mode ON – the agent switches off every active rule within 5 seconds and keeps them off until `tyrosecd safe-mode off`");
+                }
+                "off" => {
+                    match std::fs::remove_file(&flag) {
+                        Ok(()) => log("Safe mode switched off locally – rules apply again as soon as the central server answers"),
+                        Err(_) => log("Safe mode was not switched on locally"),
+                    }
+                }
+                "status" => {
+                    let local = std::path::Path::new(&flag).exists();
+                    log(format!("Local switch: {}", if local { "ON" } else { "off" }));
+                    if let Ok(t) = std::fs::read_to_string(format!("{dd}/safe-mode.log")) {
+                        for l in t.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev() {
+                            log(format!("  {l}"));
+                        }
+                    }
+                }
+                other => bail!("unknown: {other} (on | off | status)"),
+            }
+            Ok(())
+        }
         Cmd::Actions { action, config } => {
             let mut cfg = AgentConfig::load(&config)?;
             let pick = |k: Vec<String>| -> Result<Vec<String>> {
@@ -492,6 +571,22 @@ fn main() -> Result<()> {
                     let k = if kinds.is_empty() { actions::KINDS.iter().map(|s| s.to_string()).collect() } else { pick(kinds)? };
                     cfg.actions.retain(|a| !k.contains(a));
                     cfg.save(&config)?;
+                    // lift what is still active of the switched-off kinds (test report F14: blocks, isolation and holds
+                    // used to stay – and without the key the control center could not lift an isolation any more)
+                    let dd = cfg.data_dir.clone();
+                    if k.iter().any(|x| x == "block_ip") {
+                        let n = actions::lift_blocks(&dd);
+                        if n > 0 {
+                            log(format!("{n} IP block(s) lifted"));
+                        }
+                    }
+                    if k.iter().any(|x| x == "isolate") && std::path::Path::new(&format!("{dd}/isolation.json")).exists() {
+                        let _ = isolate::unisolate(&dd);
+                        log("Isolation lifted");
+                    }
+                    if k.iter().any(|x| x == "procs") {
+                        procs::on_safe_mode(&dd, true); // continues every held process
+                    }
                     dropin(&cfg, true)?;
                 }
                 ActionsCmd::Status => {}
@@ -757,6 +852,8 @@ fn run_agent(config: &str) -> Result<()> {
     }
     let state = State::open(&cfg.state_path(), 16, cfg.cache_mb * 1024 * 1024).context("state file")?;
     let first_run = !state.is_complete();
+    // Safe mode (plan "active defence"): central server silent for safe_after_min or local switch → every active rule off
+    tyrosd_core::safemode::init(&cfg.data_dir, Duration::from_secs(cfg.safe_after_min.clamp(5, 60) * 60));
     let spool = Arc::new(Spool::open_limited(&cfg.spool_path(), cfg.spool_mb * 1024 * 1024, cfg.spool_max_mb.max(1) * 1024 * 1024).context("Spool")?);
     let _ = monitor::REPORT_SPOOL.set(spool.clone());
     // newly created PHP files (for the access-log analysis: "new file is being requested")
@@ -818,8 +915,60 @@ fn run_agent(config: &str) -> Result<()> {
                 }
             });
         }
+        // SSH approval (0.9.0): local socket for pam-check; requests go to the central server via the spool
+        {
+            let sp = spool.clone();
+            if let Err(e) = sshapproval::serve(&cfg.data_dir, &cfg.host_id, move |a| {
+                let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::SshApproval(a));
+            }) {
+                log(format!("SSH approval socket not available: {e:#}"));
+            }
+        }
+        // Fast channel (0.8.0): the central server answers /v1/wait as soon as something is waiting → heartbeat now
+        {
+            let (wc, ws) = (Client::new(&cfg, true)?, stop.clone());
+            std::thread::Builder::new().name("wait".into()).spawn(move || sender::wait_loop(wc, ws))?;
+        }
         // Actions: restore blocks after a restart; permissions are re-read on every heartbeat
-        actions::maintain_blocks(&cfg.data_dir, true);
+        // only while the key is still on (test report F14: a switched-off kind must not come back after a restart)
+        if cfg.actions.iter().any(|a| a == "block_ip") {
+            actions::maintain_blocks(&cfg.data_dir, true);
+        } else {
+            actions::lift_blocks(&cfg.data_dir);
+        }
+        // Safe mode: lift / restore the active rules on every change, report the change (delivered once the central
+        // server is reachable again – the spool keeps it)
+        {
+            let dd = cfg.data_dir.clone();
+            {
+                let mut h = actions::SAFE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+                h.push(procs::on_safe_mode);
+                h.push(isolate::on_safe_mode);
+            }
+            if cfg.actions.iter().any(|a| a == "isolate") {
+                isolate::restore_after_start(&cfg.data_dir);
+            } else {
+                let _ = isolate::unisolate(&cfg.data_dir);
+            }
+            let sp_iso = spool.clone();
+            isolate::start_watch(&cfg.data_dir, move |d| {
+                let _ = sp_iso.push(tyrosd_core::now_ns(), pb::envelope::Body::Detection(d));
+            });
+            tyrosd_core::safemode::on_change(move |on| actions::on_safe_mode(&dd, on));
+            let sp = spool.clone();
+            tyrosd_core::safemode::watch(&STOP, move |on, why| {
+                log(format!("Safe mode {} ({why})", if on { "ON – every active rule switched off" } else { "OFF – rules apply again" }));
+                let d = pb::Detection {
+                    rule: if on { "safe_mode_on" } else { "safe_mode_off" }.into(),
+                    severity: if on { "high" } else { "info" }.into(),
+                    title: if on { format!("Safe mode on: every active rule switched off ({why})") } else { format!("Safe mode off: rules apply again ({why})") },
+                    detail: format!("{}\nLocal switch: sudo tyrosecd safe-mode on|off|status", if on { "Execution guard, held processes, isolation, IP blocks and SSH approval are off while safe mode is on." } else { "Execution guard, held processes, isolation, IP blocks and SSH approval are active again." }),
+                    key: format!("safe_mode|{}", tyrosd_core::now_ns() / 1_000_000_000),
+                    ..Default::default()
+                };
+                let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Detection(d));
+            });
+        }
         let (cfg_path, act_spool, act_dir, act_state) = (config.to_string(), spool.clone(), cfg.data_dir.clone(), state.clone());
         let central = cfg.server.trim_start_matches("https://").split(['/', ':']).next().unwrap_or("").to_string();
         let cfg_path2 = cfg_path.clone();
@@ -829,6 +978,15 @@ fn run_agent(config: &str) -> Result<()> {
                 let enabled = move || actions::enabled(&cfg_path2);
                 sender::heartbeat_loop(client, sp, be, st, Duration::from_secs(20), enabled, move |ack| {
                     actions::maintain_blocks(&act_dir, false);
+                    // central policy (0.8.0): only applies together with the local key of each measure
+                    {
+                        let pol: serde_json::Value = serde_json::from_str(&ack.policy).unwrap_or_default();
+                        let local = actions::enabled(&cfg_path);
+                        execguard::apply_policy(pol["exec_guard"].as_str().unwrap_or("shadow"), local.iter().any(|k| k == "exec_guard"));
+                        // SSH approval (0.9.0): offered phones, exceptions, signed decisions
+                        sshapproval::on_ack(&act_dir, &ack.devices, &pol);
+                        sshapproval::on_replies(&act_dir, &ack.approvals);
+                    }
                     if !ack.actions.is_empty() {
                         let (list, allowed) = (ack.actions.clone(), actions::enabled(&cfg_path));
                         let (sp2, dir2, central2, st2) = (act_spool.clone(), act_dir.clone(), central.clone(), act_state.clone());
@@ -1009,6 +1167,24 @@ fn run_agent(config: &str) -> Result<()> {
         match r {
             Ok(n) => log(format!("Credential files: {n} watched")),
             Err(e) => log(format!("Credential file watch not available: {e}")),
+        }
+    }
+    // M1 – execution guard: no program start from temporary/upload folders (trial mode until enforced centrally + locally)
+    {
+        let sp = spool.clone();
+        let roots = std::sync::Mutex::new((std::time::Instant::now() - Duration::from_secs(3600), Vec::<String>::new()));
+        let webroots = move || {
+            let mut r = roots.lock().unwrap_or_else(|e| e.into_inner());
+            if r.0.elapsed() > Duration::from_secs(300) {
+                *r = (std::time::Instant::now(), decoy::webroots());
+            }
+            r.1.clone()
+        };
+        match execguard::start(webroots, move |d| {
+            let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Detection(d));
+        }) {
+            Ok(()) => log("Execution guard: temporary and upload folders watched (trial mode unless enforced)"),
+            Err(e) => log(format!("Execution guard not available: {e}")),
         }
     }
     // Access logs (nginx/Apache): webshell requests, sensitive files, WordPress logins

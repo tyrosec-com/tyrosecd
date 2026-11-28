@@ -71,6 +71,7 @@ impl Sender {
                     self.stats.sent_items.fetch_add(items.len() as u64, Ordering::Relaxed);
                     self.stats.sent_bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
                     self.stats.last_ok_ns.store(tyrosd_core::now_ns() as u64, Ordering::Relaxed);
+                    tyrosd_core::safemode::central_ok();
                     if let Err(e) = self.spool.ack(ack.acked_seq) {
                         log(format!("Spool ack: {e:#}"));
                     }
@@ -122,6 +123,29 @@ fn rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
+/// Set by the fast channel: the next heartbeat is sent right away (actions, approvals waiting)
+pub static WAKE: AtomicBool = AtomicBool::new(false);
+
+/// Fast channel (since 0.8.0): `POST /v1/wait` is held open by the central server for up to 25 s and answered with
+/// 200 as soon as something is waiting for this server – then the heartbeat fetches it immediately. Falls back to
+/// the plain heartbeat (every 20 s) if the central server does not know the endpoint yet.
+pub fn wait_loop(client: Client, stop: Arc<AtomicBool>) {
+    let mut unsupported_until: Option<Instant> = None;
+    while !stop.load(Ordering::Relaxed) {
+        if unsupported_until.is_some_and(|t| Instant::now() < t) {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        match client.post_status("/v1/wait", &[]) {
+            Ok(200) => WAKE.store(true, Ordering::Relaxed),
+            Ok(204) => {}
+            // older central server: ask again in an hour
+            Ok(404) | Ok(405) => unsupported_until = Some(Instant::now() + Duration::from_secs(3600)),
+            _ => std::thread::sleep(Duration::from_secs(5)),
+        }
+    }
+}
+
 /// Heartbeat every `interval` seconds (not via the spool: "alive now").
 pub fn heartbeat_loop(
     client: Client,
@@ -159,11 +183,16 @@ pub fn heartbeat_loop(
             };
             if let Ok(r) = client.post("/v1/heartbeat", &hb.encode_to_vec(), false) {
                 if let Ok(ack) = pb::HeartbeatAck::decode(r.as_slice()) {
+                    tyrosd_core::safemode::central_ok();
                     on_ack(&ack);
                 }
             }
             next = Instant::now() + interval;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        if WAKE.swap(false, Ordering::Relaxed) {
+            next = Instant::now();
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }

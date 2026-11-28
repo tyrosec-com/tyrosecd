@@ -19,6 +19,7 @@ use tyrosd_core::procinfo::{self, ProcInfo};
 use tyrosd_core::{Backend, Op, RawEvent};
 
 pub mod decoy;
+pub mod execguard;
 pub mod exec;
 
 // --- Constants from <linux/fanotify.h> ---

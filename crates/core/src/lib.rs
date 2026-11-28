@@ -20,6 +20,7 @@ pub mod proctable;
 pub mod processor;
 pub mod redact;
 pub mod rootfs;
+pub mod safemode;
 pub mod sink;
 
 pub use event::{Backend, Event, Op, RawEvent};

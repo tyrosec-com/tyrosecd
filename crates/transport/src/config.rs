@@ -48,6 +48,10 @@ pub struct AgentConfig {
     /// beaconing sample: record new outgoing connections every 30 s (since 0.5.2, read-only)
     #[serde(default = "default_true")]
     pub beaconing: bool,
+    /// safe mode: minutes without an answer from the central server until every active rule (execution guard,
+    /// held processes, isolation, IP blocks, SSH approval) is switched off (5–60, default 10)
+    #[serde(default = "default_safe_after")]
+    pub safe_after_min: u64,
     /// fixed update source (otherwise the one reported by the central server)
     #[serde(default)]
     pub update_base: Option<String>,
@@ -74,6 +78,10 @@ fn default_update_sources() -> Vec<String> {
 
 fn default_inventory_interval() -> u64 {
     600
+}
+
+fn default_safe_after() -> u64 {
+    10
 }
 
 fn default_true() -> bool {

@@ -19,6 +19,7 @@ else requires written consent ([LICENSE](LICENSE)).
 | Network | Open ports, outbound connections, regular contacts (beaconing); domain names for them from DNS responses |
 | Inventory | Packages and versions (for vulnerabilities), services, containers, websites, TLS certificates, metrics (CPU, RAM, disk) |
 | Checks | Compromise check: modified system binaries, suspicious autostart entries, permissions, malware rules (YARA) |
+| Active measures (each off until enabled locally) | IP blocks (own nftables table, with expiry), quarantine and restore of files, one-click hardening with verification and undo, execution guard for temporary and upload folders, freezing/killing a process, network isolation with automatic expiry, SSH login approval by phone – see [Commands on the server](#commands-on-the-server) |
 
 ## What it sends – and where
 
@@ -39,10 +40,38 @@ system calls – each with its justification in [install/install.sh](install/ins
 
 ## What it does not do
 
-- **It does not intervene** unless you explicitly allow it: blocking, quarantine or restore only work after you enable
-  them on the server itself with `sudo tyrosecd actions enable …` (`crates/cli/src/actions.rs`). Without this
-  approval the service lacks the necessary write permissions.
+- **It does not intervene** unless you explicitly allow it: blocking, quarantine, restore, hardening, the execution
+  guard, freezing processes and network isolation only work after you enable them on the server itself with
+  `sudo tyrosecd actions enable …` (`crates/cli/src/actions.rs`). Without this approval the service lacks the
+  necessary permissions. Lockout protection: logged-in SSH sessions, recent successful logins, DNS resolvers and the
+  control center are never blocked; if the control center is unreachable for 10 minutes, every active rule switches off.
 - It opens no ports and accepts no commands from the internet; it only connects out to the central service.
+
+## Commands on the server
+
+Everything that changes the server is switched on locally by root – never by the control center – and every step
+can be undone. `sudo tyrosecd commands` prints this overview on the server.
+
+| Area | Command | Undo |
+|---|---|---|
+| Setup | `tyrosecd enroll --token-file FILE` | `install.sh --uninstall [--purge]` |
+| Update | `tyrosecd update [--check]` | – (a failed update rolls back by itself) |
+| Diagnostics (read only) | `tyrosecd check`, `inventory`, `probe`, `actions status`, `ssh-approval status`, `devices list`, `safe-mode status` | – |
+| Deploy window | `tyrosecd deploy start [--minutes N] [--path P]` | `tyrosecd deploy end` (or after N minutes, default 30) |
+| Actions: restore, quarantine, IP blocks, decoys | `tyrosecd actions enable` | `tyrosecd actions disable KIND` (without KIND: all) |
+| Actions: hardening | `tyrosecd actions enable harden` | `tyrosecd actions disable harden` |
+| Actions: execution guard | `tyrosecd actions enable exec_guard` | `tyrosecd actions disable exec_guard` |
+| Actions: freeze/kill processes | `tyrosecd actions enable procs` | `tyrosecd actions disable procs` (held processes continue) |
+| Actions: network isolation | `tyrosecd actions enable isolate` | `tyrosecd actions disable isolate` (an active isolation is lifted) |
+| Extra folder for restoring | `tyrosecd actions enable restore --path DIR` | `tyrosecd actions disable restore` |
+| Phone for SSH approval | `tyrosecd devices add CODE` | `tyrosecd devices remove CODE` |
+| SSH login approval | `tyrosecd ssh-approval enable` (undone after 5 min without an approved test login) | `tyrosecd ssh-approval disable` |
+| Exception: user | `tyrosecd ssh-approval allow-user NAME` | `tyrosecd ssh-approval remove-user NAME` |
+| Exception: address/network | `tyrosecd ssh-approval allow-net NET` | `tyrosecd ssh-approval remove-net NET` |
+| Emergency: all active rules off | `tyrosecd safe-mode on` | `tyrosecd safe-mode off` |
+
+Disabling an action kind also lifts what is still active of it (IP blocks, isolation, held processes). Safe mode
+switches on by itself when the control center is unreachable for 10 minutes, and off again when it answers.
 
 ## Automated rollout
 

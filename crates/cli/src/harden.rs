@@ -251,6 +251,9 @@ pub fn apply(a: &pb::Action, data_dir: &str, webroots: &[String]) -> Result<Stri
     let uploads = Path::new(&resolved).parent().map(|d| d.to_path_buf());
     let img = if recipe == "wp_uploads_noexec" { home.as_deref().and_then(|h| uploads.as_deref().and_then(|u| sample_upload(u, h))) } else { None };
     let before_img = img.as_deref().and_then(http_status);
+    // effect check without creating a file: a PHP name in uploads that does not exist – after the change Apache must answer 403
+    // (nginx in front or only a second Apache elsewhere → .htaccess is ignored → 404 stays → undo, no false sense of safety)
+    let probe = if recipe == "wp_uploads_noexec" { home.as_deref().map(|h| format!("{h}wp-content/uploads/tyrosec-check-{}.php", &sha(format!("{}{}", a.id, tyrosd_core::now_ns()).as_bytes())[..12])) } else { None };
     if recipe == "wp_uploads_noexec" && before_home.is_none() {
         return Err("The website could not be reached for the check before the change – not changed (without a check there is no automatic rollback)".into());
     }
@@ -288,6 +291,15 @@ pub fn apply(a: &pb::Action, data_dir: &str, webroots: &[String]) -> Result<Stri
         match http_status(url) {
             Some(200) => checked.push("uploaded images still load"),
             s => problems.push(format!("uploaded image answers {} instead of 200", s.map(|x| x.to_string()).unwrap_or_else(|| "nothing".into()))),
+        }
+    }
+    if let Some(url) = probe.as_deref() {
+        match http_status(url) {
+            Some(403) => checked.push("PHP in uploads blocked (403)"),
+            s => problems.push(format!(
+                "PHP in uploads is still not blocked (test address answers {}) – the website is apparently not served by Apache/LiteSpeed or .htaccess is ignored (AllowOverride)",
+                s.map(|x| x.to_string()).unwrap_or_else(|| "nothing".into())
+            )),
         }
     }
     if checked.is_empty() && problems.is_empty() {

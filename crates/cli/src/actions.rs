@@ -24,9 +24,9 @@ use sha2::{Digest, Sha256};
 use tyrosd_core::state::{ActionRun, State};
 use tyrosd_proto as pb;
 
-pub const KINDS: [&str; 5] = ["restore", "quarantine", "block_ip", "decoy", "harden"];
-/// Enabled by `tyrosecd actions enable` without a list – hardening changes configuration files and must be named
-/// explicitly (`tyrosecd actions enable harden`)
+pub const KINDS: [&str; 8] = ["restore", "quarantine", "block_ip", "decoy", "harden", "exec_guard", "procs", "isolate"];
+/// Enabled by `tyrosecd actions enable` without a list – hardening, the execution guard, holding processes and
+/// isolation intervene deeply and must be named explicitly (`tyrosecd actions enable harden exec_guard procs isolate`)
 pub const DEFAULT_KINDS: [&str; 4] = ["restore", "quarantine", "block_ip", "decoy"];
 const MAX_RESTORE: usize = 32 << 20;
 /// largest file that is copied into quarantine
@@ -88,11 +88,15 @@ pub fn dropin_content(kinds: &[String], paths: &[String]) -> Result<Option<Strin
     let decoy = kinds.iter().any(|k| k == "decoy");
     // Hardening: changes wp-config.php / .htaccess inside the webroots – same write permission (webroots only)
     let harden = kinds.iter().any(|k| k == "harden");
-    if !restore && !quarantine && !decoy && !harden {
+    // Holding processes: other users' processes (www-data, a webshell) need CAP_KILL – the unit itself does not grant
+    // it (test report F9)
+    let procs = kinds.iter().any(|k| k == "procs");
+    if !restore && !quarantine && !decoy && !harden && !procs {
         return Ok(None);
     }
+    let files = restore || quarantine || decoy || harden;
     let mut rw: Vec<String> = Vec::new();
-    for p in paths {
+    for p in paths.iter().filter(|_| files) {
         let p = p.trim_end_matches('/');
         if !dropin_path_ok(p) {
             return Err(format!("Folder {p} cannot be allowed (system area or invalid path)"));
@@ -117,7 +121,12 @@ pub fn dropin_content(kinds: &[String], paths: &[String]) -> Result<Option<Strin
         s.push('\n');
     }
     // multiple CapabilityBoundingSet lines are merged by systemd (OR)
-    s.push_str("CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER\n");
+    if files {
+        s.push_str("CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER\n");
+    }
+    if procs {
+        s.push_str("# procs: freeze/continue/kill processes of other users (only on an action from the control center)\nCapabilityBoundingSet=CAP_KILL\n");
+    }
     Ok(Some(s))
 }
 
@@ -158,6 +167,7 @@ pub fn write_dropin(dropin: &str, kinds: &[String], paths: &[String], restart: b
         }
     }
     Ok(match (&content, changed) {
+        (Some(_), true) if !restart => format!("Write permission for actions set up: {dropin} – takes effect after: systemctl restart tyrosecd"),
         (Some(_), true) => format!("Write permission for actions set up: {dropin}"),
         (Some(_), false) => format!("Write permission for actions unchanged: {dropin}"),
         (None, true) => format!("Write permission for actions removed: {dropin}"),
@@ -363,6 +373,8 @@ fn needed(kind: &str) -> &str {
         "unblock_ip" => "block_ip",
         "decoy_place" | "decoy_remove" => "decoy",
         "harden_apply" | "harden_undo" => "harden",
+        "proc_hold" | "proc_release" | "proc_kill" => "procs",
+        "isolate" | "unisolate" => "isolate",
         k => k,
     }
 }
@@ -371,6 +383,9 @@ pub fn execute(a: &pb::Action, allowed: &[String], data_dir: &str, central_host:
     let need = needed(&a.kind);
     if !allowed.iter().any(|x| x == need) {
         return (false, format!("Action “{need}” is not enabled on this server (sudo tyrosecd actions enable)"));
+    }
+    if intervenes(&a.kind) && tyrosd_core::safemode::active() {
+        return (false, "Safe mode is on (central server was unreachable or switched on locally) – no interventions until it is off".into());
     }
     let r = match a.kind.as_str() {
         "restore" => restore(a, state),
@@ -381,6 +396,11 @@ pub fn execute(a: &pb::Action, allowed: &[String], data_dir: &str, central_host:
         "decoy_remove" => crate::decoy::remove(a, data_dir),
         "harden_apply" => crate::harden::apply(a, data_dir, &crate::decoy::webroots()),
         "harden_undo" => crate::harden::undo(a, data_dir),
+        "proc_hold" => crate::procs::hold(a, data_dir),
+        "proc_release" => crate::procs::release(a, data_dir),
+        "proc_kill" => crate::procs::kill(a, data_dir),
+        "isolate" => crate::isolate::isolate(a, data_dir, central_host),
+        "unisolate" => crate::isolate::unisolate(data_dir),
         k => Err(format!("unknown action {k}")),
     };
     match r {
@@ -695,12 +715,20 @@ fn remove_block(ip: &IpAddr) {
 fn block_ip(ip: &str, secs: u32, data_dir: &str, central_host: &str) -> Result<String, String> {
     let addr = canonical(ip.trim().parse().map_err(|_| "not a valid IP address".to_string())?);
     blockable(&addr, central_host)?;
+    if let Some(why) = crate::keepout::reason(&addr, data_dir) {
+        return Err(why.into());
+    }
     let _g = BLOCKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let how = apply_block(&addr, secs)?;
     let mut b: Vec<Block> = load_blocks(data_dir).into_iter().filter(|x| x.ip != addr.to_string()).collect();
     b.push(Block { ip: addr.to_string(), until: if secs > 0 { now_s() + secs as i64 } else { 0 } });
     save_blocks(data_dir, &b);
-    Ok(format!("{addr} blocked ({how}{})", if secs > 0 { format!(", {} h", (secs + 1800) / 3600) } else { ", permanent".into() }))
+    let dur = match secs {
+        0 => ", permanent".to_string(),
+        s if s < 3600 => format!(", {} min", s.div_ceil(60)),
+        s => format!(", {} h", (s + 1800) / 3600),
+    };
+    Ok(format!("{addr} blocked ({how}{dur})"))
 }
 
 fn unblock_ip(ip: &str, data_dir: &str) -> Result<String, String> {
@@ -713,7 +741,51 @@ fn unblock_ip(ip: &str, data_dir: &str) -> Result<String, String> {
 }
 
 /// At startup restore blocks (empty after a reboot) and remove expired ones (iptables has no expiry)
+/// Safe mode on → lift every active intervention (IP blocks now; execution guard, holds, isolation via their modules);
+/// off → restore what is still valid (IP blocks within their duration). Isolations and holds are **not** restored –
+/// the central server decides again.
+pub fn on_safe_mode(data_dir: &str, on: bool) {
+    if on {
+        let _g = BLOCKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for b in load_blocks(data_dir) {
+            if let Ok(ip) = b.ip.parse::<IpAddr>() {
+                remove_block(&ip);
+            }
+        }
+    } else {
+        maintain_blocks(data_dir, true);
+    }
+    for h in SAFE_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        h(data_dir, on);
+    }
+}
+
+type SafeHook = fn(&str, bool);
+/// further modules (execution guard, held processes, isolation) register here
+pub static SAFE_HOOKS: Mutex<Vec<SafeHook>> = Mutex::new(Vec::new());
+
+/// Kinds that intervene (refused while safe mode is on); lifting/undoing is always allowed
+fn intervenes(kind: &str) -> bool {
+    matches!(kind, "block_ip" | "quarantine" | "restore" | "harden_apply" | "isolate" | "proc_hold" | "proc_kill" | "decoy_place")
+}
+
+/// `actions disable block_ip`: lift every block now (test report F14 – they used to stay until expiry)
+pub fn lift_blocks(data_dir: &str) -> usize {
+    let _g = BLOCKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let all = load_blocks(data_dir);
+    for b in &all {
+        if let Ok(ip) = b.ip.parse::<IpAddr>() {
+            remove_block(&ip);
+        }
+    }
+    save_blocks(data_dir, &[]);
+    all.len()
+}
+
 pub fn maintain_blocks(data_dir: &str, reapply: bool) {
+    if tyrosd_core::safemode::active() {
+        return; // safe mode: no block is set again; expired ones are cleaned up afterwards
+    }
     let _g = BLOCKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_s();
     let mut keep = Vec::new();
@@ -838,6 +910,11 @@ mod tests {
         assert!(write_dropin(&fs, &k(&["block_ip"]), &k(&["/var/www"]), false).unwrap().contains("removed"));
         assert!(!f.exists());
         std::fs::remove_dir_all(&d).ok();
+        // F9: holding processes needs CAP_KILL, no write permission
+        let p = dropin_content(&k(&["procs"]), &k(&["/var/www"])).unwrap().unwrap();
+        assert!(p.contains("\nCapabilityBoundingSet=CAP_KILL\n") && !p.contains("ReadWritePaths") && !p.contains("CAP_CHOWN"), "{p}");
+        assert!(dropin_content(&k(&["procs", "restore"]), &k(&["/var/www"])).unwrap().unwrap().contains("CAP_KILL"));
+        assert!(!c.contains("CAP_KILL"));
     }
 
     #[test]

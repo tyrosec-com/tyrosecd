@@ -87,7 +87,7 @@ pub struct Envelope {
     pub prev_hash: Vec<u8>,
     #[prost(int64, tag = "3")]
     pub ts_ns: i64,
-    #[prost(oneof = "envelope::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18")]
+    #[prost(oneof = "envelope::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19")]
     pub body: Option<envelope::Body>,
 }
 
@@ -114,7 +114,62 @@ pub mod envelope {
         /// Result of an action from the central server (restore, quarantine, block IP)
         #[prost(message, tag = "18")]
         ActionResult(super::ActionResult),
+        /// SSH login waiting for approval on a paired phone (since 0.9.0)
+        #[prost(message, tag = "19")]
+        SshApproval(super::SshApproval),
     }
+}
+
+/// SSH login waiting for approval (PAM account phase, before the session starts)
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SshApproval {
+    /// random request id (hex)
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub user: String,
+    /// source address of the login
+    #[prost(string, tag = "3")]
+    pub rhost: String,
+    #[prost(string, tag = "4")]
+    pub tty: String,
+    /// seconds since the epoch
+    #[prost(int64, tag = "5")]
+    pub requested_at: i64,
+}
+
+/// Decision of a paired phone, signed by the phone's key (the agent verifies it – the central server cannot forge it)
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ApprovalReply {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(bool, tag = "2")]
+    pub allow: bool,
+    /// fingerprint of the deciding device
+    #[prost(string, tag = "3")]
+    pub device_fp: String,
+    #[prost(int64, tag = "4")]
+    pub signed_at: i64,
+    /// ECDSA P-256 / SHA-256, ASN.1 DER, over `approval_message(...)`
+    #[prost(bytes = "vec", tag = "5")]
+    pub signature: Vec<u8>,
+}
+
+/// Phone registered in the central server; trusted by the agent only after local confirmation (`tyrosecd devices add`)
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PairedDevice {
+    #[prost(string, tag = "1")]
+    pub fp: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    /// SubjectPublicKeyInfo (DER) of the device key (EC P-256)
+    #[prost(bytes = "vec", tag = "3")]
+    pub public_key: Vec<u8>,
+}
+
+/// Text that a phone signs for an SSH approval
+pub fn approval_message(host_id: &str, id: &str, user: &str, rhost: &str, allow: bool, signed_at: i64) -> String {
+    format!("tyrosec-ssh-approval\n{host_id}\n{id}\n{user}\n{rhost}\n{}\n{signed_at}", if allow { "allow" } else { "deny" })
 }
 
 /// Job from the central server (via the heartbeat response). Fixed kinds only; the agent executes them only
@@ -432,6 +487,16 @@ pub struct HeartbeatAck {
     pub rules_version: String,
     #[prost(string, tag = "7")]
     pub rules_base: String,
+    /// Policy of the central server as JSON (since 0.8.0): {"exec_guard": "off|shadow|enforce"} – applies only
+    /// together with the local key of each measure
+    #[prost(string, tag = "8")]
+    pub policy: String,
+    /// decisions on SSH approvals (since 0.9.0)
+    #[prost(message, repeated, tag = "9")]
+    pub approvals: Vec<ApprovalReply>,
+    /// phones registered for this server's account (trusted only after local confirmation)
+    #[prost(message, repeated, tag = "10")]
+    pub devices: Vec<PairedDevice>,
 }
 
 /// Hash chain: SHA-256 over the encoded envelope (computed by the caller,

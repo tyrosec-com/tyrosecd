@@ -130,6 +130,15 @@ impl Client {
         read_response(req.send_bytes(body))
     }
 
+    /// POST, only the HTTP status matters (fast channel `/v1/wait`); connection errors → Err
+    pub fn post_status(&self, path: &str, body: &[u8]) -> Result<u16> {
+        match self.agent().post(&format!("{}{}", self.base, path)).set("Content-Type", "application/x-protobuf").send_bytes(body) {
+            Ok(r) => Ok(r.status()),
+            Err(ureq::Error::Status(code, _)) => Ok(code),
+            Err(e) => Err(anyhow!("connection: {e}")),
+        }
+    }
+
     /// POST with a JSON body (certificate renewal)
     pub fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
         let req = self.agent().post(&format!("{}{}", self.base, path)).set("Content-Type", "application/json");

@@ -163,7 +163,9 @@ impl Watch {
             self.logs.insert(l.to_string(), now);
         }
         // E4a
-        if let Ok(mi) = std::fs::read_to_string("/proc/self/mountinfo") {
+        // mounts of the host (PID 1) – the agent's own mount namespace (systemd hardening) does not see them all
+        // (test 28.11.2026: a bind mount over /proc/<pid> on the host was missed with /proc/self/mountinfo)
+        if let Ok(mi) = std::fs::read_to_string("/proc/1/mountinfo").or_else(|_| std::fs::read_to_string("/proc/self/mountinfo")) {
             for t in proc_mounts(&mi) {
                 out.push(("proc_hidden_mount", "critical", format!("Process hidden by a mount over {t}"),
                     format!("Something is mounted over {t} – the process with this number no longer shows up in ps/top. A known technique to hide malware."), t));

@@ -254,8 +254,12 @@ fn tunnel_tool(p: &proc::Info) -> Option<String> {
 
 /// E2 – a normal program that names itself like a kernel thread („[kworker/0:1]“); real kernel threads have no program file
 fn disguised_kthread(p: &proc::Info) -> bool {
+    // the program name (argv[0]) counts, not the whole command line – malware keeps its arguments behind the fake name
+    // (test 28.11.2026: `exec -a "[kworker/0:3-events]" prog 30` was missed)
     let c = p.cmdline.trim();
-    c.starts_with('[') && c.ends_with(']') && !p.exe.is_empty()
+    let first = c.split(' ').next().unwrap_or("");
+    let looks = first.len() > 2 && first.starts_with('[') && first.ends_with(']');
+    looks && !p.exe.is_empty()
 }
 
 fn tunnel_or_disguise(pid: u32, p: &proc::Info, chain: &[String]) -> Option<Detection> {
@@ -400,6 +404,8 @@ mod paket_a_tests {
         assert!(tunnel_tool(&info("bash", "/usr/bin/bash", "bash -c ls")).is_none());
         assert!(disguised_kthread(&info("kworker", "/tmp/.x/k", "[kworker/0:1]")));
         assert!(!disguised_kthread(&info("kworker/0:1", "", "")), "real kernel thread has no program file");
+        assert!(disguised_kthread(&info("kw", "/usr/local/bin/kw", "[kworker/0:3-events] 30")), "fake name with arguments behind it");
+        assert!(!disguised_kthread(&info("test", "/usr/bin/[", "[ -f /etc/passwd ]")), "the test command is no kernel thread name");
         let d = tunnel_or_disguise(1, &info("ngrok", "/tmp/ngrok", "ngrok tcp 22"), &["ngrok".into(), "php-fpm8.3".into()]).unwrap();
         assert_eq!((d.rule.as_str(), d.severity.as_str()), ("tunnel_tool", "critical"));
     }

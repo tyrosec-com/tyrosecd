@@ -3,6 +3,72 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.0
+- SSH approval by phone (local only: `sudo tyrosecd ssh-approval enable`, never from the central server).
+  - New SSH logins are admitted only after a paired phone confirmed them, before the session starts. This uses the
+    PAM account phase (`pam_exec`), which also runs for key logins.
+  - The phone signs its decision with a key in its hardware keystore (EC P-256). The agent verifies the signature
+    against the phones confirmed locally (`sudo tyrosecd devices add <code>`), so the central server cannot approve a
+    login.
+  - Exceptions without asking: users and source networks, set locally (`ssh-approval allow-user|allow-net`) and in
+    the central server.
+  - If the agent does not answer, the login is admitted and logged. In safe mode (central server unreachable for
+    10 minutes) approval is off. Before that, a login that cannot be confirmed within 55 s is rejected.
+  - Without an approved test login within 5 minutes of enabling, the PAM change is undone automatically.
+  - Console, `su` and `sudo` are not affected.
+- `sudo tyrosecd commands`: overview of every command on the server, each with how to undo it.
+  `ssh-approval remove-user|remove-net` remove an exception again.
+- Hardening from a lab test of all measures (every point was reproduced and re-tested on a test server):
+  - Lockout protection: an IP is never blocked if it has a logged-in SSH session, a successful login in the last
+    30 days (wtmp, auth.log/secure – also logins without a terminal), is a local SSH-approval exception, or is a DNS
+    resolver (the server's own or a well-known public one). Connections still in the login phase do not count, so
+    active brute-forcers are blocked.
+  - Isolation keeps the admin addresses known on the server reachable (open SSH sessions, successful logins), so an
+    admin working only via SSH is not cut off. One expiry timer per isolation; older ones are stopped.
+  - `actions disable KIND` lifts what is still active of that kind (IP blocks, isolation, held processes); after a
+    restart nothing of a disabled kind is restored.
+  - Execution guard: upload folders below a shared webroot (`/var/www/<site>/…`) are watched as well. An internal
+    watchdog ends the agent if the guard's event loop stalls for 20 s – the kernel then releases waiting program
+    starts and systemd restarts the agent.
+  - Freezing processes of other users (e.g. `www-data`) needs `CAP_KILL`, which the drop-in now grants with the local
+    key `procs`; a hold that froze nothing is reported as an error.
+  - Hardening of upload folders (.htaccess) checks its effect: a non-existent PHP name in the uploads must answer 403
+    afterwards, otherwise the change is rolled back (nginx in front, `AllowOverride None`).
+  - `pam-check` decides "approval off", local exceptions and local safe mode itself, so a hanging agent no longer
+    delays excepted logins.
+  - Detection: disguised kernel threads are recognised by argv0 only; processes hidden by a bind mount over
+    `/proc/<pid>` are found via `/proc/1/mountinfo`.
+
+## 0.8.0
+- Safe mode: if the central server has not answered for `safe_after_min` minutes (default 10, 5–60), or an admin
+  switches it on locally (`sudo tyrosecd safe-mode on|off|status`), every active rule is switched off: the
+  execution guard is lifted, held processes continue, isolation and IP blocks are lifted, and new interventions are
+  refused. The change is logged (`safe-mode.log`) and reported once the central server is reachable again.
+  Afterwards, IP blocks and the execution guard apply again. Isolations and holds are not restored automatically.
+- Execution guard (local key `exec_guard`): the kernel asks before a program is started from `/tmp`, `/var/tmp`,
+  `/dev/shm` or an upload folder (`FAN_OPEN_EXEC_PERM`, kernel ≥ 5.0). Only these folders are marked, never system
+  folders.
+  - Trial mode by default: the start is allowed first, then reported if it would have been blocked.
+  - Blocking requires both the local key and the central policy.
+  - Exempt: verified package management, admins in an SSH session, AppImages, the agent.
+  - If the agent exits, the kernel releases every waiting start.
+- Hold processes (local key `procs`): actions `proc_hold` / `proc_release` / `proc_kill`.
+  - The process and its children are frozen with `SIGSTOP` via pidfd. Before that, the agent checks that the PID
+    still belongs to the reported program.
+  - Never held: PID 1, the agent, sshd, systemd, package management, master processes of services.
+  - Safe mode continues all held processes.
+- Isolate the server (local key `isolate`), independent of the hoster, with its own nftables table.
+  - Level 1 blocks new outbound connections; the website stays reachable.
+  - Level 2 also allows inbound traffic only from admin IPs.
+  - Always allowed: the central server, DNS resolvers, package sources, admin IPs.
+  - Expiry (1 h – 3 days) enforced by the agent and a systemd timer. Restored after a restart while valid.
+  - If the table is removed on the server, this is reported as critical and the table is set again.
+- Fast channel: the agent keeps a request to the central server open (`/v1/wait`, up to 25 s); as soon as an
+  action is waiting the central server answers and the agent fetches it at once (instead of within 20 s). Older
+  central servers without the endpoint: plain heartbeat as before.
+- `tyrosecd actions enable` without a list still enables only restore, quarantine, block_ip and decoy. Hardening,
+  the execution guard, holding processes and isolation must be named explicitly.
+
 ## 0.7.1
 - Software inventory for vulnerability matching:
   - WordPress and lockfiles are now also found in the webroots from the web server configuration and in the

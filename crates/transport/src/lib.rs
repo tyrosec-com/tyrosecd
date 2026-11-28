@@ -10,6 +10,7 @@
 pub mod client;
 pub mod config;
 pub mod enroll;
+pub mod approval;
 pub mod renew;
 pub mod rules;
 pub mod sender;
