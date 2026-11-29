@@ -183,6 +183,24 @@ pub fn default_rules() -> Vec<(&'static str, ContentMode)> {
         ("**/*.sqlite3-wal", Ignore),
         ("**/*.sqlite3-shm", Ignore),
         ("**/*.sqlite3-journal", Ignore),
+        // Runtime files outside the standard locations (data check 29.11.2026: ~146,000 file events per day, mostly logs and
+        // databases): log files of applications and self-compiled servers, MySQL/MariaDB data directories outside
+        // /var/lib, Nextcloud app data (generated caches, previews, remote data). No executable code; web shells are
+        // recognised by their extension (.php …) and stay monitored. Single files can also be silenced in the central server.
+        ("**/*.log", Ignore),
+        ("**/*.log.[0-9]*", Ignore),
+        ("**/log/**/*.txt", Ignore),
+        ("**/logs/**/*.txt", Ignore),
+        ("**/logs/access_log*", Ignore),
+        ("**/logs/error_log*", Ignore),
+        ("**/mysql*/data/**", Ignore),
+        ("**/mariadb*/data/**", Ignore),
+        ("**/data/appdata_*/**", Ignore),
+        // … but code there is never legitimate: stays monitored (later rules win)
+        ("**/data/appdata_*/**/*.php", Full),
+        ("**/data/appdata_*/**/*.phtml", Full),
+        ("**/data/appdata_*/**/*.phar", Full),
+        ("**/data/appdata_*/**/*.sh", Full),
         ("/etc/ld.so.cache", Hash),
     ]
 }
@@ -357,6 +375,21 @@ mod tests {
         assert!(Policy::nochange_relevant("/var/lib/machines/app/etc/shadow"));
         assert!(!Policy::nochange_relevant("/users/www/poc3/daten/dienst.sqlite3"));
         assert!(!Policy::nochange_relevant("/etc/nginx/nginx.conf"));
+    }
+
+    #[test]
+    fn noise_rules_29_11() {
+        let p = Policy::default_policy();
+        for x in ["/srv/app/frontend/log/debug_ajax.txt", "/srv/app/backend/log/2026/sql_log.txt", "/srv/tracker/public/php_errors.log",
+            "/users/apache2.4.69/logs/access_log", "/users/apache2.4.69/logs/error_log.1", "/users/mysql8.0.18/data/ibdata1", "/users/mysql8.0.18/data/binlog.000245",
+            "/var/www/nextcloud/data/appdata_oce1u9kp4jmo/richdocuments/remoteData/discovery", "/users/www/app/cron.log.1"] {
+            assert_eq!(p.mode_for(x), Ignore, "{x}");
+        }
+        // code next to logs stays monitored
+        for x in ["/srv/app/frontend/log/x.php", "/var/www/nextcloud/apps/richdocuments/lib/x.php", "/var/www/nextcloud/config/config.php",
+            "/users/www/site/logs.php", "/users/www/site/catalog.txt"] {
+            assert_ne!(p.mode_for(x), Ignore, "{x}");
+        }
     }
 
     #[test]

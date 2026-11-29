@@ -721,6 +721,14 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                         }
                     }
                 }
+                // outside the webroots (temp folders): dependency trees and build output of projects copied to /tmp are no
+                // dropped web shells (data check 29.11.2026: 13 of 13 hits were Next.js files in /tmp/…/node_modules and
+                // own scripts); YARA above still checks them
+                let web = web_code(&path);
+                let l = path.to_ascii_lowercase();
+                if !web && ["/node_modules/", "/vendor/", "/.next/", "/dist/", "/build/"].iter().any(|d| l.contains(d)) {
+                    return;
+                }
                 let hits = tyrosd_check::web::scan_file(&path);
                 if hits.is_empty() {
                     return;
@@ -738,7 +746,8 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                     tyrosd_core::now_ns(),
                     pb::envelope::Body::Detection(pb::Detection {
                         rule: "webshell_written".into(),
-                        severity: if deploy { "high" } else { "critical" }.into(),
+                        // critical only where the web server can run it; a file in /tmp is staging at most → high
+                        severity: if deploy || !web { "high" } else { "critical" }.into(),
                         title: format!(
                             "Malicious code detected in file: {}{}",
                             path.rsplit('/').next().unwrap_or(&path),

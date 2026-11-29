@@ -3,6 +3,21 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.1
+- Agents on 0.7.x reach this version through 0.8.0, which was published only as an update bridge (agents update at
+  most one minor version at a time). 0.8.0 is not a separate release and has no tag.
+- WordPress logins: a `POST /wp-login.php` answered with a short redirect now counts as successful only once the same
+  IP loads `/wp-admin` within two minutes. Otherwise it is a failed attempt (redirect plugins on sites without
+  WordPress answer the login form the same way).
+- Malicious code in temporary folders: files in dependency trees and build output (`node_modules`, `vendor`, `.next`,
+  `dist`, `build`) outside the web roots are no longer reported as web shells (YARA still scans them). Hits in `/tmp`
+  are rated high instead of critical, as the web server cannot run them there.
+- Less noise from runtime files: application logs (`*.log`, text logs in `log/` and `logs/` folders, `access_log`,
+  `error_log`), MySQL/MariaDB data directories outside `/var/lib` and Nextcloud app data (`data/appdata_*`) are no
+  longer reported change by change. Code files in Nextcloud app data stay monitored.
+- Large files (over 64 MB) are re-hashed at most once per hour; in between only metadata is reported. On one server
+  the agent hashed growing logs of up to 1.3 GB thousands of times a day and used half a CPU core.
+
 ## 0.9.0
 - SSH approval by phone (local only: `sudo tyrosecd ssh-approval enable`, never from the central server).
   - New SSH logins are admitted only after a paired phone confirmed them, before the session starts. This uses the

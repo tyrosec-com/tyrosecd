@@ -242,7 +242,14 @@ pub struct Analyzer {
     redirects: HashMap<String, Vec<u64>>,
     /// failed logins per IP (count, since) – a backend action right after a brute-force wave is rated higher
     fails: HashMap<String, (u32, Instant)>,
+    /// WordPress login that looks successful (302 without page) – confirmed only when the same IP then loads
+    /// /wp-admin with 200 within `WP_CONFIRM`; otherwise it counts as an attempt (data check 29.11.2026: redirect
+    /// plugins answer POST /wp-login.php with a short 302 on sites without WordPress)
+    pending_wp: HashMap<String, (Instant, LoginEvent)>,
 }
+
+/// Time window in which a WordPress login must be followed by a /wp-admin page
+const WP_CONFIRM: Duration = Duration::from_secs(120);
 
 /// Does Apache load mod_status / mod_info? Without an Apache configuration (e.g. nginx only) neither page exists.
 pub fn apache_handlers() -> (bool, bool) {
@@ -347,7 +354,7 @@ impl Analyzer {
     pub const MAX_PER_MIN: u32 = 60;
 
     pub fn new(recent: Arc<RecentPhp>) -> Self {
-        Analyzer { recent, probes: HashMap::new(), probes_since: Instant::now(), handlers: apache_handlers(), fallback: HashMap::new(), redirects: HashMap::new(), fails: HashMap::new(), roots: Vec::new(), sites: HashMap::new(), logins: tyrosd_source_auth::Aggregator::new(Duration::from_secs(300)), seen: HashMap::new(), budget: (Instant::now(), 0) }
+        Analyzer { recent, probes: HashMap::new(), probes_since: Instant::now(), handlers: apache_handlers(), fallback: HashMap::new(), redirects: HashMap::new(), fails: HashMap::new(), pending_wp: HashMap::new(), roots: Vec::new(), sites: HashMap::new(), logins: tyrosd_source_auth::Aggregator::new(Duration::from_secs(300)), seen: HashMap::new(), budget: (Instant::now(), 0) }
     }
 
     fn once(&mut self, key: &str) -> bool {
@@ -495,6 +502,16 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
         // is not a login but the general redirect (counts as an attempt). WordPress itself redirects with an empty body
         // after a successful login.
         let lp = r.path.to_ascii_lowercase();
+        // confirmation of a pending WordPress login: the dashboard is served to the same IP
+        if r.status == 200 && r.method == "GET" && lp.contains("/wp-admin") && !lp.ends_with(".css") && !lp.ends_with(".js") {
+            if let Some((t, e)) = self.pending_wp.remove(&r.ip) {
+                if t.elapsed() <= WP_CONFIRM {
+                    out.extend(self.logins.push(e).into_iter().map(Out::Login));
+                } else {
+                    self.unconfirmed(e, &mut out);
+                }
+            }
+        }
         let wp_login = lp.ends_with("/wp-login.php") && r.method == "POST" && (r.query.is_empty() || r.query.contains("action=login"));
         let xmlrpc = lp.ends_with("/xmlrpc.php") && r.method == "POST";
         let site_key = if r.vhost.is_empty() { log.to_string() } else { r.vhost.clone() };
@@ -526,10 +543,19 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
                 first_ts_ns: now_s() * 1_000_000_000,
                 ..Default::default()
             };
-            if success || (wp_login && (r.status == 200 || r.status == 302)) || xmlrpc {
-                out.extend(self.logins.push(e).into_iter().map(Out::Login));
-            }
-            if !success {
+            if success {
+                // wait for /wp-admin (see `pending_wp`); a still pending older candidate of this IP counts as an attempt
+                if self.pending_wp.len() < 1000 || self.pending_wp.contains_key(&r.ip) {
+                    if let Some((_, old)) = self.pending_wp.insert(r.ip.clone(), (Instant::now(), e)) {
+                        self.unconfirmed(old, &mut out);
+                    }
+                } else {
+                    self.unconfirmed(e, &mut out);
+                }
+            } else {
+                if (wp_login && (r.status == 200 || r.status == 302)) || xmlrpc {
+                    out.extend(self.logins.push(e).into_iter().map(Out::Login));
+                }
                 self.note_fail(&r.ip);
             }
         }
@@ -550,6 +576,14 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
             }
         }
         out
+    }
+
+    /// unconfirmed WordPress login → attempt (failed)
+    fn unconfirmed(&mut self, mut e: LoginEvent, out: &mut Vec<Out>) {
+        e.success = false;
+        let ip = e.ip.clone();
+        out.extend(self.logins.push(e).into_iter().map(Out::Login));
+        self.note_fail(&ip);
     }
 
     fn note_fail(&mut self, ip: &str) {
@@ -619,7 +653,14 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
     }
 
     pub fn flush(&mut self, force: bool) -> Vec<Out> {
-        let mut out: Vec<Out> = self.logins.flush(force).into_iter().map(Out::Login).collect();
+        let mut out = Vec::new();
+        let expired: Vec<String> = self.pending_wp.iter().filter(|(_, (t, _))| force || t.elapsed() > WP_CONFIRM).map(|(k, _)| k.clone()).collect();
+        for ip in expired {
+            if let Some((_, e)) = self.pending_wp.remove(&ip) {
+                self.unconfirmed(e, &mut out);
+            }
+        }
+        out.extend(self.logins.flush(force).into_iter().map(Out::Login));
         out.extend(self.probe_stats(force));
         out
     }
@@ -1038,7 +1079,9 @@ mod tests {
             assert!(a.feed(&fail, "l").is_empty());
         }
         let ok = parse_line(r#"shop.example:443 203.0.113.9 - - [15/Nov/2026:10:01:00 +0100] "POST /wp-login.php HTTP/1.1" 302 0 "-" "x""#).unwrap();
-        let out = a.feed(&ok, "l");
+        assert!(a.feed(&ok, "l").is_empty(), "success only after /wp-admin");
+        let dash = parse_line(r#"shop.example:443 203.0.113.9 - - [15/Nov/2026:10:01:01 +0100] "GET /wp-admin/ HTTP/1.1" 200 51234 "-" "x""#).unwrap();
+        let out = a.feed(&dash, "l");
         let l: Vec<_> = out.iter().filter_map(|o| if let Out::Login(l) = o { Some(l) } else { None }).collect();
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].success, l[0].count, l[0].service.as_str()), (false, 30, "wordpress"));
@@ -1056,6 +1099,12 @@ mod tests {
         let w = parse_line(r#"198.51.100.77 - - [27/Nov/2026:02:51:20 +0100] "POST /wp-login.php HTTP/2.0" 302 1383 "-" "x""#).unwrap();
         c.feed(&w, "www_at_access.log");
         let l: Vec<_> = c.flush(true).into_iter().filter_map(|o| if let Out::Login(l) = o { Some(l) } else { None }).collect();
+        assert!(!l.is_empty() && l.iter().all(|l| !l.success), "{l:?}");
+        // short 302 without body but no dashboard afterwards (redirect plugin on a site without WordPress): attempt, not success
+        let mut d = Analyzer::new(Arc::new(RecentPhp::default()));
+        let w = parse_line(r#"198.51.100.78 - - [29/Nov/2026:02:51:20 +0100] "POST /wp-login.php HTTP/2.0" 302 0 "-" "x""#).unwrap();
+        assert!(d.feed(&w, "l").is_empty());
+        let l: Vec<_> = d.flush(true).into_iter().filter_map(|o| if let Out::Login(l) = o { Some(l) } else { None }).collect();
         assert!(!l.is_empty() && l.iter().all(|l| !l.success), "{l:?}");
         // GET on wp-login.php (form) does not count
         let get = parse_line(r#"203.0.113.9 - - [15/Nov/2026:10:00:00 +0100] "GET /wp-login.php HTTP/1.1" 200 4000 "-" "x""#).unwrap();

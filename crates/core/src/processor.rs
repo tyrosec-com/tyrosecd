@@ -44,7 +44,14 @@ pub struct Processor {
     pub deploy: Option<crate::deploy::DeployWindow>,
     /// Package update window for events without a process (inotify)
     pub pkg_window: crate::pkgwindow::PkgWindow,
+    /// Large files (> `LARGE_FILE`): last full hash per path – at most once per `LARGE_REHASH`
+    large_hashed: Mutex<HashMap<String, Instant>>,
 }
+
+/// Files above this size are re-hashed at most once per `LARGE_REHASH` (data check 29.11.2026: on one server the agent
+/// hashed growing logs of up to 1.3 GB thousands of times a day – 48 % CPU). In between only metadata is reported.
+pub const LARGE_FILE: u64 = 64 << 20;
+pub const LARGE_REHASH: std::time::Duration = std::time::Duration::from_secs(3600);
 
 struct Hot {
     window_start: Instant,
@@ -145,7 +152,7 @@ fn hx(h: &[u8; 32]) -> String {
 
 impl Processor {
     pub fn new(policy: Arc<Policy>, state: Arc<State>, sink: Box<dyn Sink>, algo: Algo) -> Processor {
-        Processor { policy, state, sink, algo, emit_diff: false, verify_patch: true, stats: Mutex::new(Stats::default()), hot: Mutex::new(HashMap::new()), hot_rescan: Mutex::new(HashMap::new()), deploy: None, pkg_window: Default::default() }
+        Processor { policy, state, sink, algo, emit_diff: false, verify_patch: true, stats: Mutex::new(Stats::default()), hot: Mutex::new(HashMap::new()), hot_rescan: Mutex::new(HashMap::new()), deploy: None, pkg_window: Default::default(), large_hashed: Mutex::new(HashMap::new()) }
     }
 
     /// Directories whose downgrade has expired and which should now be rescanned (once per downgrade).
@@ -311,6 +318,9 @@ impl Processor {
             let sh = hash_from_hex(&hash::hash_bytes(self.algo, &stored));
             Some(Content { raw, raw_hex, stored: Some((sh, stored)), masked })
         } else if mode >= ContentMode::Hash {
+            if meta.size > LARGE_FILE && !self.large_due(path) {
+                return None; // large file hashed recently: metadata only
+            }
             let (h, n, ino) = hash::hash_file_nofollow(self.algo, path).ok()?;
             if ino != meta.ino {
                 return None;
@@ -320,6 +330,19 @@ impl Processor {
         } else {
             None
         }
+    }
+
+    /// Large file due for a full hash? Records the time when it is (bounded map, oldest entries dropped).
+    fn large_due(&self, path: &str) -> bool {
+        let mut m = self.large_hashed.lock().unwrap();
+        if m.get(path).is_some_and(|t| t.elapsed() < LARGE_REHASH) {
+            return false;
+        }
+        if m.len() >= 10_000 {
+            m.retain(|_, t| t.elapsed() < LARGE_REHASH);
+        }
+        m.insert(path.to_string(), Instant::now());
+        true
     }
 
     /// Returns true if an event was reported.
@@ -692,6 +715,25 @@ mod tests {
             note: None,
             quiet_nochange: false,
         }
+    }
+
+    #[test]
+    fn large_files_are_rehashed_at_most_hourly() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = State::open(&dir.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();
+        let sink = JsonlSink::open(Some(&dir.path().join("e.jsonl").to_string_lossy())).unwrap();
+        let p = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(sink), Algo::Sha256);
+        let big = dir.path().join("big.log");
+        std::fs::File::create(&big).unwrap().set_len(LARGE_FILE + 1).unwrap(); // sparse: fast to create
+        let path = big.to_string_lossy().to_string();
+        let meta = FileMeta::from_path(&path).unwrap();
+        assert!(p.read_content(&path, ContentMode::Hash, &meta).is_some(), "first time: full hash");
+        assert!(p.read_content(&path, ContentMode::Hash, &meta).is_none(), "within the hour: metadata only");
+        let small = dir.path().join("small.log");
+        std::fs::write(&small, b"x").unwrap();
+        let sp = small.to_string_lossy().to_string();
+        let sm = FileMeta::from_path(&sp).unwrap();
+        assert!(p.read_content(&sp, ContentMode::Hash, &sm).is_some() && p.read_content(&sp, ContentMode::Hash, &sm).is_some(), "small files always");
     }
 
     #[test]
