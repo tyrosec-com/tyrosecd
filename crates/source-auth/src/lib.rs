@@ -275,27 +275,10 @@ pub fn run(stop: Arc<AtomicBool>, emit: impl Fn(LoginEvent) + Send + 'static) {
     let (tx, rx) = std::sync::mpsc::channel::<LoginEvent>();
     if has_journal {
         let tx = tx.clone();
-        std::thread::spawn(move || {
-            let child = Command::new("journalctl")
-                // field filter on fields set by the journal itself: same fields = OR, different = AND
-                .args(["-f", "-n", "0", "-o", "json", "_COMM=sshd", "_COMM=sshd-session", "_UID=0"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn();
-            let Ok(mut child) = child else { return };
-            let out = child.stdout.take().unwrap();
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if let Some(m) = journal_message(&v) {
-                        if let Some(e) = parse_line(m) {
-                            if tx.send(e).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = child.kill();
+        // field filter on fields set by the journal itself: same fields = OR, different = AND
+        journal_follow(&["_COMM=sshd", "_COMM=sshd-session", "_UID=0"], move |v| match journal_message(v).and_then(parse_line) {
+            Some(e) => tx.send(e).is_ok(),
+            None => true,
         });
     } else if let Some(path) = ["/var/log/auth.log", "/var/log/secure"].into_iter().find(|p| std::path::Path::new(p).exists()) {
         let tx = tx.clone();
@@ -309,24 +292,12 @@ pub fn run(stop: Arc<AtomicBool>, emit: impl Fn(LoginEvent) + Send + 'static) {
     // databases (decoy users, plan decoys phase 2): journal of the DB units and usual log files
     if has_journal {
         let tx = tx.clone();
-        std::thread::spawn(move || {
-            let child = Command::new("journalctl")
-                .args(["-f", "-n", "0", "-o", "json", "-u", "postgresql*", "-u", "mariadb*", "-u", "mysql*"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn();
-            let Ok(mut child) = child else { return };
-            let out = child.stdout.take().unwrap();
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-                let Some(svc) = v.get("_SYSTEMD_UNIT").and_then(|u| u.as_str()).and_then(db::service_of_unit) else { continue };
-                if let Some(e) = v.get("MESSAGE").and_then(|m| m.as_str()).and_then(|m| db::parse_line(svc, m)) {
-                    if tx.send(e).is_err() {
-                        break;
-                    }
-                }
+        journal_follow(&["-u", "postgresql*", "-u", "mariadb*", "-u", "mysql*"], move |v| {
+            let Some(svc) = v.get("_SYSTEMD_UNIT").and_then(|u| u.as_str()).and_then(db::service_of_unit) else { return true };
+            match v.get("MESSAGE").and_then(|m| m.as_str()).and_then(|m| db::parse_line(svc, m)) {
+                Some(e) => tx.send(e).is_ok(),
+                None => true,
             }
-            let _ = child.kill();
         });
     }
     for (path, svc) in db::log_files() {
@@ -381,6 +352,101 @@ fn which(bin: &str) -> bool {
         .any(|d| std::path::Path::new(d).join(bin).is_file())
 }
 
+/// A following `journalctl` above this CPU share (one core = 100 %) …
+const JOURNAL_CPU_MAX: f32 = 10.0;
+/// … for this many consecutive minutes is replaced by polling (data check 30.11.2026: openSUSE Leap 15.0, systemd 234,
+/// 4 GB journal – `journalctl -f` with field filters used up to 40 % of a core permanently)
+const JOURNAL_CPU_MINUTES: u32 = 5;
+/// Poll interval after switching
+const JOURNAL_POLL: Duration = Duration::from_secs(30);
+
+/// CPU ticks (utime + stime) of a process, 100 per second
+fn proc_ticks(pid: u32) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = s[s.rfind(')')? + 2..].split_whitespace().collect();
+    Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+}
+
+/// CPU share in % from two tick readings over `secs` seconds
+fn cpu_pct(prev: u64, now: u64, secs: f32) -> f32 {
+    now.saturating_sub(prev) as f32 / 100.0 / secs * 100.0
+}
+
+/// Read the journal with the given filters and call `handle` for every entry (JSON); `false` ends it.
+/// Follows with `journalctl -f`; if that process stays expensive, it is stopped and the journal is queried every
+/// `JOURNAL_POLL` from the last cursor instead (short bursts instead of permanent load).
+fn journal_follow(filter: &'static [&'static str], mut handle: impl FnMut(&serde_json::Value) -> bool + Send + 'static) {
+    std::thread::spawn(move || {
+        let Ok(mut child) = Command::new("journalctl").args(["-f", "-n", "0", "-o", "json"]).args(filter).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+            return;
+        };
+        let pid = child.id();
+        let out = child.stdout.take().unwrap();
+        let child = Arc::new(std::sync::Mutex::new(child));
+        let expensive = Arc::new(AtomicBool::new(false));
+        {
+            let (child, expensive) = (child.clone(), expensive.clone());
+            std::thread::spawn(move || {
+                let Some(mut prev) = proc_ticks(pid) else { return };
+                let mut over = 0;
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    let Some(now) = proc_ticks(pid) else { return }; // ended
+                    over = if cpu_pct(prev, now, 60.0) > JOURNAL_CPU_MAX { over + 1 } else { 0 };
+                    prev = now;
+                    if over >= JOURNAL_CPU_MINUTES {
+                        expensive.store(true, Ordering::SeqCst);
+                        let _ = child.lock().unwrap().kill();
+                        return;
+                    }
+                }
+            });
+        }
+        let mut cursor: Option<String> = None;
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if let Some(c) = v.get("__CURSOR").and_then(|c| c.as_str()) {
+                cursor = Some(c.to_string());
+            }
+            if !handle(&v) {
+                break;
+            }
+        }
+        {
+            let mut c = child.lock().unwrap();
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if !expensive.load(Ordering::SeqCst) {
+            return;
+        }
+        eprintln!(
+            "[tyrosecd] journalctl -f used more than {JOURNAL_CPU_MAX} % CPU for {JOURNAL_CPU_MINUTES} min ({}) → reading the journal every {} s instead",
+            filter.join(" "),
+            JOURNAL_POLL.as_secs()
+        );
+        loop {
+            std::thread::sleep(JOURNAL_POLL);
+            let mut cmd = Command::new("journalctl");
+            cmd.args(["-o", "json", "--no-pager"]);
+            match &cursor {
+                Some(c) => cmd.arg(format!("--after-cursor={c}")),
+                None => cmd.args(["--since", "-60s"]),
+            };
+            let Ok(o) = cmd.args(filter).stderr(Stdio::null()).output() else { continue };
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+                if let Some(c) = v.get("__CURSOR").and_then(|c| c.as_str()) {
+                    cursor = Some(c.to_string());
+                }
+                if !handle(&v) {
+                    return;
+                }
+            }
+        }
+    });
+}
+
 /// `tail -F`: follows the file across log rotation as well (inode change).
 fn tail(path: &str, stop: &AtomicBool, mut f: impl FnMut(String) -> bool) {
     use std::os::unix::fs::MetadataExt;
@@ -419,6 +485,13 @@ fn tail(path: &str, stop: &AtomicBool, mut f: impl FnMut(String) -> bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn journal_cpu_share_and_own_ticks() {
+        assert!((super::cpu_pct(1000, 3400, 60.0) - 40.0).abs() < 0.01, "2400 ticks in 60 s = 40 %");
+        assert_eq!(super::cpu_pct(500, 400, 60.0), 0.0, "counter reset");
+        assert!(super::proc_ticks(std::process::id()).is_some(), "own /proc entry readable");
+    }
+
     use super::*;
 
     #[test]

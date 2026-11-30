@@ -3,6 +3,13 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.2
+- Reading logins from the systemd journal: if `journalctl -f` uses more than 10 % of a CPU core for 5 minutes, the
+  agent stops it and reads the journal every 30 seconds from the last position instead. Old systemd versions with a
+  large journal (seen: openSUSE Leap 15.0, systemd 234, 4 GB) spent up to 40 % of a core on following it.
+- Privilege escalation: a root-owned system program started as root by D-Bus service activation (dbus-daemon and
+  its SUID launch helper, e.g. snapperd on openSUSE) is no longer reported.
+
 ## 0.9.1
 - Agents on 0.7.x reach this version through 0.8.0, which was published only as an update bridge (agents update at
   most one minor version at a time). 0.8.0 is not a separate release and has no tag.

@@ -190,6 +190,17 @@ fn gained_root(prev: (Option<u32>, Option<u32>), euid: u32) -> bool {
     euid == 0 && matches!(prev.0, Some(r) if r != 0) && matches!(prev.1, Some(e) if e != 0)
 }
 
+/// D-Bus system service activation: dbus-daemon (user messagebus) starts a service through its SUID helper
+/// (dbus-daemon-launch-helper), which replaces itself with the service running as root – the parent then is
+/// dbus-daemon and the helper image is gone (data check 30.11.2026: snapperd on openSUSE every night). Only for a
+/// root-owned system program that nobody else can write to.
+fn dbus_activation(chain: &[String], exe: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let from_dbus = chain.get(1).is_some_and(|c| c == "dbus-daemon" || c == "dbus-broker-lau" || c == "dbus-broker");
+    let system = ["/usr/sbin/", "/usr/bin/", "/usr/lib/", "/usr/lib64/", "/usr/libexec/", "/sbin/", "/bin/", "/lib/"].iter().any(|d| exe.starts_with(d));
+    from_dbus && system && std::fs::metadata(exe).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
 /// E1 – privilege escalation: a process that ran as a normal user becomes root (effective) without a regular SUID
 /// program. Covers both the kernel's UID change report (setuid & co. after an exploit) and the start of a root
 /// program by a non-root parent (exploit → root shell). Package management and the agent itself are exempt.
@@ -207,6 +218,9 @@ pub fn escalation(pid: u32, prev: (Option<u32>, Option<u32>), euid: u32) -> Opti
         return None;
     }
     let chain = proc::chain(pid, 8);
+    if dbus_activation(&chain, &p.exe) {
+        return None;
+    }
     let web = chain.iter().skip(1).any(|c| is_web(c));
     let odd = odd_exe(&p.exe, (!p.gone).then_some(pid as i32));
     let was = prev_euid.unwrap_or_default();
@@ -619,6 +633,17 @@ pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + '
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+mod dbus_tests {
+    #[test]
+    fn dbus_activation_only_for_system_programs() {
+        let c = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(super::dbus_activation(&c(&["sh", "dbus-daemon"]), "/bin/sh"), "root-owned system program started by dbus-daemon");
+        assert!(!super::dbus_activation(&c(&["sh", "bash"]), "/bin/sh"), "other parent");
+        assert!(!super::dbus_activation(&c(&["x", "dbus-daemon"]), "/tmp/x"), "not a system program");
+    }
 }
 
 #[cfg(test)]
