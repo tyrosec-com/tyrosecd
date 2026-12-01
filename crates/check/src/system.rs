@@ -16,6 +16,7 @@ pub fn check(ctx: &mut Ctx) {
     binaries(ctx);
     if ctx.cfg.sysroot == "/" {
         processes(ctx);
+        sysv_shm(ctx);
         ports(ctx);
         crate::docker::check(ctx);
     }
@@ -511,6 +512,63 @@ fn ppid(pid: i32) -> Option<i32> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Web servers and PHP: their (non-root) user owns code that answers web requests
+const WEB_PROCS: &[&str] = &["php-fpm", "php-cgi", "lsphp", "apache2", "httpd", "nginx", "frankenphp", "php"];
+
+/// One SysV shared-memory segment from /proc/sysvipc/shm: (shmid, size, uid, cpid)
+pub fn parse_shm(text: &str) -> Vec<(i64, u64, u32, i32)> {
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            // key shmid perms size cpid lpid nattch uid gid cuid cgid …
+            Some((f.get(1)?.parse().ok()?, f.get(3)?.parse().ok()?, f.get(7)?.parse().ok()?, f.get(4)?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// N7 (plan 2026-11-30): self-healing web malware keeps a copy of itself in SysV shared memory and writes the deleted
+/// file back (seen 2026 in WordPress backdoors). PHP OPcache and APCu use mmap, not SysV segments – a larger segment
+/// owned by the web server's user is therefore unusual. Read only.
+fn sysv_shm(ctx: &mut Ctx) {
+    let Ok(text) = std::fs::read_to_string("/proc/sysvipc/shm") else { return };
+    let segs = parse_shm(&text);
+    if segs.is_empty() {
+        return;
+    }
+    // users of web server/PHP worker processes (never root)
+    let mut web_uids: HashMap<u32, String> = HashMap::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string();
+            if !WEB_PROCS.iter().any(|w| comm == *w || comm.starts_with(&format!("{w}")) && comm[w.len()..].chars().all(|c| c.is_ascii_digit() || c == '.')) {
+                continue;
+            }
+            if let Ok(m) = std::fs::metadata(format!("/proc/{pid}")) {
+                if m.uid() != 0 {
+                    web_uids.entry(m.uid()).or_insert(comm);
+                }
+            }
+        }
+    }
+    for (id, size, uid, cpid) in segs {
+        let Some(comm) = web_uids.get(&uid) else { continue };
+        if size < 64 * 1024 {
+            continue;
+        }
+        let creator = std::fs::read_to_string(format!("/proc/{cpid}/comm")).map(|c| c.trim().to_string()).unwrap_or_else(|_| "ended".into());
+        ctx.add(
+            Severity::Medium,
+            Category::Runtime,
+            "shm_web_user",
+            "Shared memory segment owned by the web server user",
+            None,
+            Some(format!("Segment {id}: {} KB, user {uid} (like {comm}), created by PID {cpid} ({creator}). Web malware hides copies of itself in shared memory to restore deleted files. Show with: ipcs -m -i {id}", size / 1024)),
+        );
+    }
+}
+
 fn processes(ctx: &mut Ctx) {
     let Ok(rd) = std::fs::read_dir("/proc") else { return };
     let mut n = 0;
@@ -818,5 +876,17 @@ Uid:	{uid}	{uid}	{uid}	{uid}
         assert_eq!(parse_addr("00000000:18EB", false).unwrap(), ("0.0.0.0".into(), 6379, true));
         let (a, p, public) = parse_addr("00000000000000000000000000000000:0016", true).unwrap();
         assert_eq!((a.as_str(), p, public), ("::", 22, true));
+    }
+}
+
+#[cfg(test)]
+mod shm_tests {
+    #[test]
+    fn parse_proc_sysvipc_shm() {
+        let t = "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap
+         0          5  1600              524288  1234  1240      2    33    33    33    33 1700000000 1700000000 1700000000                  4096                     0
+0x51210001          7   600                1024     9     9      0     0     0     0     0          0          0 1700000000                     0                     0
+";
+        assert_eq!(super::parse_shm(t), vec![(5, 524288, 33, 1234), (7, 1024, 0, 9)]);
     }
 }

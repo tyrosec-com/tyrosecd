@@ -3,6 +3,27 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.3
+- Ransomware detection (read only): a process that, within 60 seconds, renames 30 or more files by appending the
+  same new extension (`a.jpg` → `a.jpg.lockd`), creates the same note file (`HOW_TO_DECRYPT.txt` & co.) in 8 or more
+  folders, or overwrites 50 or more existing text files (code, HTML, CSV …) with near-random content is reported as
+  critical. Helpers a script starts once per file (`mv`, `openssl`, `gpg` …) count for the calling program. Archiving,
+  sync, backup and package tools are exempt; rsync temp files, rotation and backup suffixes do not count. The
+  detection sees every file event before the throttle for busy directories, so flooding a folder first does not hide
+  it. Note names: a keyword (restore, recover, decrypt, readme, instruction …) with any extension that is not code –
+  e.g. `Restore-My-Files.txt`, `RECOVER-<ext>-FILES.txt`, `#README.lilocked`; a plain `readme.txt` does not count. Holding
+  the process is an optional measure in the central server (off by default, needs the local key `procs`).
+- Self-hosted build runners (GitHub Actions `Runner.Listener`/`Runner.Worker`, `actions-runner`) are reported; one
+  named `SHA1HULUD` (npm worm backdoor) as critical.
+- Credential files: also access-token files of developer tools in the home folders of root and the users in `/home`
+  (`.npmrc`, `.aws/credentials`, `.git-credentials`, `.docker/config.json`, `.config/gh/hosts.yml`). A file class
+  added by an update has its own 7-day learning phase.
+- Compromise check: SysV shared-memory segments of 64 KB or more owned by the user of the web server or PHP are
+  reported (self-healing web malware keeps a copy of itself there).
+- Privilege escalation: the desktop file portal (`xdg-document-portal` running its SUID helper `fusermount3`) is no
+  longer reported.
+- Default policy: PHP session files (`sess_*`) and Solr index data are no longer monitored; PHP files there still are.
+
 ## 0.9.2
 - Reading logins from the systemd journal: if `journalctl -f` uses more than 10 % of a CPU core for 5 minutes, the
   agent stops it and reads the journal every 30 seconds from the last position instead. Old systemd versions with a

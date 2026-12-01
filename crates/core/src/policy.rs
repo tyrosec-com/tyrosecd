@@ -196,7 +196,13 @@ pub fn default_rules() -> Vec<(&'static str, ContentMode)> {
         ("**/mysql*/data/**", Ignore),
         ("**/mariadb*/data/**", Ignore),
         ("**/data/appdata_*/**", Ignore),
+        // data check 30.11.2026 (~14,700 events in 6 h on one server): PHP session files and Solr index data – no code
+        ("**/sess_*", Ignore),
+        ("**/solr/*/data/**", Ignore),
+        ("**/solr/*/*/data/**", Ignore),
         // … but code there is never legitimate: stays monitored (later rules win)
+        ("**/sess_*.php", Full),
+        ("**/solr/**/*.php", Full),
         ("**/data/appdata_*/**/*.php", Full),
         ("**/data/appdata_*/**/*.phtml", Full),
         ("**/data/appdata_*/**/*.phar", Full),
@@ -384,6 +390,14 @@ mod tests {
             "/users/apache2.4.69/logs/access_log", "/users/apache2.4.69/logs/error_log.1", "/users/mysql8.0.18/data/ibdata1", "/users/mysql8.0.18/data/binlog.000245",
             "/var/www/nextcloud/data/appdata_oce1u9kp4jmo/richdocuments/remoteData/discovery", "/users/www/app/cron.log.1"] {
             assert_eq!(p.mode_for(x), Ignore, "{x}");
+        }
+        // 30.11.: PHP sessions and Solr index data
+        for x in ["/srv/www/session/sess_k2b9q7v0l3", "/var/lib/php/sessions/sess_abc123", "/opt/solr-8.11.2/server/solr/products/data/index/_4f.cfs",
+            "/srv/solr/server/solr/main/data/tlog/tlog.0000000000000000012", "/var/solr/data/core1/data/index/segments_9"] {
+            assert_eq!(p.mode_for(x), Ignore, "{x}");
+        }
+        for x in ["/srv/www/session/sess_shell.php", "/opt/solr-8.11.2/server/solr/products/data/x.php", "/var/www/site/session.php"] {
+            assert_ne!(p.mode_for(x), Ignore, "{x}");
         }
         // code next to logs stays monitored
         for x in ["/srv/app/frontend/log/x.php", "/var/www/nextcloud/apps/richdocuments/lib/x.php", "/var/www/nextcloud/config/config.php",

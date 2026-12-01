@@ -16,6 +16,7 @@ pub mod dns;
 pub mod net;
 pub mod proc;
 pub mod procconn;
+pub mod ransom;
 pub mod system;
 
 use std::collections::{HashMap, HashSet};
@@ -201,6 +202,20 @@ fn dbus_activation(chain: &[String], exe: &str) -> bool {
     from_dbus && system && std::fs::metadata(exe).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
+/// Desktop file portal (data check 30.11.2026, 2× a day on a desktop): xdg-document-portal forks and runs the SUID helper
+/// fusermount3 to mount its FUSE file system. The agent only sees the short-lived child after it ended – with the
+/// portal's own name and image (fork before exec). Exempt only for that: same name for child and parent, root-owned
+/// portal program in a system folder, process already gone.
+fn fuse_portal(chain: &[String], exe: &str, gone: bool) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let portal = |c: &String| c == "xdg-document-po" || c == "fusermount3" || c == "fusermount";
+    gone && chain.first().is_some_and(portal)
+        && chain.get(1).is_some_and(|c| c == "xdg-document-po")
+        && (exe.ends_with("/xdg-document-portal") || exe.ends_with("/fusermount3") || exe.ends_with("/fusermount"))
+        && ["/usr/libexec/", "/usr/lib/", "/usr/lib64/", "/usr/bin/", "/bin/"].iter().any(|d| exe.starts_with(d))
+        && std::fs::metadata(exe).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
 /// E1 – privilege escalation: a process that ran as a normal user becomes root (effective) without a regular SUID
 /// program. Covers both the kernel's UID change report (setuid & co. after an exploit) and the start of a root
 /// program by a non-root parent (exploit → root shell). Package management and the agent itself are exempt.
@@ -218,7 +233,7 @@ pub fn escalation(pid: u32, prev: (Option<u32>, Option<u32>), euid: u32) -> Opti
         return None;
     }
     let chain = proc::chain(pid, 8);
-    if dbus_activation(&chain, &p.exe) {
+    if dbus_activation(&chain, &p.exe) || fuse_portal(&chain, &p.exe, p.gone) {
         return None;
     }
     let web = chain.iter().skip(1).any(|c| is_web(c));
@@ -276,6 +291,32 @@ fn disguised_kthread(p: &proc::Info) -> bool {
     looks && !p.exe.is_empty()
 }
 
+/// N5 (plan 2026-11-30): self-hosted CI runner (GitHub Actions). npm worms (Shai-Hulud, Nov 2025) register one named
+/// “SHA1HULUD” as a backdoor: whoever controls the repository can then run commands on the server. A runner the team set
+/// up on purpose is marked as known once in the central server.
+pub fn build_runner(p: &proc::Info, chain: &[String]) -> Option<Detection> {
+    let exe = base(&p.exe);
+    let c = p.cmdline.to_ascii_lowercase();
+    let runner = ["Runner.Listener", "Runner.Worker"].iter().any(|n| exe == *n || p.comm == *n)
+        || p.exe.contains("/actions-runner/")
+        || (c.contains("actions-runner") && (c.contains("run.sh") || c.contains("runsvc.sh")));
+    if !runner {
+        return None;
+    }
+    let worm = c.contains("sha1hulud") || p.exe.to_ascii_lowercase().contains("sha1hulud");
+    Some(det(
+        "build_runner",
+        if worm { "critical" } else { "high" },
+        format!("Self-hosted build runner running: {}", if worm { "SHA1HULUD (npm worm)" } else { exe }),
+        format!("{}
+Program: {}
+A self-hosted CI runner executes commands from a code repository on this server. npm worms (Shai-Hulud) install one as a backdoor. If your team runs it on purpose, mark it as known.", p.cmdline, p.exe),
+        p,
+        chain.to_vec(),
+        format!("runner|{}", p.exe),
+    ))
+}
+
 fn tunnel_or_disguise(pid: u32, p: &proc::Info, chain: &[String]) -> Option<Detection> {
     let web = chain.iter().skip(1).any(|c| is_web(c));
     if disguised_kthread(p) {
@@ -288,6 +329,9 @@ fn tunnel_or_disguise(pid: u32, p: &proc::Info, chain: &[String]) -> Option<Dete
             chain.to_vec(),
             p.exe.clone(),
         ));
+    }
+    if let Some(d) = build_runner(p, chain) {
+        return Some(d);
     }
     let t = tunnel_tool(p)?;
     let odd = odd_exe(&p.exe, (!p.gone).then_some(pid as i32)).is_some();
@@ -420,6 +464,11 @@ mod paket_a_tests {
         assert!(!disguised_kthread(&info("kworker/0:1", "", "")), "real kernel thread has no program file");
         assert!(disguised_kthread(&info("kw", "/usr/local/bin/kw", "[kworker/0:3-events] 30")), "fake name with arguments behind it");
         assert!(!disguised_kthread(&info("test", "/usr/bin/[", "[ -f /etc/passwd ]")), "the test command is no kernel thread name");
+        let r = build_runner(&info("Runner.Listener", "/home/gh/actions-runner/bin/Runner.Listener", "/home/gh/actions-runner/bin/Runner.Listener run"), &[]).unwrap();
+        assert_eq!((r.rule.as_str(), r.severity.as_str()), ("build_runner", "high"));
+        let w = build_runner(&info("Runner.Listener", "/tmp/.x/actions-runner/bin/Runner.Listener", "Runner.Listener run --name SHA1HULUD"), &[]).unwrap();
+        assert_eq!(w.severity, "critical");
+        assert!(build_runner(&info("node", "/usr/bin/node", "node server.js"), &[]).is_none());
         let d = tunnel_or_disguise(1, &info("ngrok", "/tmp/ngrok", "ngrok tcp 22"), &["ngrok".into(), "php-fpm8.3".into()]).unwrap();
         assert_eq!((d.rule.as_str(), d.severity.as_str()), ("tunnel_tool", "critical"));
     }
@@ -643,6 +692,17 @@ mod dbus_tests {
         assert!(super::dbus_activation(&c(&["sh", "dbus-daemon"]), "/bin/sh"), "root-owned system program started by dbus-daemon");
         assert!(!super::dbus_activation(&c(&["sh", "bash"]), "/bin/sh"), "other parent");
         assert!(!super::dbus_activation(&c(&["x", "dbus-daemon"]), "/tmp/x"), "not a system program");
+    }
+
+    #[test]
+    fn fuse_portal_only_narrow() {
+        let c = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let chain = c(&["xdg-document-po", "xdg-document-po", "systemd"]);
+        // /bin/sh stands in for a root-owned system program in the test environment
+        assert!(!super::fuse_portal(&chain, "/bin/sh", true), "other program name");
+        assert!(!super::fuse_portal(&chain, "/tmp/xdg-document-portal", true), "not a system folder");
+        assert!(!super::fuse_portal(&c(&["xdg-document-po", "bash"]), "/usr/libexec/xdg-document-portal", true), "other parent");
+        assert!(!super::fuse_portal(&chain, "/usr/libexec/xdg-document-portal", false), "still running → normal check");
     }
 }
 

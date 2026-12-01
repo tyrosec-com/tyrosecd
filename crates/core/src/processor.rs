@@ -46,6 +46,9 @@ pub struct Processor {
     pub pkg_window: crate::pkgwindow::PkgWindow,
     /// Large files (> `LARGE_FILE`): last full hash per path – at most once per `LARGE_REHASH`
     large_hashed: Mutex<HashMap<String, Instant>>,
+    /// Sees every real-time create/modify/rename **before** the hot-directory throttle (ransomware detection,
+    /// 0.9.3): a folder flooded on purpose must not hide mass renames. Light event: no hashes, no content.
+    pub watch: Option<Box<dyn Sink>>,
 }
 
 /// Files above this size are re-hashed at most once per `LARGE_REHASH` (data check 29.11.2026: on one server the agent
@@ -152,7 +155,7 @@ fn hx(h: &[u8; 32]) -> String {
 
 impl Processor {
     pub fn new(policy: Arc<Policy>, state: Arc<State>, sink: Box<dyn Sink>, algo: Algo) -> Processor {
-        Processor { policy, state, sink, algo, emit_diff: false, verify_patch: true, stats: Mutex::new(Stats::default()), hot: Mutex::new(HashMap::new()), hot_rescan: Mutex::new(HashMap::new()), deploy: None, pkg_window: Default::default(), large_hashed: Mutex::new(HashMap::new()) }
+        Processor { policy, state, sink, algo, emit_diff: false, verify_patch: true, stats: Mutex::new(Stats::default()), hot: Mutex::new(HashMap::new()), hot_rescan: Mutex::new(HashMap::new()), deploy: None, pkg_window: Default::default(), large_hashed: Mutex::new(HashMap::new()), watch: None }
     }
 
     /// Directories whose downgrade has expired and which should now be rescanned (once per downgrade).
@@ -382,6 +385,33 @@ impl Processor {
         };
         if origin == PkgOrigin::Pm {
             self.pkg_window.saw_pm(); // keeps the package update window open (also for throttled events)
+        }
+        if let Some(w) = self.watch.as_ref() {
+            if inp.backend != Backend::Scan && matches!(inp.op, Op::Create | Op::Modify | Op::Rename) {
+                w.emit(&Event {
+                    ts_ns: inp.ts_ns,
+                    first_ts_ns: inp.first_ts_ns,
+                    backend: inp.backend,
+                    op: inp.op,
+                    path: inp.path.clone(),
+                    old_path: inp.old_path.clone(),
+                    pid: inp.proc.as_ref().map(|p| p.pid),
+                    exe: inp.proc.as_ref().and_then(|p| p.exe.clone()),
+                    comm: inp.proc.as_ref().and_then(|p| p.comm.clone()),
+                    proc_chain: inp.proc.as_ref().map(|p| p.chain.clone()).unwrap_or_default(),
+                    mode: None,
+                    base_hash: None,
+                    new_hash: None,
+                    diff_lines: None,
+                    diff_bytes: None,
+                    meta: None,
+                    note: (origin == PkgOrigin::Pm).then(|| "pkg".to_string()),
+                    diff: None,
+                    patch: None,
+                    content: None,
+                    stored_hash: None,
+                });
+            }
         }
         if inp.backend != Backend::Scan && inp.op != Op::Overflow {
             match self.hot_check(&inp.path, origin) {
@@ -744,7 +774,7 @@ mod tests {
         let p = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(sink), Algo::Sha256);
         let mut emitted = 0;
         for i in 0..300 {
-            if p.process(input(&format!("/srv/hot/sess_{i}"))) {
+            if p.process(input(&format!("/srv/hot/item_{i}"))) {
                 emitted += 1;
             }
         }
@@ -805,6 +835,22 @@ mod tests {
         }
     }
 
+    /// The watch hook (ransomware detection) sees every event, also after the directory was throttled
+    #[test]
+    fn watch_sees_events_past_the_hot_throttle() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = State::open(&dir.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();
+        let sink = JsonlSink::open(Some(&dir.path().join("e.jsonl").to_string_lossy())).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut p = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(sink), Algo::Sha256);
+        p.watch = Some(Box::new(Collect(seen.clone())));
+        for i in 0..300 {
+            p.process(Input { op: Op::Rename, old_path: Some(format!("/srv/hot/item_{i}")), ..input(&format!("/srv/hot/item_{i}.lockd")) });
+        }
+        assert_eq!(seen.lock().unwrap().len(), 300);
+        assert!(p.stats.lock().unwrap().hot_skipped >= 99, "the throttle itself stays");
+    }
+
     /// Aggregate event “hot directory” carries `pkg` only if all write accesses came from the **verified**
     /// package manager
     #[test]
@@ -816,7 +862,7 @@ mod tests {
             let evs = Arc::new(Mutex::new(Vec::new()));
             let p = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(Collect(evs.clone())), Algo::Sha256);
             for i in 0..(HOT_PER_MIN as usize + 5) {
-                p.process(Input { proc: writer(i), ..input(&format!("/srv/hot/sess_{i}")) });
+                p.process(Input { proc: writer(i), ..input(&format!("/srv/hot/item_{i}")) });
             }
             let evs = evs.lock().unwrap();
             let hot: Vec<_> = evs.iter().filter(|e| e.note.as_deref().is_some_and(|n| n.starts_with("hot_dir_downgraded"))).collect();

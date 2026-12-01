@@ -1,0 +1,323 @@
+//! N3 (plan 2026-11-30): ransomware detection from file events with process attribution. Read only – holding the
+//! process is a separate, optional measure in the central server (off by default).
+//!
+//! Three signals per process within a 60 s window:
+//! 1. appending the same new extension on rename (`a.jpg` → `a.jpg.lockd`) to many files,
+//! 2. the same note file name created in many folders (ransom note),
+//! 3. many existing text-like files (code, HTML, CSV …) overwritten with near-random content.
+//!
+//! Exempt: verified package management (`pkg` note), and programs whose job is renaming/compressing many files.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+pub const WINDOW_S: u64 = 60;
+pub const RENAME_MIN: usize = 30;
+pub const NOTE_DIRS_MIN: usize = 8;
+pub const OVERWRITE_MIN: usize = 50;
+/// bits per byte: encrypted/compressed data is close to 8, text and code stay well below 6
+pub const ENTROPY_MIN: f64 = 7.5;
+const MAX_PROCS: usize = 256;
+const MAX_ITEMS: usize = 400;
+
+/// Programs that legitimately rename or rewrite many files (archiving, sync, rotation, backups, builds)
+const EXEMPT: &[&str] = &[
+    "rsync", "logrotate", "gzip", "gunzip", "xz", "zstd", "bzip2", "pigz", "tar", "zip", "unzip", "7z", "7za", "restic", "borg", "duplicity",
+    "rclone", "rdiff-backup", "dpkg", "apt", "apt-get", "rpm", "dnf", "yum", "zypper", "pacman", "apk", "snapd", "git", "composer",
+    "npm", "pnpm", "yarn", "bun", "pip", "pip3", "cargo", "gem", "wp", "certbot", "rsnapshot", "mysqldump", "pg_dump", "tyrosecd",
+];
+
+/// Short-lived helpers a script starts once per file (`for f in …; do openssl …; mv …; done`): counted under the
+/// calling program instead of their own PID, otherwise every file would be a new process.
+const HELPERS: &[&str] = &["mv", "cp", "openssl", "gpg", "ccrypt", "sed", "dd", "cat", "tee", "base64", "xargs", "find", "rename", "install"];
+
+/// Key for the per-process window: own PID, or for helpers the calling program (proc chain without the helper)
+pub fn proc_key(pid: i32, comm: &str, chain: &[String]) -> String {
+    if HELPERS.contains(&comm) && chain.len() > 1 {
+        format!("chain:{}", chain[1..].join("<"))
+    } else {
+        format!("pid:{pid}")
+    }
+}
+
+/// Extensions whose content is normally text (low entropy). Overwriting these with random data is suspicious;
+/// images or archives are high-entropy anyway and are not counted for signal 3.
+const TEXTLIKE: &[&str] = &[
+    "php", "phtml", "inc", "js", "mjs", "css", "html", "htm", "twig", "tpl", "txt", "md", "json", "xml", "yml", "yaml", "csv", "sql", "ini",
+    "conf", "env", "py", "rb", "sh", "svg", "log",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Finding {
+    /// "rename_extension" | "ransom_note" | "overwrite_random"
+    pub signal: &'static str,
+    pub count: usize,
+    pub detail: String,
+    pub examples: Vec<String>,
+}
+
+#[derive(Default)]
+struct ProcState {
+    last: u64,
+    /// (time, new extension, path)
+    renames: VecDeque<(u64, String, String)>,
+    /// note file name → folders (with time)
+    notes: HashMap<String, VecDeque<(u64, String)>>,
+    /// (time, path) of overwritten text-like files that look random
+    overwrites: VecDeque<(u64, String)>,
+    reported: bool,
+}
+
+#[derive(Default)]
+pub struct Detector {
+    procs: HashMap<String, ProcState>,
+}
+
+pub fn exempt(comm: &str, exe: &str) -> bool {
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    EXEMPT.iter().any(|e| *e == comm || *e == base)
+}
+
+fn ext(name: &str) -> Option<&str> {
+    let (stem, e) = name.rsplit_once('.')?;
+    (!stem.is_empty() && !e.is_empty() && e.len() <= 16 && !e.contains('/')).then_some(e)
+}
+
+/// `a.jpg` → `a.jpg.lockd`: the old file name is the start of the new one, followed by exactly one new extension.
+/// rsync/atomic writes (`.a.jpg.Xy12Ab` → `a.jpg`, `a.jpg.tmp` → `a.jpg`) do not match.
+pub fn appended_extension(old: &str, new: &str) -> Option<String> {
+    let (od, on) = old.rsplit_once('/')?;
+    let (nd, nn) = new.rsplit_once('/')?;
+    if od != nd || on.is_empty() || on.starts_with('.') {
+        return None;
+    }
+    let rest = nn.strip_prefix(on)?.strip_prefix('.')?;
+    let ok = !rest.is_empty() && rest.len() <= 24 && !rest.contains('.') && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    // routine suffixes of editors, backups and rotation
+    let routine = ["bak", "old", "orig", "tmp", "swp", "save", "backup", "1", "0", "gz", "xz", "zst", "bz2", "part", "new", "dist", "disabled", "rej"];
+    (ok && !routine.contains(&rest.to_ascii_lowercase().as_str())).then(|| rest.to_string())
+}
+
+/// File name that looks like a ransom note. Families name them differently (LockBit `Restore-My-Files.txt`,
+/// BlackCat `RECOVER-<ext>-FILES.txt`, Akira `akira_readme.txt`, Lilocked `#README.lilocked` …): a keyword plus any
+/// extension that is not code. A plain `readme.txt`/`README.md` is left out – plugin and package installs create it in
+/// many folders; families using exactly that name also rename every file, which signal 1 catches.
+pub fn note_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    let words = ["readme", "read_me", "read-me", "decrypt", "recover", "restore", "how_to", "how-to", "howto", "ransom", "unlock", "your_files",
+        "your-files", "!!!", "_help_", "help_decrypt", "instruction", "attention", "locked", "encrypted"];
+    let code = ["php", "phtml", "inc", "js", "mjs", "css", "json", "xml", "yml", "yaml", "py", "rb", "sh", "twig", "tpl", "lock", "sql", "conf", "ini"];
+    let ext_ok = l.rsplit_once('.').is_none_or(|(_, e)| !code.contains(&e));
+    let plain = matches!(l.as_str(), "readme" | "readme.txt" | "readme.md" | "readme.html" | "readme.htm" | "readme.rst" | "readme.markdown");
+    ext_ok && !plain && words.iter().any(|w| l.contains(w))
+}
+
+/// Shannon entropy in bits per byte
+pub fn entropy(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut n = [0usize; 256];
+    for b in data {
+        n[*b as usize] += 1;
+    }
+    let len = data.len() as f64;
+    n.iter().filter(|c| **c > 0).map(|c| {
+        let p = *c as f64 / len;
+        -p * p.log2()
+    }).sum()
+}
+
+pub fn textlike(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ext(name).is_some_and(|e| TEXTLIKE.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+impl Detector {
+    fn state(&mut self, key: &str, now: u64) -> &mut ProcState {
+        if !self.procs.contains_key(key) && self.procs.len() >= MAX_PROCS {
+            // drop the process that was quiet longest
+            if let Some(old) = self.procs.iter().min_by_key(|(_, s)| s.last).map(|(p, _)| p.clone()) {
+                self.procs.remove(&old);
+            }
+        }
+        let s = self.procs.entry(key.to_string()).or_default();
+        s.last = now;
+        let cut = now.saturating_sub(WINDOW_S);
+        while s.renames.front().is_some_and(|r| r.0 < cut) {
+            s.renames.pop_front();
+        }
+        while s.overwrites.front().is_some_and(|r| r.0 < cut) {
+            s.overwrites.pop_front();
+        }
+        for v in s.notes.values_mut() {
+            while v.front().is_some_and(|r| r.0 < cut) {
+                v.pop_front();
+            }
+        }
+        s.notes.retain(|_, v| !v.is_empty());
+        s
+    }
+
+    /// Rename event. Returns a finding once per process.
+    pub fn rename(&mut self, key: &str, now: u64, old: &str, new: &str) -> Option<Finding> {
+        let e = appended_extension(old, new)?;
+        let s = self.state(key, now);
+        if s.renames.len() < MAX_ITEMS {
+            s.renames.push_back((now, e.clone(), new.to_string()));
+        }
+        let same: Vec<&(u64, String, String)> = s.renames.iter().filter(|r| r.1 == e).collect();
+        if same.len() >= RENAME_MIN && !s.reported {
+            s.reported = true;
+            return Some(Finding {
+                signal: "rename_extension",
+                count: same.len(),
+                detail: format!("{} files renamed to *.{e} within {WINDOW_S} s", same.len()),
+                examples: same.iter().rev().take(5).map(|r| r.2.clone()).collect(),
+            });
+        }
+        None
+    }
+
+    /// File created. Returns a finding once per process if the same note name appears in many folders.
+    pub fn create(&mut self, key: &str, now: u64, path: &str) -> Option<Finding> {
+        let (dir, name) = path.rsplit_once('/')?;
+        if !note_name(name) {
+            return None;
+        }
+        let s = self.state(key, now);
+        let v = s.notes.entry(name.to_string()).or_default();
+        if v.len() < MAX_ITEMS && !v.iter().any(|(_, d)| d == dir) {
+            v.push_back((now, dir.to_string()));
+        }
+        let dirs: HashSet<&str> = v.iter().map(|(_, d)| d.as_str()).collect();
+        let n = dirs.len();
+        let examples: Vec<String> = v.iter().rev().take(5).map(|(_, d)| format!("{d}/{name}")).collect();
+        if n >= NOTE_DIRS_MIN && !s.reported {
+            s.reported = true;
+            return Some(Finding { signal: "ransom_note", count: n, detail: format!("note “{name}” created in {n} folders within {WINDOW_S} s"), examples });
+        }
+        None
+    }
+
+    /// An existing text-like file was rewritten; `head` = its first bytes (≤ 4 KB). Returns a finding once per process.
+    pub fn overwrite(&mut self, key: &str, now: u64, path: &str, head: &[u8]) -> Option<Finding> {
+        if !textlike(path) || head.len() < 256 || entropy(head) < ENTROPY_MIN {
+            return None;
+        }
+        let s = self.state(key, now);
+        if s.overwrites.len() < MAX_ITEMS {
+            s.overwrites.push_back((now, path.to_string()));
+        }
+        if s.overwrites.len() >= OVERWRITE_MIN && !s.reported {
+            s.reported = true;
+            return Some(Finding {
+                signal: "overwrite_random",
+                count: s.overwrites.len(),
+                detail: format!("{} text files overwritten with near-random content within {WINDOW_S} s", s.overwrites.len()),
+                examples: s.overwrites.iter().rev().take(5).map(|r| r.1.clone()).collect(),
+            });
+        }
+        None
+    }
+
+    /// Process ended: forget it
+    pub fn forget(&mut self, key: &str) {
+        self.procs.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appended_extensions() {
+        assert_eq!(appended_extension("/var/www/a/img.jpg", "/var/www/a/img.jpg.lockd").as_deref(), Some("lockd"));
+        assert_eq!(appended_extension("/srv/x/report", "/srv/x/report.crypt").as_deref(), Some("crypt"));
+        // not ransomware: rsync temp → final, atomic write, rotation, backups, other folder
+        assert_eq!(appended_extension("/var/www/a/.img.jpg.Ab12Cd", "/var/www/a/img.jpg"), None);
+        assert_eq!(appended_extension("/etc/x.conf.tmp", "/etc/x.conf"), None);
+        assert_eq!(appended_extension("/var/log/app.log", "/var/log/app.log.1"), None);
+        assert_eq!(appended_extension("/var/www/a/x.php", "/var/www/a/x.php.bak"), None);
+        assert_eq!(appended_extension("/var/www/a/x.php", "/var/www/b/x.php.lockd"), None);
+        assert_eq!(appended_extension("/var/www/a/x.php", "/var/www/a/x.php.a.b"), None);
+    }
+
+    #[test]
+    fn rename_wave_reported_once() {
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..40 {
+            if let Some(f) = d.rename("pid:100", 1000 + i / 4, &format!("/var/www/site/f{i}.php"), &format!("/var/www/site/f{i}.php.k3y")) {
+                assert!(hit.is_none(), "only once");
+                hit = Some((i, f));
+            }
+        }
+        let (i, f) = hit.unwrap();
+        assert_eq!(i as usize, RENAME_MIN - 1);
+        assert_eq!(f.signal, "rename_extension");
+        assert!(f.detail.contains("*.k3y"), "{}", f.detail);
+        // mixed extensions (editor backups of many tools) and a slow pace stay quiet
+        let mut d = Detector::default();
+        for i in 0..100u64 {
+            assert!(d.rename("pid:7", 1000 + i * 3, &format!("/srv/a/f{i}.txt"), &format!("/srv/a/f{i}.txt.e{}", i % 7)).is_none());
+        }
+    }
+
+    #[test]
+    fn ransom_notes() {
+        assert!(note_name("HOW_TO_DECRYPT.txt") && note_name("README_RECOVER_FILES.html") && note_name("!!!READ_ME!!!.txt"));
+        for n in ["Restore-My-Files.txt", "RECOVER-a1b2c3-FILES.txt", "akira_readme.txt", "#README.lilocked", "How To Restore Your Files.txt", "README_TO_DECRYPT.html", "3f9k2.README.txt"] {
+            assert!(note_name(n), "{n}");
+        }
+        assert!(!note_name("README.md") && !note_name("readme.txt") && !note_name("restore.php") && !note_name("index.html") && !note_name("composer.lock"));
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..10 {
+            hit = hit.or(d.create("pid:55", 2000, &format!("/var/www/site/dir{i}/HOW_TO_DECRYPT.txt")));
+        }
+        assert_eq!(hit.unwrap().count, NOTE_DIRS_MIN);
+        // same folder many times → one folder only
+        let mut d = Detector::default();
+        for _ in 0..50 {
+            assert!(d.create("pid:56", 2000, "/var/www/site/HOW_TO_DECRYPT.txt").is_none());
+        }
+    }
+
+    #[test]
+    fn entropy_and_overwrites() {
+        let text = b"<?php echo 'hello world'; // a perfectly normal line of PHP code that repeats\n".repeat(20);
+        assert!(entropy(&text) < 5.5);
+        // pseudo-random bytes (xorshift)
+        let mut x: u64 = 0x9E3779B97F4A7C15;
+        let random: Vec<u8> = (0..4096).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x & 0xff) as u8 }).collect();
+        assert!(entropy(&random) > 7.9);
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..60 {
+            hit = hit.or(d.overwrite("pid:9", 3000, &format!("/var/www/site/f{i}.php"), &random));
+        }
+        assert_eq!(hit.unwrap().signal, "overwrite_random");
+        // images are high-entropy anyway → never counted
+        let mut d = Detector::default();
+        for i in 0..100 {
+            assert!(d.overwrite("pid:9", 3000, &format!("/var/www/site/img{i}.jpg"), &random).is_none());
+            assert!(d.overwrite("pid:9", 3000, &format!("/var/www/site/f{i}.php"), &text).is_none());
+        }
+    }
+
+    #[test]
+    fn exempt_programs_and_window() {
+        assert!(exempt("rsync", "/usr/bin/rsync") && exempt("x", "/usr/bin/logrotate") && !exempt("kworker", "/tmp/.x/kworker"));
+        assert!(!exempt("php-fpm8.2", "/usr/sbin/php-fpm8.2"), "web ransomware runs as PHP");
+        // a script calling mv once per file is counted as one program
+        let chain = |c: &str| vec![c.to_string(), "bash".to_string(), "sshd".to_string()];
+        assert_eq!(proc_key(10, "mv", &chain("mv")), proc_key(11, "mv", &chain("mv")));
+        assert_eq!(proc_key(10, "python3", &chain("python3")), "pid:10");
+        // older entries leave the window
+        let mut d = Detector::default();
+        for i in 0..100u64 {
+            assert!(d.rename("pid:1", i * 5, &format!("/srv/a/f{i}.doc"), &format!("/srv/a/f{i}.doc.enc")).is_none());
+        }
+    }
+}

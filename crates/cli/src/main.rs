@@ -631,6 +631,85 @@ impl Sink for RecentPhpSink {
     }
 }
 
+/// N3 (plan 2026-11-30): ransomware patterns from file events (rename with an appended extension, ransom notes,
+/// text files overwritten with random data). Reports only; holding the process is an optional central measure.
+struct RansomSink {
+    det: std::sync::Mutex<tyrosd_detect::ransom::Detector>,
+    /// cheap pre-filter for signal 3: text-like files modified per process key in the current minute – the file head
+    /// is only read once a process modified many of them
+    mods: std::sync::Mutex<std::collections::HashMap<String, (u64, usize, usize)>>,
+    spool: Arc<Spool>,
+}
+
+impl Sink for RansomSink {
+    fn emit(&self, e: &tyrosd_core::Event) {
+        use tyrosd_detect::ransom;
+        if !matches!(e.op, tyrosd_core::Op::Create | tyrosd_core::Op::Modify | tyrosd_core::Op::Rename) {
+            return;
+        }
+        let note = e.note.as_deref().unwrap_or("");
+        let comm = e.comm.as_deref().unwrap_or("");
+        let exe = e.exe.as_deref().unwrap_or("");
+        if note.split(',').any(|n| n == "pkg") || ransom::exempt(comm, exe) {
+            return;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let key = ransom::proc_key(e.pid.unwrap_or(0), comm, &e.proc_chain);
+        let found = match e.op {
+            tyrosd_core::Op::Rename => e.old_path.as_deref().and_then(|old| self.det.lock().unwrap().rename(&key, now, old, &e.path)),
+            tyrosd_core::Op::Create => self.det.lock().unwrap().create(&key, now, &e.path),
+            _ => {
+                if !ransom::textlike(&e.path) {
+                    return;
+                }
+                let hot = {
+                    let mut m = self.mods.lock().unwrap();
+                    if m.len() > 512 {
+                        m.retain(|_, v| now.saturating_sub(v.0) < ransom::WINDOW_S);
+                    }
+                    let v = m.entry(key.clone()).or_insert((now, 0, 0));
+                    if now.saturating_sub(v.0) >= ransom::WINDOW_S {
+                        *v = (now, 0, 0);
+                    }
+                    v.1 += 1;
+                    // read the file head only once a program rewrote many text files, and at most 200 times a minute
+                    // (cache folders rewrite thousands of PHP files; 50 random-looking ones are enough for the alarm)
+                    let read = v.1 >= 20 && v.2 < 200;
+                    if read {
+                        v.2 += 1;
+                    }
+                    read
+                };
+                if !hot {
+                    return;
+                }
+                let mut head = vec![0u8; 4096];
+                let n = std::fs::File::open(&e.path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+                head.truncate(n);
+                self.det.lock().unwrap().overwrite(&key, now, &e.path, &head)
+            }
+        };
+        let Some(f) = found else { return };
+        let who = if comm.is_empty() { "unknown process".to_string() } else { comm.to_string() };
+        let _ = self.spool.push(
+            tyrosd_core::now_ns(),
+            pb::envelope::Body::Detection(pb::Detection {
+                rule: "ransomware".into(),
+                severity: "critical".into(),
+                title: format!("Possible ransomware: {who} ({})", f.detail),
+                detail: format!("Signal: {}
+Examples:
+{}", f.signal, f.examples.join("
+")),
+                pid: e.pid.unwrap_or(0).max(0) as u32,
+                exe: exe.to_string(),
+                proc_chain: e.proc_chain.clone(),
+                key: format!("ransomware|{key}|{}", f.signal),
+            }),
+        );
+    }
+}
+
 /// Real-time malware check (security plan, item 5): every new/changed PHP/JS file in web directories
 /// is checked against the patterns of the compromise check. Own thread with a bounded queue, so that
 /// large deploys do not slow down monitoring. If the queue is full, nothing is silently dropped
@@ -875,6 +954,8 @@ fn run_agent(config: &str) -> Result<()> {
         sinks.push(Box::new(JsonlSink::open(Some(j))?));
     }
     let mut p = Processor::new(Arc::new(Policy::default_policy()), state.clone(), Box::new(MultiSink(sinks)), Algo::Sha256);
+    // ransomware patterns see every event before the hot-directory throttle (lab run 30.11.2026)
+    p.watch = Some(Box::new(RansomSink { det: Default::default(), mods: Default::default(), spool: spool.clone() }));
     p.deploy = Some(tyrosd_core::deploy::DeployWindow::new(format!("{}/deploy.json", cfg.data_dir)));
     let proc = Arc::new(p);
     install_signal_handler();
@@ -1160,7 +1241,11 @@ fn run_agent(config: &str) -> Result<()> {
             let comm = p.comm.clone().unwrap_or_default();
             let exe = p.exe.clone().unwrap_or_default();
             let web = p.chain.iter().skip(1).any(|c| c.starts_with("php") || matches!(c.as_str(), "apache2" | "httpd" | "nginx" | "lsphp" | "frankenphp"));
-            let what = if credaccess::class(&path) == "shadow" { "Password database" } else { "Private SSH key" };
+            let what = match credaccess::class(&path) {
+                "shadow" => "Password database",
+                "ssh_key" => "Private SSH key",
+                _ => "Access token file",
+            };
             let d = pb::Detection {
                 rule: "credential_access".into(),
                 severity: if web { "critical" } else { "high" }.into(),

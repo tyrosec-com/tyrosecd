@@ -27,12 +27,18 @@ pub fn routine(comm: &str, exe: &str) -> bool {
     AUTH.iter().any(|a| *a == comm || *a == base) || crate::decoy::routine_reader(comm)
 }
 
+/// Token and credential files of developer tools (N5, plan 2026-11-30): npm worms (Shai-Hulud) and malicious packages
+/// steal exactly these. Relative to a home folder.
+pub const TOKEN_FILES: &[&str] = &[".npmrc", ".aws/credentials", ".git-credentials", ".docker/config.json", ".config/gh/hosts.yml"];
+
 /// File class for the learned profile and the report
 pub fn class(path: &str) -> &'static str {
     if path.starts_with("/etc/") {
         "shadow"
-    } else {
+    } else if path.contains("/.ssh/") {
         "ssh_key"
+    } else {
+        "token"
     }
 }
 
@@ -44,6 +50,13 @@ pub fn targets() -> Vec<String> {
         homes.extend(rd.flatten().take(500).map(|e| e.path()));
     }
     for h in homes {
+        for t in TOKEN_FILES {
+            let f = h.join(t);
+            // regular files only (no symlinks)
+            if std::fs::symlink_metadata(&f).is_ok_and(|m| m.file_type().is_file()) {
+                v.push(f.to_string_lossy().into_owned());
+            }
+        }
         let Ok(rd) = std::fs::read_dir(h.join(".ssh")) else { continue };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
@@ -64,6 +77,8 @@ pub struct Profile {
     path: String,
     since: i64,
     seen: Vec<String>,
+    /// start of the learning phase per file class – a class added by an update (tokens, 0.9.3) learns on its own
+    classes: std::collections::BTreeMap<String, i64>,
 }
 
 impl Profile {
@@ -71,7 +86,13 @@ impl Profile {
         let v: serde_json::Value = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let since = v["since"].as_i64().unwrap_or(now);
         let seen = v["seen"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-        let p = Profile { path: path.to_string(), since, seen };
+        let mut classes: std::collections::BTreeMap<String, i64> =
+            v["classes"].as_object().map(|o| o.iter().filter_map(|(k, x)| x.as_i64().map(|t| (k.clone(), t))).collect()).unwrap_or_default();
+        // classes of agents before 0.9.3 started with the profile
+        for c in ["shadow", "ssh_key"] {
+            classes.entry(c.to_string()).or_insert(since);
+        }
+        let p = Profile { path: path.to_string(), since, seen, classes };
         if v.is_null() {
             p.save();
         }
@@ -79,16 +100,32 @@ impl Profile {
     }
 
     fn save(&self) {
-        let _ = std::fs::write(&self.path, serde_json::json!({ "since": self.since, "seen": self.seen }).to_string());
+        let _ = std::fs::write(&self.path, serde_json::json!({ "since": self.since, "seen": self.seen, "classes": self.classes }).to_string());
     }
 
     pub fn learning(&self, now: i64) -> bool {
         now - self.since < LEARN_S
     }
 
-    /// Record a reader; true = report it (unknown program after the learning phase)
+    /// Record a reader; true = report it (unknown program after the learning phase of its file class)
     pub fn note(&mut self, key: &str, now: i64) -> bool {
         if self.seen.iter().any(|s| s == key) {
+            return false;
+        }
+        let class = key.split('|').next().unwrap_or("").to_string();
+        let start = match self.classes.get(&class) {
+            Some(t) => *t,
+            None => {
+                self.classes.insert(class, now);
+                self.save();
+                now
+            }
+        };
+        if now - start < LEARN_S {
+            if self.seen.len() < MAX_SEEN {
+                self.seen.push(key.to_string());
+                self.save();
+            }
             return false;
         }
         if self.seen.len() < MAX_SEEN {
@@ -160,6 +197,8 @@ mod tests {
         assert!(!routine("python3", "/usr/bin/python3.12"));
         assert_eq!(class("/etc/shadow"), "shadow");
         assert_eq!(class("/root/.ssh/id_ed25519"), "ssh_key");
+        assert_eq!(class("/home/dev/.npmrc"), "token");
+        assert_eq!(class("/root/.aws/credentials"), "token");
     }
 
     #[test]
@@ -178,5 +217,23 @@ mod tests {
         assert!(!p2.note("shadow|/usr/bin/cat", later), "only once");
         drop(p);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_class_learns_on_its_own() {
+        let dir = std::env::temp_dir().join(format!("tyrosd-cred-cls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.json").to_string_lossy().into_owned();
+        // profile of an older agent: learning long over, no "classes"
+        let t0 = 1_800_000_000;
+        std::fs::write(&f, serde_json::json!({"since": t0, "seen": ["shadow|/usr/bin/x"]}).to_string()).unwrap();
+        let now = t0 + 30 * 86400;
+        let mut p = Profile::load(&f, now);
+        assert!(p.note("shadow|/usr/bin/perl", now), "old class: reported");
+        assert!(!p.note("token|/usr/bin/node", now), "new class: learns first");
+        let mut p = Profile::load(&f, now + LEARN_S + 1);
+        assert!(!p.note("token|/usr/bin/node", now + LEARN_S + 1), "learned");
+        assert!(p.note("token|/tmp/x/stealer", now + LEARN_S + 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
