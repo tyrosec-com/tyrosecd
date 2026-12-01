@@ -3,6 +3,22 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.4
+- "Last words": when the agent is stopped, the stop report names who did it – the sender of the signal, or for
+  `systemctl stop` the matching command from the process memory – with user, process chain and SSH client address.
+- Ransomware detection: also mass deletion (wiper) – 200 or more files deleted by one program within 60 seconds,
+  outside caches, build output, sessions, temporary and backup folders. The detection now also sees deletions.
+- Web log: a newly created archive or database dump (`.zip`, `.tar.*`, `.sql*`, `.7z` …) downloaded through the website
+  (1 MB or more served) is reported as critical.
+- Lateral movement: a new outgoing SSH or database/cache connection (22, 3306, 5432, 6379, 27017, 9200, 11211, 5984) to
+  another host from a process outside an admin's SSH session is reported; wanted targets are learned silently during
+  the first 7 days (`/var/lib/tyrosecd/lateral.txt`).
+- An AppImage unmounting itself on exit (`fusermount -u … /tmp/.mount_*`, e.g. Collabora Office) is no longer reported
+  as a suspicious command.
+- Privilege escalation: no longer reported for the `sudo` part of a shell pipeline (`… | sudo -S …`) that already
+  ended, and for D-Bus service activation when the parent `dbus-daemon` is no longer visible (previous user is the
+  D-Bus system user, program is a root-owned system program).
+
 ## 0.9.3
 - Ransomware detection (read only): a process that, within 60 seconds, renames 30 or more files by appending the
   same new extension (`a.jpg` → `a.jpg.lockd`), creates the same note file (`HOW_TO_DECRYPT.txt` & co.) in 8 or more

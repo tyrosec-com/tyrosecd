@@ -113,6 +113,15 @@ pub fn parse_line(line: &str) -> Option<Req> {
     })
 }
 
+/// Archive or database dump – a typical way to carry data off through the website (L6, 0.9.4)
+pub fn is_archive(p: &str) -> bool {
+    let l = p.to_ascii_lowercase();
+    [".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".gz", ".7z", ".rar", ".sql", ".sql.gz", ".dump", ".bak"].iter().any(|e| l.ends_with(e))
+}
+
+/// at least this many bytes served count as a real download of an archive
+pub const ARCHIVE_MIN_BYTES: u64 = 1024 * 1024;
+
 fn is_php(p: &str) -> bool {
     let l = p.to_ascii_lowercase();
     [".php", ".phtml", ".phar", ".php5", ".php7", ".pht"].iter().any(|e| l.ends_with(e))
@@ -165,9 +174,9 @@ pub struct RecentPhp {
 impl RecentPhp {
     pub const KEEP_S: i64 = 7 * 86400;
 
-    /// Record a file event (only created/renamed PHP files in web directories)
+    /// Record a file event (created/renamed PHP files and archives/dumps in web directories)
     pub fn note(&self, path: &str, comm: &str) {
-        if !is_php(path) || !(path.starts_with("/var/www/") || path.starts_with("/srv/") || path.starts_with("/home/")) {
+        if !(is_php(path) || is_archive(path)) || !(path.starts_with("/var/www/") || path.starts_with("/srv/") || path.starts_with("/home/")) {
             return;
         }
         let mut f = self.files.lock().unwrap();
@@ -183,7 +192,7 @@ impl RecentPhp {
 
     /// Does the URL path (end of the file path) match a newly created file?
     pub fn find(&self, url_path: &str) -> Option<(String, i64, String)> {
-        if !is_php(url_path) || url_path.len() < 5 {
+        if !(is_php(url_path) || is_archive(url_path)) || url_path.len() < 5 {
             return None;
         }
         let cut = now_s() - Self::KEEP_S;
@@ -418,8 +427,24 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
             return out;
         }
 
+        // 1a. a newly created archive or dump is downloaded (L6): data leaving through the website
+        if r.status == 200 && r.size >= ARCHIVE_MIN_BYTES && is_archive(&r.path) {
+            if let Some((file, t, comm)) = self.recent.find(&r.path) {
+                if self.once(&format!("archive|{file}|{}", r.ip)) {
+                    let age_h = (now_s() - t) / 3600;
+                    out.push(Self::detection(
+                        "web_archive_downloaded",
+                        "critical",
+                        "Newly created archive downloaded from the website",
+                        format!("{who}\nFile {file}, created {age_h} h ago{}\n{} MB served", if comm.is_empty() { String::new() } else { format!(" by {comm}") }, r.size / 1024 / 1024),
+                        format!("{file}|{}", r.ip),
+                    ));
+                }
+                return out;
+            }
+        }
         // 1. a newly created PHP file is requested
-        if ok {
+        if ok && is_php(&r.path) {
             if let Some((file, t, comm)) = self.recent.find(&r.path) {
                 if self.once(&format!("new_php|{file}|{}", r.ip)) {
                     let by_web = web_process(&comm);
@@ -1151,6 +1176,20 @@ mod tests {
         assert!(t.lines().is_empty()); // detects rotation …
         assert_eq!(t.lines(), vec!["new"]); // … and reads the new file from the start
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_archive_download_is_critical() {
+        let recent = Arc::new(RecentPhp::default());
+        recent.note("/var/www/shop/public/dump-2026.sql.gz", "php-fpm8.2");
+        let mut a = Analyzer::new(recent.clone());
+        let big = parse_line(r#"203.0.113.9 - - [15/Nov/2026:10:00:00 +0100] "GET /dump-2026.sql.gz HTTP/1.1" 200 52428800 "-" "x""#).unwrap();
+        assert!(matches!(&a.feed(&big, "l")[..], [Out::Detect(d)] if d.rule == "web_archive_downloaded" && d.severity == "critical" && d.detail.contains("50 MB")));
+        // small response (error page) or an old archive: not this rule
+        let small = parse_line(r#"203.0.113.9 - - [15/Nov/2026:10:00:00 +0100] "GET /dump-2026.sql.gz HTTP/1.1" 200 900 "-" "x""#).unwrap();
+        assert!(!a.feed(&small, "l").iter().any(|o| matches!(o, Out::Detect(d) if d.rule == "web_archive_downloaded")));
+        let other = parse_line(r#"203.0.113.9 - - [15/Nov/2026:10:00:00 +0100] "GET /catalog-2025.zip HTTP/1.1" 200 52428800 "-" "x""#).unwrap();
+        assert!(!a.feed(&other, "l").iter().any(|o| matches!(o, Out::Detect(d) if d.rule == "web_archive_downloaded")));
     }
 
     #[test]

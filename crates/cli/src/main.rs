@@ -644,7 +644,7 @@ struct RansomSink {
 impl Sink for RansomSink {
     fn emit(&self, e: &tyrosd_core::Event) {
         use tyrosd_detect::ransom;
-        if !matches!(e.op, tyrosd_core::Op::Create | tyrosd_core::Op::Modify | tyrosd_core::Op::Rename) {
+        if !matches!(e.op, tyrosd_core::Op::Create | tyrosd_core::Op::Modify | tyrosd_core::Op::Rename | tyrosd_core::Op::Delete) {
             return;
         }
         let note = e.note.as_deref().unwrap_or("");
@@ -658,6 +658,7 @@ impl Sink for RansomSink {
         let found = match e.op {
             tyrosd_core::Op::Rename => e.old_path.as_deref().and_then(|old| self.det.lock().unwrap().rename(&key, now, old, &e.path)),
             tyrosd_core::Op::Create => self.det.lock().unwrap().create(&key, now, &e.path),
+            tyrosd_core::Op::Delete => self.det.lock().unwrap().delete(&key, now, &e.path),
             _ => {
                 if !ransom::textlike(&e.path) {
                     return;
@@ -1423,7 +1424,7 @@ fn run_agent(config: &str) -> Result<()> {
     mon.run_until_stop()?;
     let _ = spool.push(
         tyrosd_core::now_ns(),
-        pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "stop".into(), host: None, detail: if UPDATE_APPLIED.load(Ordering::SeqCst) { "update".into() } else { "SIGTERM".into() } }),
+        pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "stop".into(), host: None, detail: if UPDATE_APPLIED.load(Ordering::SeqCst) { "update".into() } else { format!("SIGTERM{}", monitor::stopped_by()) } }),
     );
     stop.store(true, Ordering::Relaxed);
     let _ = sender_thread.join();

@@ -190,6 +190,13 @@ pub fn running(min_age: Duration) -> Vec<i32> {
     with(|t| t.map.iter().filter(|(_, (e, at))| e.exited.is_none() && at.elapsed() >= min_age).map(|(p, _)| *p).collect())
 }
 
+/// Processes started within `within` (newest first) – e.g. the `systemctl stop` that made systemd stop the agent
+pub fn recent(within: Duration) -> Vec<Entry> {
+    let mut v: Vec<(Instant, Entry)> = with(|t| t.map.values().filter(|(_, at)| at.elapsed() <= within).map(|(e, at)| (*at, e.clone())).collect());
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|(_, e)| e).collect()
+}
+
 pub fn len() -> usize {
     with(|t| t.map.len())
 }

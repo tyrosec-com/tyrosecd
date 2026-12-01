@@ -4,7 +4,8 @@
 //! Three signals per process within a 60 s window:
 //! 1. appending the same new extension on rename (`a.jpg` → `a.jpg.lockd`) to many files,
 //! 2. the same note file name created in many folders (ransom note),
-//! 3. many existing text-like files (code, HTML, CSV …) overwritten with near-random content.
+//! 3. many existing text-like files (code, HTML, CSV …) overwritten with near-random content,
+//! 4. mass deletion (wiper, 0.9.4): many files deleted by one program – caches, build output and temp folders excluded.
 //!
 //! Exempt: verified package management (`pkg` note), and programs whose job is renaming/compressing many files.
 
@@ -14,6 +15,8 @@ pub const WINDOW_S: u64 = 60;
 pub const RENAME_MIN: usize = 30;
 pub const NOTE_DIRS_MIN: usize = 8;
 pub const OVERWRITE_MIN: usize = 50;
+/// Signal 4 (wiper, 0.9.4): deleted files of one program within the window
+pub const DELETE_MIN: usize = 200;
 /// bits per byte: encrypted/compressed data is close to 8, text and code stay well below 6
 pub const ENTROPY_MIN: f64 = 7.5;
 const MAX_PROCS: usize = 256;
@@ -64,6 +67,8 @@ struct ProcState {
     notes: HashMap<String, VecDeque<(u64, String)>>,
     /// (time, path) of overwritten text-like files that look random
     overwrites: VecDeque<(u64, String)>,
+    /// (time, path) of deleted files (outside caches/build output)
+    deletes: VecDeque<(u64, String)>,
     reported: bool,
 }
 
@@ -127,6 +132,18 @@ pub fn entropy(data: &[u8]) -> f64 {
     }).sum()
 }
 
+/// Folders whose content is regenerated and emptied in bulk on purpose
+pub fn disposable(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    ["/cache/", "/caches/", "/.cache/", "/tmp/", "/temp/", "/var/tmp/", "/sessions/", "/session/", "/node_modules/", "/.next/", "/dist/",
+        "/build/", "/target/", "/var/cache/", "/storage/framework/", "/storage/logs/", "/var/log/", "/.git/", "/vendor/", "/backup", "/backups/",
+        "/trash/", "/.trash", "/thumbs/", "/thumbnails/", "/var/lib/docker/", "/var/lib/containerd/"]
+        .iter()
+        .any(|d| l.contains(d))
+        || l.starts_with("/tmp/")
+        || l.starts_with("/dev/shm/")
+}
+
 pub fn textlike(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     ext(name).is_some_and(|e| TEXTLIKE.contains(&e.to_ascii_lowercase().as_str()))
@@ -148,6 +165,9 @@ impl Detector {
         }
         while s.overwrites.front().is_some_and(|r| r.0 < cut) {
             s.overwrites.pop_front();
+        }
+        while s.deletes.front().is_some_and(|r| r.0 < cut) {
+            s.deletes.pop_front();
         }
         for v in s.notes.values_mut() {
             while v.front().is_some_and(|r| r.0 < cut) {
@@ -215,6 +235,27 @@ impl Detector {
                 count: s.overwrites.len(),
                 detail: format!("{} text files overwritten with near-random content within {WINDOW_S} s", s.overwrites.len()),
                 examples: s.overwrites.iter().rev().take(5).map(|r| r.1.clone()).collect(),
+            });
+        }
+        None
+    }
+
+    /// File deleted. Caches, build output, sessions and temp folders do not count (they are emptied in bulk on purpose).
+    pub fn delete(&mut self, key: &str, now: u64, path: &str) -> Option<Finding> {
+        if disposable(path) {
+            return None;
+        }
+        let s = self.state(key, now);
+        if s.deletes.len() < MAX_ITEMS {
+            s.deletes.push_back((now, path.to_string()));
+        }
+        if s.deletes.len() >= DELETE_MIN && !s.reported {
+            s.reported = true;
+            return Some(Finding {
+                signal: "mass_delete",
+                count: s.deletes.len(),
+                detail: format!("{} files deleted within {WINDOW_S} s", s.deletes.len()),
+                examples: s.deletes.iter().rev().take(5).map(|r| r.1.clone()).collect(),
             });
         }
         None
@@ -303,6 +344,22 @@ mod tests {
         for i in 0..100 {
             assert!(d.overwrite("pid:9", 3000, &format!("/var/www/site/img{i}.jpg"), &random).is_none());
             assert!(d.overwrite("pid:9", 3000, &format!("/var/www/site/f{i}.php"), &text).is_none());
+        }
+    }
+
+    #[test]
+    fn mass_delete_outside_caches() {
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..250 {
+            hit = hit.or(d.delete("pid:3", 5000, &format!("/var/www/site/uploads/2026/img{i}.jpg")));
+        }
+        assert_eq!(hit.unwrap().signal, "mass_delete");
+        // emptying a cache or build output is routine
+        let mut d = Detector::default();
+        for i in 0..1000 {
+            assert!(d.delete("pid:4", 5000, &format!("/var/www/shop/var/cache/prod/x{i}.php")).is_none());
+            assert!(d.delete("pid:4", 5000, &format!("/srv/app/node_modules/p/{i}.js")).is_none());
         }
     }
 

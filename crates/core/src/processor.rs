@@ -387,7 +387,7 @@ impl Processor {
             self.pkg_window.saw_pm(); // keeps the package update window open (also for throttled events)
         }
         if let Some(w) = self.watch.as_ref() {
-            if inp.backend != Backend::Scan && matches!(inp.op, Op::Create | Op::Modify | Op::Rename) {
+            if inp.backend != Backend::Scan && matches!(inp.op, Op::Create | Op::Modify | Op::Rename | Op::Delete) {
                 w.emit(&Event {
                     ts_ns: inp.ts_ns,
                     first_ts_ns: inp.first_ts_ns,

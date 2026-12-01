@@ -13,16 +13,83 @@ use tyrosd_source_scan::ScanConfig;
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_signal(_: libc::c_int) {
+/// Sender of the stop signal (0.9.4 "last words"): PID and user, 0/-1 = unknown
+pub static SIG_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub static SIG_UID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+extern "C" fn on_signal(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: only reads the kernel-provided siginfo and stores atomics (async-signal-safe)
+    unsafe {
+        if !info.is_null() {
+            SIG_PID.store((*info).si_pid(), Ordering::Relaxed);
+            SIG_UID.store((*info).si_uid() as i64, Ordering::Relaxed);
+        }
+    }
     STOP.store(true, Ordering::Relaxed);
 }
 
 pub fn install_signal_handler() {
-    // SAFETY: the handler only sets an atomic.
+    // SAFETY: the handler only reads siginfo and sets atomics.
     unsafe {
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = libc::SA_SIGINFO;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
     }
+}
+
+/// SSH client address of a process or its parents (environment `SSH_CONNECTION`/`SSH_CLIENT`, while they still run)
+fn ssh_origin(mut pid: i32) -> Option<String> {
+    for _ in 0..8 {
+        if pid <= 1 {
+            return None;
+        }
+        if let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) {
+            for v in env.split(|b| *b == 0) {
+                let v = String::from_utf8_lossy(v);
+                if let Some(x) = v.strip_prefix("SSH_CONNECTION=").or_else(|| v.strip_prefix("SSH_CLIENT=")) {
+                    return x.split_whitespace().next().map(String::from);
+                }
+            }
+        }
+        pid = tyrosd_core::proctable::read(pid).map(|e| e.ppid).unwrap_or(0);
+    }
+    None
+}
+
+/// "Last words" for the stop report: who stopped the agent. A signal from systemd (PID 1) means `systemctl stop`
+/// – then the matching command from the process memory of the last 30 seconds is named.
+pub fn stopped_by() -> String {
+    let pid = SIG_PID.load(Ordering::Relaxed);
+    let who = |e: &tyrosd_core::proctable::Entry| {
+        let chain = tyrosd_core::proctable::chain(e.pid, 6);
+        let mut s = format!("\nStopped by: {} (PID {}, uid {})", e.cmdline.chars().take(160).collect::<String>(), e.pid,
+            e.uid.map(|u| u.to_string()).unwrap_or_else(|| "?".into()));
+        if chain.len() > 1 {
+            s.push_str(&format!("\nProcess chain: {}", chain.join(" ← ")));
+        }
+        if let Some(ip) = ssh_origin(e.pid) {
+            s.push_str(&format!("\nSSH session from {ip}"));
+        }
+        s
+    };
+    if pid > 1 {
+        let e = tyrosd_core::proctable::read(pid).or_else(|| tyrosd_core::proctable::recall(pid));
+        return e.map(|e| who(&e)).unwrap_or_else(|| format!("\nStopped by: PID {pid} (already ended), uid {}", SIG_UID.load(Ordering::Relaxed)));
+    }
+    if pid == 1 {
+        let hit = tyrosd_core::proctable::recent(Duration::from_secs(30)).into_iter().find(|e| {
+            let c = e.cmdline.to_ascii_lowercase();
+            ["systemctl", "service", "kill", "pkill", "killall", "rc-service"].iter().any(|t| e.comm == *t) && (c.contains("tyrosecd") || e.comm.starts_with("kill"))
+        });
+        return match hit {
+            Some(e) => who(&e),
+            None => "\nStopped by: systemd (no matching command found – e.g. shutdown or a timer)".into(),
+        };
+    }
+    String::new()
 }
 
 pub fn log(msg: impl AsRef<str>) {
