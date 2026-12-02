@@ -3,6 +3,17 @@
 //!
 //! Spike state: deliberately simple, but already in the later crate structure.
 
+/// Log line to stderr that never panics. `eprintln!` panics when the write fails – e.g. when systemd-journald (our
+/// stderr) is stopped – and the agent is built with `panic = "abort"`: stopping journald used to crash the agent
+/// (purple-team test 2026-12-02). Lost log lines are acceptable, a dead agent is not.
+#[macro_export]
+macro_rules! elog {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 pub mod state;
 pub mod trust;
 pub mod container;

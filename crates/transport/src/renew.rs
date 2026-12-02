@@ -73,7 +73,7 @@ pub fn recover_pending(cfg: &AgentConfig) {
             let _ = std::fs::rename(&pk, cfg.key_path());
         }
         let _ = std::fs::rename(&pc, cfg.cert_path());
-        eprintln!("[tyrosecd] interrupted certificate renewal completed");
+        tyrosd_core::elog!("[tyrosecd] interrupted certificate renewal completed");
     } else {
         let _ = std::fs::remove_file(&pk);
     }

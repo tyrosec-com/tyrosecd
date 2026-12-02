@@ -75,7 +75,7 @@ impl Sink for SpoolSink {
             fe.note = if fe.note.is_empty() { "spool_full".into() } else { format!("{},spool_full", fe.note) };
         }
         if let Err(err) = self.spool.push(e.ts_ns, pb::envelope::Body::File(fe)) {
-            eprintln!("[tyrosecd] spool error: {err:#}");
+            tyrosd_core::elog!("[tyrosecd] spool error: {err:#}");
         }
     }
 }

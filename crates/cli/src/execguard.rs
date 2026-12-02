@@ -174,7 +174,7 @@ pub fn start(webroots: impl Fn() -> Vec<String> + Send + 'static, emit: impl Fn(
         .spawn(|| loop {
             std::thread::sleep(Duration::from_secs(5));
             if !alive() {
-                eprintln!("[tyrosecd] Execution guard does not answer for 20 s – agent exits so the kernel releases waiting program starts");
+                tyrosd_core::elog!("[tyrosecd] Execution guard does not answer for 20 s – agent exits so the kernel releases waiting program starts");
                 std::process::exit(70);
             }
         })
@@ -217,7 +217,7 @@ pub fn start(webroots: impl Fn() -> Vec<String> + Send + 'static, emit: impl Fn(
             gg.unwatch_all();
             STOPPED.store(true, Ordering::Relaxed);
             if let Err(e) = r {
-                eprintln!("[tyrosecd] Execution guard stopped: {e:#}");
+                tyrosd_core::elog!("[tyrosecd] Execution guard stopped: {e:#}");
             }
         })
         .map_err(|e| e.to_string())?;

@@ -93,7 +93,7 @@ pub fn stopped_by() -> String {
 }
 
 pub fn log(msg: impl AsRef<str>) {
-    eprintln!("[tyrosecd] {}", msg.as_ref());
+    tyrosd_core::elog!("[tyrosecd] {}", msg.as_ref());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -40,7 +40,7 @@ pub fn container_path(path: &str) -> Option<ContainerPath<'_>> {
             prefix.len() + name.len() + suffix.len()
         };
         let rel = if rel_start >= path.len() { "/" } else { &path[rel_start..] };
-        let label = if kind.is_empty() { name.to_string() } else { format!("{kind}:{}", &name[..name.len().min(12)]) };
+        let label = if kind.is_empty() { name.to_string() } else { format!("{kind}:{}", name.chars().take(12).collect::<String>()) };
         return Some(ContainerPath { root: &path[..rel_start], label, rel });
     }
     None
@@ -53,6 +53,15 @@ pub fn effective(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    /// a non-ASCII layer name must not panic (byte slicing; purple-team review 2026-12-02)
+    #[test]
+    fn non_ascii_layer_name() {
+        let c = container_path("/var/lib/docker/overlay2/コンテナ名前テスト/diff/etc/passwd").unwrap();
+        assert_eq!((c.label.as_str(), c.rel), ("docker:コンテナ名前テスト", "/etc/passwd"));
+        let c = container_path("/var/lib/docker/overlay2/abcdefghijk名前/diff/x").unwrap();
+        assert_eq!(c.label, "docker:abcdefghijk名");
+    }
+
     use super::*;
 
     #[test]

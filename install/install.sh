@@ -322,24 +322,27 @@ write_unit() {
 Description=tyrosecd agent (file, login and metric monitoring)
 After=network-online.target local-fs.target
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=10
+# never give up restarting (a crash loop must not leave the server unprotected for good)
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 # Rollback guard: after a self-update, 2 failed starts → on the 3rd start restore the old version
 ExecStartPre=/bin/sh -c 'f=/var/lib/tyrosecd/update.json; c=/var/lib/tyrosecd/update.attempts; [ -f $$f ] || exit 0; n=$$(($$(cat $$c 2>/dev/null || echo 0)+1)); echo $$n > $$c; if [ $$n -gt 2 ] && [ -f /opt/tyrosecd/bin/tyrosecd.prev ]; then mv -f /opt/tyrosecd/bin/tyrosecd.prev /opt/tyrosecd/bin/tyrosecd; cp -f $$f /var/lib/tyrosecd/update.failed; rm -f $$f $$c; echo "tyrosecd: Update-Rollback"; fi'
 ExecStart=/opt/tyrosecd/bin/tyrosecd run --config /etc/tyrosecd/agent.toml
-Restart=on-failure
-RestartSec=5
-MemoryMax=256M
-MemoryHigh=128M
-CPUQuota=50%
+# always: a plain `kill -TERM` (exit 0) must not switch protection off either
+Restart=always
+RestartSec=10
+# hard cap only: a soft cap (MemoryHigh) throttled the agent into a 50-minute standstill under a large backlog
+# (purple-team test 2026-12-02); better a clean restart than a stall
+MemoryMax=384M
+CPUQuota=100%
+Environment=MALLOC_ARENA_MAX=2
 CPUWeight=20
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
-TasksMax=64
+TasksMax=256
 LimitNOFILE=65536
 NoNewPrivileges=yes
 ProtectSystem=strict

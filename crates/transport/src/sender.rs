@@ -28,7 +28,7 @@ pub struct Sender {
 }
 
 fn log(m: impl AsRef<str>) {
-    eprintln!("[tyrosecd] {}", m.as_ref());
+    tyrosd_core::elog!("[tyrosecd] {}", m.as_ref());
 }
 
 impl Sender {

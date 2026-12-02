@@ -196,7 +196,7 @@ pub fn check(base: &str, data_dir: &str) -> Result<Option<Manifest>> {
     let sig = fetch(&format!("{base}/manifest.json.sig"), 1024)?;
     let (m, epoch) = verify_manifest_any(&raw, &sig, &release_keys(), known_epoch(data_dir), AGENT_VERSION)?;
     if let Err(e) = store_epoch(data_dir, epoch) {
-        eprintln!("key epoch {epoch} not saved: {e:#}");
+        tyrosd_core::elog!("key epoch {epoch} not saved: {e:#}");
     }
     Ok(m)
 }

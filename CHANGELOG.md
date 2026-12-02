@@ -3,6 +3,37 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.5
+- Behaviour patterns at process start (results of an Atomic Red Team purple-team test). All of them are raised to
+  critical when the web server is an ancestor; package management and the agent itself are exempt:
+  - script run by an interpreter from `/tmp`, `/var/tmp` or `/dev/shm` (`sh /tmp/x.png`) – the execution guard only
+    sees programs, not scripts; installer and automation work folders (apt, Ansible, Vagrant, cloud-init) are exempt
+  - logging or protection switched off: audit rules deleted (`auditctl -D`), auditd/journald/rsyslog/firewall/fail2ban
+    stopped, `ufw disable`, flushing all (or the built-in) firewall chains, `setenforce 0`; firewall managers flushing
+    their own chains (ufw, fail2ban, firewalld, Docker) are not reported, and each kind is reported once per 10 minutes
+  - another process's memory read via `/proc/<pid>/mem`
+  - credential hunting: cloud metadata credentials, searching for key and credential files
+  - discovery of installed security software (two or more products in one grep/ps command)
+  - upload to file-drop, paste or chat-webhook services; ad-hoc web servers (`python -m http.server`, `php -S`);
+    access to browser credential databases
+  - faked file times (`touch` with a date before 2015 or a system file as reference)
+  - secret files packed into an archive (`/etc/shadow`, SSH keys, shell history, cloud credentials, `wp-config.php`)
+  - shell `trap` running a payload on exit or before every command
+  - burst of discovery commands: six different ones within two minutes in one session (two when the web server is an
+    ancestor); login banners, monitoring agents and configuration management are exempt
+- Tunnel tools: `tor`, `devtunnel`, `gost` and `code tunnel` are reported like the existing tunnel tools.
+- Failed SSH logins from the server itself (localhost) are sent after 30 seconds instead of five minutes.
+- Fix: stopping `systemd-journald` (the agent's log output) made the agent abort on its next log line and restart; a
+  failed log write is now ignored. With journald masked this could have kept the agent in a restart loop.
+- Fix: a container layer folder with a non-ASCII name (e.g. under `/var/lib/docker/overlay2/`) made the agent abort on
+  every file event below it.
+- Detections are queued before they are logged, so a failing log write can never cost a detection.
+- At most 4 threads for the integrity scan (on hosts with many cores the scan pool could exceed the unit's task limit).
+- systemd unit (new installs and `install.sh` re-runs): restart always and never give up (`Restart=always`,
+  `StartLimitIntervalSec=0`), hard memory cap 384 MB instead of the soft cap of 128 MB that could throttle the agent
+  into a standstill under a large backlog, CPU quota 100 % (priority stays low via `CPUWeight`/`Nice`), up to 256 tasks,
+  `MALLOC_ARENA_MAX=2`.
+
 ## 0.9.4
 - "Last words": when the agent is stopped, the stop report names who did it – the sender of the signal, or for
   `systemctl stop` the matching command from the process memory – with user, process chain and SSH client address.

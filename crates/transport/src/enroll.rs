@@ -52,6 +52,6 @@ pub fn enroll(cfg: &mut AgentConfig, token: &str, server_ca_pem: Option<String>,
     }
     cfg.host_id = resp.host_id;
     cfg.save(config_path)?;
-    eprintln!("[tyrosecd] enrolled: Host {} (tenant {})", cfg.host_id, resp.tenant);
+    tyrosd_core::elog!("[tyrosecd] enrolled: Host {} (tenant {})", cfg.host_id, resp.tenant);
     Ok(())
 }

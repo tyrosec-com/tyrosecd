@@ -323,7 +323,9 @@ fn auto_threads(n: usize) -> usize {
     if n > 0 {
         n
     } else {
-        std::thread::available_parallelism().map(|n| (n.get() / 2).max(1)).unwrap_or(1)
+        // at most 4: the unit allows 64 tasks (TasksMax) and the agent already runs ~45 threads – on hosts with many
+        // cores the scan pool used to exceed the limit (thread creation fails, std::thread::spawn would abort)
+        std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(1, 4)).unwrap_or(1)
     }
 }
 
@@ -1360,10 +1362,12 @@ fn run_agent(config: &str) -> Result<()> {
     {
         let sp = spool.clone();
         tyrosd_detect::run(&STOP, move |d| {
-            log(format!("Detection [{}] {}", d.severity, d.title));
+            // queue first, log afterwards: a failing log write must never cost the detection (purple-team test
+            // 2026-12-02: the log line of `auditctl -D` was written before queueing and lost when the agent aborted)
+            let line = format!("Detection [{}] {}", d.severity, d.title);
             match sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Detection(d)) {
-                Ok(seq) => log(format!("Detection queued (seq {seq})")),
-                Err(e) => log(format!("Detection not queued: {e:#}")),
+                Ok(seq) => log(format!("{line} – queued (seq {seq})")),
+                Err(e) => log(format!("{line} – not queued: {e:#}")),
             }
         });
     }

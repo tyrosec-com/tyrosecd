@@ -113,7 +113,7 @@ impl Client {
             match build(&self.cfg, self.with_client_cert) {
                 Ok(n) => *a = (generation, n),
                 Err(e) => {
-                    eprintln!("[tyrosecd] new client certificate cannot be loaded ({e:#}) – keeping the current connection");
+                    tyrosd_core::elog!("[tyrosecd] new client certificate cannot be loaded ({e:#}) – keeping the current connection");
                     a.0 = generation;
                 }
             }

@@ -192,7 +192,7 @@ impl Spool {
             let (n, freed) = self.drop_oldest(&mut c, need_free)?;
             if n > 0 {
                 let total = self.meta_u64("dropped_total") + n;
-                eprintln!(
+                tyrosd_core::elog!(
                     "[tyrosecd] spool full (limit {} KB, central service unreachable?): {n} oldest messages ({} KB) dropped",
                     cap >> 10,
                     freed >> 10

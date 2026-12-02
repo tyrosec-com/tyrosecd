@@ -11,6 +11,7 @@
 //! deduplication on the server.
 
 pub mod beacon;
+pub mod behavior;
 pub mod deploy;
 pub mod lateral;
 pub mod dns;
@@ -37,7 +38,7 @@ const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "ash", "busybox", 
 /// Mail servers that are allowed to speak SMTP to the outside
 const MTA: &[&str] = &["master", "smtp", "postfix", "exim", "exim4", "sendmail", "opensmtpd", "smtpd", "msmtp", "ssmtp", "nullmailer-send", "dma", "postdrop"];
 /// Tunnel and remote-access tools that attackers use for persistent access (GSocket campaign 2026, chisel, frp …)
-const TUNNEL: &[&str] = &["gs-netcat", "gsocket", "gs-sftp", "gs-mount", "chisel", "frpc", "frps", "ngrok", "rathole", "cloudflared", "bore"];
+const TUNNEL: &[&str] = &["gs-netcat", "gsocket", "gs-sftp", "gs-mount", "chisel", "frpc", "frps", "ngrok", "rathole", "cloudflared", "bore", "tor", "devtunnel", "gost", "code"];
 /// known miner/malware program names
 const MALWARE: &[&str] = &["xmrig", "kinsing", "kdevtmpfsi", "minerd", "cpuminer", "xmr-stak", "t-rex", "nbminer", "lolminer", "sysupdate", "networkservice", "kthreaddi", "dbused"];
 /// Package management/installers: checked via the program file (`trust::installer_ancestor`), not via the name
@@ -297,7 +298,8 @@ fn tunnel_tool(p: &proc::Info) -> Option<String> {
     for t in TUNNEL {
         if exe == *t || p.comm == *t {
             // cloudflared/bore also exist for other purposes – only their tunnel mode counts
-            if (*t == "cloudflared" && !c.contains("tunnel")) || (*t == "bore" && !c.contains(" local")) {
+            // `code` (VS Code CLI) only in tunnel mode
+            if (*t == "cloudflared" && !c.contains("tunnel")) || (*t == "bore" && !c.contains(" local")) || (*t == "code" && !c.contains(" tunnel")) {
                 continue;
             }
             return Some((*t).to_string());
@@ -431,6 +433,13 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
                 format!("{}\nProgram: {}", p.cmdline, p.exe), &p, chain, p.exe.trim_end_matches(" (deleted)").to_string()));
         }
     }
+    // 3b) Behaviour patterns (agent 0.9.5, purple-team test 2026-12-01) – package management and the agent itself are exempt
+    if !trust::installer_ancestor(anc, 16) && !trust::own_descendant(anc, 16) {
+        let web = chain.iter().skip(1).any(|c| is_web(c));
+        if let Some(d) = behavior_detection(pid, &p, &chain, web) {
+            return Some(d);
+        }
+    }
     // 4) Attack command without web server (e.g. via SSH or cron) – medium. Deduplicated by the
     //    matched pattern: "bash -c '… | base64 -d'" starts bash *and* base64 – one report is enough.
     //    Called by package management (e.g. apt-key → base64 -d during an update): not an attack.
@@ -453,6 +462,65 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
                 format!("Command: {}
 App root: {root}", p.cmdline), &p, chain, root));
         }
+    }
+    None
+}
+
+/// Behaviour patterns at process start (see `behavior`); the web server as an ancestor raises everything to critical
+fn behavior_detection(pid: u32, p: &proc::Info, chain: &[String], web: bool) -> Option<Detection> {
+    use behavior as b;
+    let c = p.cmdline.as_str();
+    let sev = |s: &'static str| if web { "critical" } else { s };
+    let short = |n: usize| c.chars().take(n).collect::<String>();
+    let d = |rule: &str, s: &str, title: String, why: &str, key: String| det(rule, s, title, format!("{c}
+Program: {}
+{why}", p.exe), p, chain.to_vec(), key);
+    let cwd = if p.gone { None } else { std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|x| x.to_string_lossy().into_owned()) };
+    if let Some(path) = b::tmp_script(p, cwd.as_deref()) {
+        return Some(d("tmp_script", sev("high"), format!("Script started from a temporary folder: {path}"),
+            "An interpreter runs a script from /tmp, /var/tmp or /dev/shm – typical of droppers and attack tools; the execution guard only sees programs, not scripts", path));
+    }
+    // firewall rules flushed by the firewall manager itself (ufw reload, fail2ban, Docker) are routine; one report per
+    // kind and 10 minutes (key = kind) – `ufw disable` alone flushes some 40 chains
+    if let Some(what) = b::impairment(c).filter(|_| !b::firewall_manager(chain)) {
+        return Some(d("defense_impairment", sev("high"), format!("Logging or protection switched off: {}", short(80)), what, what.to_string()));
+    }
+    if b::proc_mem(c) {
+        return Some(d("proc_mem_access", sev("high"), format!("Process memory read via /proc: {}", p.comm),
+            "Reading another process's memory is used to steal passwords and keys from running programs", p.comm.clone()));
+    }
+    if let Some((s, what)) = b::credential_hunt(c) {
+        let title = if s == "high" { "Cloud credentials requested from the metadata service".to_string() } else { format!("Search for key or credential files: {}", p.comm) };
+        return Some(d("credential_hunt", sev(s), title, what, short(80)));
+    }
+    if b::security_discovery(c) {
+        return Some(d("security_discovery", sev("medium"), "Search for installed security software".into(), "Attackers check which protection runs before they act", short(80)));
+    }
+    if let Some((rule, s, what)) = b::exfil(c) {
+        let title = match rule {
+            "exfil_upload" => format!("File upload to a file-drop/webhook service: {}", p.comm),
+            "adhoc_webserver" => format!("Ad-hoc web server started: {}", p.comm),
+            _ => format!("Browser data accessed: {}", p.comm),
+        };
+        return Some(d(rule, sev(s), title, what, short(80)));
+    }
+    if let Some(what) = b::timestomp(c) {
+        let title = if what.contains("system file") { "File time copied from a system file" } else { "File time set to a date long ago" };
+        return Some(d("timestomp", sev("medium"), title.into(), "Faked file times hide when a file was really placed", short(80)));
+    }
+    if b::sensitive_archive(c) {
+        return Some(d("sensitive_archive", sev("high"), format!("Secret files packed into an archive: {}", p.comm),
+            "User database, keys, shell history or app passwords are packed – typical preparation for taking data away", short(80)));
+    }
+    if b::trap_payload(c) {
+        return Some(d("trap_payload", sev("medium"), "Shell trap runs a payload".into(), "A trap runs a command when the shell exits or before every command – used to hide persistence", short(80)));
+    }
+    if let Some(v) = b::recon_burst(p, chain, web) {
+        return Some(det("recon_burst", if web { "critical" } else { "medium" }, format!("Burst of discovery commands ({} different in 2 min)", v.len()),
+            format!("Commands: {}
+Last: {c}
+Single commands are everyday admin work; many different ones in a row are typical of an intruder looking around", v.join(", ")),
+            p, chain.to_vec(), format!("{}", b::session(p.pid, p.ppid))));
     }
     None
 }
@@ -495,6 +563,9 @@ mod paket_a_tests {
         assert!(tunnel_tool(&info("socat", "/usr/bin/socat", "socat TCP-LISTEN:4444,fork EXEC:/bin/sh")).is_some());
         assert!(tunnel_tool(&info("socat", "/usr/bin/socat", "socat UNIX-LISTEN:/run/x.sock TCP:127.0.0.1:80")).is_none());
         assert!(tunnel_tool(&info("bash", "/usr/bin/bash", "bash -c ls")).is_none());
+        assert!(tunnel_tool(&info("tor", "/usr/bin/tor", "/usr/bin/tor --defaults-torrc /usr/share/tor/tor-service-defaults-torrc")).is_some());
+        assert!(tunnel_tool(&info("code", "/usr/bin/code", "code tunnel --accept-server-license-terms")).is_some());
+        assert!(tunnel_tool(&info("code", "/usr/bin/code", "code --version")).is_none(), "VS Code CLI without tunnel");
         assert!(disguised_kthread(&info("kworker", "/tmp/.x/k", "[kworker/0:1]")));
         assert!(!disguised_kthread(&info("kworker/0:1", "", "")), "real kernel thread has no program file");
         assert!(disguised_kthread(&info("kw", "/usr/local/bin/kw", "[kworker/0:3-events] 30")), "fake name with arguments behind it");
@@ -688,7 +759,7 @@ pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + '
                     },
                 );
                 if let Err(e) = r {
-                    eprintln!("[tyrosecd] process starts not available ({e}) – periodic check only");
+                    tyrosd_core::elog!("[tyrosecd] process starts not available ({e}) – periodic check only");
                 }
             })
             .ok();

@@ -10,6 +10,7 @@
 //! aggregated in windows (default 5 min) – brute-force waves are a
 //! permanent condition and not worth an individual alarm (24.9).
 
+use std::io::Write as _;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::process::{Command, Stdio};
@@ -245,9 +246,17 @@ impl Aggregator {
     }
 
     /// Emit expired windows.
+    /// Failed attempts from the server itself (localhost) are flushed after 30 s: password guessing from inside means
+    /// the attacker is already on the server – the central server should know within a minute, not after 5.
     pub fn flush(&mut self, force: bool) -> Vec<LoginEvent> {
         let w = self.window;
-        let keys: Vec<String> = self.fails.iter().filter(|(_, (t, _))| force || t.elapsed() >= w).map(|(k, _)| k.clone()).collect();
+        let local = |ip: &str| ip == "::1" || ip.starts_with("127.") || ip.starts_with("::ffff:127.");
+        let keys: Vec<String> = self
+            .fails
+            .iter()
+            .filter(|(_, (t, e))| force || t.elapsed() >= if local(&e.ip) { w.min(Duration::from_secs(30)) } else { w })
+            .map(|(k, _)| k.clone())
+            .collect();
         keys.into_iter().filter_map(|k| self.fails.remove(&k).map(|(_, e)| e)).collect()
     }
 }
@@ -420,7 +429,9 @@ fn journal_follow(filter: &'static [&'static str], mut handle: impl FnMut(&serde
         if !expensive.load(Ordering::SeqCst) {
             return;
         }
-        eprintln!(
+        // never panic on a failed stderr write (journald stopped) – see tyrosd_core::elog
+        let _ = writeln!(
+            std::io::stderr(),
             "[tyrosecd] journalctl -f used more than {JOURNAL_CPU_MAX} % CPU for {JOURNAL_CPU_MINUTES} min ({}) → reading the journal every {} s instead",
             filter.join(" "),
             JOURNAL_POLL.as_secs()
