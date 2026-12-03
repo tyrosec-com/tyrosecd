@@ -3,6 +3,54 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.7
+- Process starts: the command line is read first (it disappears first when a short-lived process ends), and
+  receiving process starts and evaluating them now run in separate threads – under load, later starts no longer wait
+  until their command line is gone. Every 10 minutes the log shows how many starts were seen, how many had no
+  readable command line and how many could not be evaluated.
+- Effects instead of commands (short commands end before their command line can be read, their effect stays):
+  - audit rules deleted or auditing switched off
+  - firewall rule set flushed (confirmed in two rounds, so a firewall manager rebuilding its rules is not reported)
+  - a security or logging service (auditd, rsyslog, fail2ban, firewalld, crowdsec …) stopped and staying stopped
+  - kernel modules are checked every 5 seconds instead of every 30 (a module loaded and removed within seconds was
+    missed)
+  - a security log overwritten in place with zero bytes
+- Script interpreter one-liners that download and run code (`python -c` with requests/urllib and `os.system`,
+  perl/ruby/php equivalents).
+- Secret files packed into an archive now also include login records and mail (`wtmp`, `btmp`, `auth.log`, `secure`,
+  mail spools); searching for databases by their file signature is reported as credential hunting.
+- USB storage (usb2shell, CVE-2026-98232): a newly connected USB mass storage device (physical, passed through to a
+  VM or emulated) is reported; the inventory reports whether the USB storage drivers are available, loaded or blocked
+  in modprobe.d – the central server suggests blocking them as a task while a matching kernel flaw is open. The agent
+  changes nothing by itself.
+
+## 0.9.6
+- Fix (RHEL, Rocky, Alma, Fedora): `dnf`/`yum` were not recognised as a verified package manager when started from
+  a login shell – the distribution's exported `which` shell function counted as an unsafe environment, and `dnf` is a
+  symlink to `dnf-3`; package updates could be reported as changed system files. Only exactly the distribution's
+  `which` definition is accepted (with or without quotes around `$@`); any other exported function still makes a
+  process untrusted.
+- Fix (openSUSE): zypper renames its main thread to `Zypp-main`; it is now recognised as zypper (the program file must
+  still be the real, root-owned zypper), so its `rpm` runs count as package updates.
+- Fix: Docker's `runc` re-executing itself from a sealed memory copy (`memfd:runc_cloned`, its protection against
+  CVE-2019-5736) is no longer reported as a program running only from memory – only with runc/containerd-shim as the
+  parent.
+- Stable under load (load test: kernel headers + build tools + one million files created and deleted + journald
+  stopped – agent peak 90 MB, no throttling, no restart):
+  - the event backlog is bounded: beyond 20 000 pending paths, changes outside critical paths are remembered per
+    folder and re-scanned shortly after; configuration, accounts and keys, persistence, temporary folders and
+    code/scripts are always handled individually; the ransomware watch still sees every event right away
+  - files installed by a verified package manager are sent as one summary per folder instead of one message per
+    file (the hashes are still updated); critical and persistence paths stay individual events
+  - after a backlog or a re-scan, files changed while a verified package manager was running count as a package
+    update (compared via the file's change time) – freshly installed programs were reported as modified before
+  - full re-scan after a queue overflow at most every 5 minutes, measured from the end of the previous scan
+  - smaller path cache and fanotify queue; bounded detection memory
+- External helpers (`iptables-save`, `nft`, `ss`, `systemctl`, `rpm`, `dpkg-query`) run with a time and size limit
+  and are read while they run – a hanging helper can no longer block a thread for good.
+- The login watch restarts `journalctl` when it ends (killed, out of memory, journald restarted) and continues after
+  the last cursor without a gap; in poll mode an invalid cursor no longer leaves it blind.
+
 ## 0.9.5
 - Behaviour patterns at process start (results of an Atomic Red Team purple-team test). All of them are raised to
   critical when the web server is an ancestor; package management and the agent itself are exempt:

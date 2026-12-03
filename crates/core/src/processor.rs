@@ -40,6 +40,8 @@ pub struct Processor {
     /// downgraded directories → end of the downgrade; then rescan
     /// (catch up on skipped files)
     hot_rescan: Mutex<HashMap<String, Instant>>,
+    /// package installs collected per folder instead of one message per file (0.9.6)
+    pkg_summary: Mutex<PkgSummary>,
     /// Deploy window (marker file), optional
     pub deploy: Option<crate::deploy::DeployWindow>,
     /// Package update window for events without a process (inotify)
@@ -155,7 +157,48 @@ fn hx(h: &[u8; 32]) -> String {
 
 impl Processor {
     pub fn new(policy: Arc<Policy>, state: Arc<State>, sink: Box<dyn Sink>, algo: Algo) -> Processor {
-        Processor { policy, state, sink, algo, emit_diff: false, verify_patch: true, stats: Mutex::new(Stats::default()), hot: Mutex::new(HashMap::new()), hot_rescan: Mutex::new(HashMap::new()), deploy: None, pkg_window: Default::default(), large_hashed: Mutex::new(HashMap::new()), watch: None }
+        Processor { policy, state, sink, algo, emit_diff: false, verify_patch: true, stats: Mutex::new(Stats::default()), hot: Mutex::new(HashMap::new()), hot_rescan: Mutex::new(HashMap::new()), pkg_summary: Mutex::new(PkgSummary::default()), deploy: None, pkg_window: Default::default(), large_hashed: Mutex::new(HashMap::new()), watch: None }
+    }
+
+    /// Event the debouncer could not hold individually (limit reached, 0.9.6): feed the ransomware watch right away
+    /// (mass encryption is exactly when the limit is hit) and remember the folder for a targeted re-scan in 60 s.
+    pub fn spill(&self, ev: &crate::event::RawEvent) {
+        if let Some(w) = self.watch.as_ref() {
+            if ev.backend != Backend::Scan && matches!(ev.op, Op::Create | Op::Modify | Op::Rename | Op::Delete) {
+                let pm = procinfo::is_package_manager(ev.proc.as_ref());
+                w.emit(&Event {
+                    ts_ns: ev.ts_ns,
+                    first_ts_ns: ev.ts_ns,
+                    backend: ev.backend,
+                    op: ev.op,
+                    path: ev.path.clone(),
+                    old_path: ev.old_path.clone(),
+                    pid: ev.proc.as_ref().map(|p| p.pid),
+                    exe: ev.proc.as_ref().and_then(|p| p.exe.clone()),
+                    comm: ev.proc.as_ref().and_then(|p| p.comm.clone()),
+                    proc_chain: ev.proc.as_ref().map(|p| p.chain.clone()).unwrap_or_default(),
+                    mode: None,
+                    base_hash: None,
+                    new_hash: None,
+                    diff_lines: None,
+                    diff_bytes: None,
+                    meta: None,
+                    note: pm.then(|| "pkg".to_string()),
+                    diff: None,
+                    patch: None,
+                    content: None,
+                    stored_hash: None,
+                });
+            }
+        }
+        let dir = match ev.path.rsplit_once('/') {
+            Some(("", _)) | None => return,
+            Some((d, _)) => d.to_string(),
+        };
+        let mut r = self.hot_rescan.lock().unwrap();
+        if r.len() < 1000 {
+            r.entry(dir).or_insert_with(|| Instant::now() + Duration::from_secs(60));
+        }
     }
 
     /// Directories whose downgrade has expired and which should now be rescanned (once per downgrade).
@@ -284,6 +327,19 @@ impl Processor {
     /// The path – or, for temporary names of package management (`x.dpkg-new`, rpm `x;1a2b3c4d`), its target –
     /// is known in the local
     /// state (for the package update window: under /lib/systemd only replacing known files counts)
+    /// Event without a live process that arrives late (re-scan after an overflow, backlog): did the file change while
+    /// a verified package manager was active? Compared via the file's ctime (0.9.6).
+    fn late_pkg_change(&self, inp: &Input) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let late = inp.backend == Backend::Scan || inp.proc.as_ref().map_or(true, |p| p.gone);
+        if !late || !matches!(inp.op, Op::Create | Op::Modify | Op::Rename | Op::Attrib) {
+            return false;
+        }
+        let Ok(m) = std::fs::symlink_metadata(&inp.path) else { return false };
+        let ctime = std::time::UNIX_EPOCH + Duration::from_secs(m.ctime().max(0) as u64);
+        self.pkg_window.applied_at(&inp.path, self.known_or_pkg_temp(&inp.path), inp.proc.as_ref(), ctime)
+    }
+
     fn known_or_pkg_temp(&self, path: &str) -> bool {
         if !(path.starts_with("/lib/systemd/") || path.starts_with("/usr/lib/systemd/")) {
             return true; // only relevant there – saves the state lookup
@@ -378,7 +434,7 @@ impl Processor {
         // aggregate event
         let origin = if procinfo::is_package_manager(inp.proc.as_ref()) {
             PkgOrigin::Pm
-        } else if self.pkg_window.applies(&inp.path, self.known_or_pkg_temp(&inp.path), inp.proc.as_ref()) {
+        } else if self.pkg_window.applies(&inp.path, self.known_or_pkg_temp(&inp.path), inp.proc.as_ref()) || self.late_pkg_change(&inp) {
             PkgOrigin::Window
         } else {
             PkgOrigin::None
@@ -522,6 +578,9 @@ impl Processor {
                 self.state.remove(&inp.path);
             }
             ev.note = join(notes);
+            if origin == PkgOrigin::Pm && self.collect_pkg(&ev) {
+                return true;
+            }
             self.finish(ev);
             return true;
         };
@@ -655,6 +714,9 @@ impl Processor {
         if ev.op == Op::WriteNochange && (inp.quiet_nochange || !crate::policy::Policy::nochange_relevant(&inp.path)) {
             return false; // state is updated, no event (only timestamps or a non-critical file)
         }
+        if origin == PkgOrigin::Pm && self.collect_pkg(&ev) {
+            return true;
+        }
         self.finish(ev);
         true
     }
@@ -702,9 +764,97 @@ impl Processor {
         true
     }
 
+    /// Package installation by a verified package manager (0.9.6): the state (hashes) is already updated; instead of one
+    /// message per file the change is counted per folder and sent as one summary (`flush_pkg_summary`). Kernel headers
+    /// alone are ~30 000 files – they used to fill the backlog and delay real detections by minutes.
+    /// Never for critical paths (/etc, persistence, code/scripts, temp folders) or deploys: those stay individual events.
+    fn collect_pkg(&self, ev: &Event) -> bool {
+        if crate::debounce::critical(&ev.path) || crate::pkgwindow::is_persistence(&ev.path) || ev.op == Op::Overflow
+            || ev.note.as_deref().is_some_and(|n| n.contains("deploy:"))
+        {
+            return false;
+        }
+        let mut s = self.pkg_summary.lock().unwrap_or_else(|e| e.into_inner());
+        s.add(&ev.path);
+        true
+    }
+
+    /// Send the collected package summaries once the installation is quiet for 10 s (or after 60 s at the latest).
+    /// Called regularly by the monitor; `force` on shutdown.
+    pub fn flush_pkg_summary(&self, force: bool) {
+        let groups = {
+            let mut s = self.pkg_summary.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.due(force) {
+                return;
+            }
+            std::mem::take(&mut *s).groups
+        };
+        let now = crate::now_ns();
+        for (dir, (n, samples)) in groups {
+            self.finish(Event {
+                ts_ns: now,
+                first_ts_ns: now,
+                backend: Backend::Fanotify,
+                op: Op::Modify,
+                path: dir,
+                old_path: None,
+                pid: None,
+                exe: None,
+                comm: None,
+                proc_chain: Vec::new(),
+                mode: None,
+                base_hash: None,
+                new_hash: None,
+                diff_lines: Some(n),
+                diff_bytes: None,
+                meta: None,
+                note: Some(format!("pkg,pkg_summary,files={n}{}", if samples.is_empty() { String::new() } else { format!(",e.g.={}", samples.join("|")) })),
+                diff: None,
+                patch: None,
+                content: None,
+                stored_hash: None,
+            });
+        }
+    }
+
     fn finish(&self, ev: Event) {
         self.stats.lock().unwrap().events += 1;
         self.sink.emit(&ev);
+    }
+}
+
+/// Package changes collected per folder (first three path components, e.g. /usr/src/linux-headers-6.8.0-51)
+#[derive(Default)]
+struct PkgSummary {
+    groups: HashMap<String, (u32, Vec<String>)>,
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl PkgSummary {
+    const MAX_GROUPS: usize = 200;
+
+    fn add(&mut self, path: &str) {
+        let now = Instant::now();
+        self.first.get_or_insert(now);
+        self.last = Some(now);
+        let parts: Vec<&str> = path.trim_start_matches('/').splitn(4, '/').collect();
+        let mut dir = format!("/{}", parts[..parts.len().saturating_sub(1).clamp(1, 3)].join("/"));
+        if !self.groups.contains_key(&dir) && self.groups.len() >= Self::MAX_GROUPS {
+            dir = "/".into();
+        }
+        let e = self.groups.entry(dir).or_default();
+        e.0 += 1;
+        if e.1.len() < 3 {
+            e.1.push(path.rsplit('/').next().unwrap_or(path).chars().take(80).collect());
+        }
+    }
+
+    fn due(&self, force: bool) -> bool {
+        !self.groups.is_empty()
+            && (force
+                || self.last.is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+                || self.first.is_some_and(|t| t.elapsed() >= Duration::from_secs(60)))
     }
 }
 
@@ -732,6 +882,28 @@ fn link_hash(target: &str) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pkg_summary_groups_by_folder() {
+        let mut s = PkgSummary::default();
+        for i in 0..500 {
+            s.add(&format!("/usr/src/linux-headers-6.8.0-51/include/linux/f{i}.h"));
+        }
+        s.add("/usr/bin/gcc");
+        s.add("/opt/tool");
+        assert_eq!(s.groups["/usr/src/linux-headers-6.8.0-51"].0, 500);
+        assert_eq!(s.groups["/usr/src/linux-headers-6.8.0-51"].1.len(), 3, "at most 3 examples");
+        assert_eq!(s.groups["/usr/bin"].0, 1);
+        assert_eq!(s.groups["/opt"].0, 1);
+        assert!(!s.due(false), "installation still running");
+        assert!(s.due(true));
+        // bounded number of groups
+        let mut s = PkgSummary::default();
+        for i in 0..1000 {
+            s.add(&format!("/usr/share/p{i}/x/y"));
+        }
+        assert!(s.groups.len() <= PkgSummary::MAX_GROUPS + 1);
+    }
 
     fn input(path: &str) -> Input {
         Input {

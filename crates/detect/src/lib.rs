@@ -386,6 +386,12 @@ fn tunnel_or_disguise(pid: u32, p: &proc::Info, chain: &[String]) -> Option<Dete
     ))
 }
 
+/// runc re-executes itself from a sealed memory copy (`/memfd:runc_cloned:/proc/self/exe`, its protection against
+/// CVE-2019-5736) – only with runc/containerd-shim as the parent (quiet test Debian 13 with Docker, 03.12.2026)
+fn runc_self_clone(exe: &str, parents: &[&String]) -> bool {
+    exe.starts_with("/memfd:runc_cloned:") && parents.first().is_some_and(|c| c.as_str() == "runc" || c.starts_with("containerd-shim"))
+}
+
 /// Evaluates a newly started process.
 pub fn on_exec(pid: u32) -> Option<Detection> {
     let p = proc::info(pid)?;
@@ -425,7 +431,7 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
     if MALWARE.contains(&exe.as_str()) || MALWARE.contains(&p.comm.as_str()) {
         return Some(det("known_malware", "critical", format!("Known malware started: {}", p.comm), p.cmdline.clone(), &p, chain, p.comm.clone()));
     }
-    if let Some(why) = odd_exe(&p.exe, (!p.gone).then_some(pid as i32)) {
+    if let Some(why) = odd_exe(&p.exe, (!p.gone).then_some(pid as i32)).filter(|_| !runc_self_clone(&p.exe, &parents)) {
         // package management (verified program, process or ancestor) or the agent itself
         if !trust::installer_ancestor(anc, 16) && !trust::own_descendant(anc, 16) {
             let web = parents.iter().any(|c| is_web(c));
@@ -508,6 +514,10 @@ Program: {}
         let title = if what.contains("system file") { "File time copied from a system file" } else { "File time set to a date long ago" };
         return Some(d("timestomp", sev("medium"), title.into(), "Faked file times hide when a file was really placed", short(80)));
     }
+    if b::download_exec(c) {
+        return Some(d("download_exec", sev("high"), format!("Script downloads and runs code: {}", p.comm),
+            "A script interpreter fetches something from the network and executes it in the same command – typical of droppers", short(80)));
+    }
     if b::sensitive_archive(c) {
         return Some(d("sensitive_archive", sev("high"), format!("Secret files packed into an archive: {}", p.comm),
             "User database, keys, shell history or app passwords are packed – typical preparation for taking data away", short(80)));
@@ -577,6 +587,14 @@ mod paket_a_tests {
         assert!(build_runner(&info("node", "/usr/bin/node", "node server.js"), &[]).is_none());
         let d = tunnel_or_disguise(1, &info("ngrok", "/tmp/ngrok", "ngrok tcp 22"), &["ngrok".into(), "php-fpm8.3".into()]).unwrap();
         assert_eq!((d.rule.as_str(), d.severity.as_str()), ("tunnel_tool", "critical"));
+    }
+
+    #[test]
+    fn runc_clone_only_under_runc() {
+        let (runc, shim, bash) = ("runc".to_string(), "containerd-shim".to_string(), "bash".to_string());
+        assert!(runc_self_clone("/memfd:runc_cloned:/proc/self/exe (deleted)", &[&runc, &shim]));
+        assert!(!runc_self_clone("/memfd:runc_cloned:/proc/self/exe (deleted)", &[&bash]), "fake name under a shell");
+        assert!(!runc_self_clone("/memfd:payload (deleted)", &[&runc]));
     }
 
     #[test]
@@ -725,36 +743,73 @@ fn push(out: &mut Vec<Detection>, seen: &mut HashSet<String>, d: Detection) {
     }
 }
 
+/// Process starts not evaluated because the detection thread was behind (queue full)
+pub static EXEC_QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Start detection: process starts (if the proc connector is available) + periodic check.
 pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + 'static) {
     let emit = std::sync::Arc::new(emit);
     {
         let emit = emit.clone();
+        // 0.9.7: receiving and evaluating are separate threads. The receiver only records the process (command line
+        // first, in the process memory) and hands it on; the detections run in their own thread. Before, one thread did
+        // both and under load later process starts waited in the kernel queue until their command line was gone.
+        enum Work {
+            Exec(u32),
+            Uid(u32, (Option<u32>, Option<u32>), u32),
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Work>(8192);
         std::thread::Builder::new()
             .name("detect-exec".into())
             .spawn(move || {
-                let recent: HashMap<String, Instant> = HashMap::new();
                 // the same detection at most every 10 min (shared by process starts and user changes)
-                let recent = std::cell::RefCell::new(recent);
-                let once = |d: Detection| {
+                let mut recent: HashMap<String, Instant> = HashMap::new();
+                let mut once = |d: Detection| {
                     let k = format!("{}|{}", d.rule, d.key);
-                    let mut r = recent.borrow_mut();
-                    if r.get(&k).map(|t| t.elapsed() > Duration::from_secs(600)).unwrap_or(true) {
-                        r.insert(k, Instant::now());
+                    // bounded: an attacker starting endless new programs with random names must not grow it forever
+                    if recent.len() > 5_000 {
+                        recent.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+                        if recent.len() > 5_000 {
+                            recent.clear();
+                        }
+                    }
+                    if recent.get(&k).map(|t| t.elapsed() > Duration::from_secs(600)).unwrap_or(true) {
+                        recent.insert(k, Instant::now());
                         emit(d);
                     }
                 };
+                while let Ok(w) = rx.recv() {
+                    match w {
+                        Work::Exec(pid) => {
+                            if let Some(d) = on_exec(pid) {
+                                once(d);
+                            }
+                        }
+                        // E1: process becomes root through setuid & co. (kernel report)
+                        Work::Uid(pid, prev, euid) => {
+                            if let Some(d) = escalation(pid, prev, euid) {
+                                once(d);
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+        std::thread::Builder::new()
+            .name("detect-exec-recv".into())
+            .spawn(move || {
                 let r = procconn::listen(
                     stop,
                     |pid| {
-                        if let Some(d) = on_exec(pid) {
-                            once(d);
+                        if tx.try_send(Work::Exec(pid)).is_err() {
+                            EXEC_QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
                         }
                     },
-                    // E1: process becomes root through setuid & co. (kernel report)
                     |pid, prev, euid| {
-                        if let Some(d) = prev.and_then(|p| escalation(pid, p, euid)) {
-                            once(d);
+                        if let Some(p) = prev {
+                            if tx.try_send(Work::Uid(pid, p, euid)).is_err() {
+                                EXEC_QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     },
                 );
@@ -776,6 +831,14 @@ pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + '
                 for d in sweep(&mut seen) {
                     emit(d);
                 }
+                // kernel modules every 5 s (0.9.7), the full system round every 30 s
+                if round % 6 != 0 {
+                    for (rule, sev, title, detail, key) in watch.fast_round() {
+                        if seen.insert(format!("{rule}|{key}")) {
+                            emit(Detection { rule: rule.into(), severity: sev.into(), title, detail, pid: 0, exe: String::new(), proc_chain: vec![], key });
+                        }
+                    }
+                }
                 if round % 6 == 0 {
                     let cand = if tyrosd_core::proctable::active() { tyrosd_core::proctable::running(Duration::from_secs(10)) } else { vec![] };
                     for (rule, sev, title, detail, key) in watch.round(&cand) {
@@ -785,6 +848,15 @@ pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + '
                     }
                 }
                 round = round.wrapping_add(1);
+                // every 10 min: how many process starts were seen, how many without a readable command line, how many
+                // could not be evaluated (0.9.7 – measured coverage of the process-start detection)
+                if round % 120 == 0 {
+                    use tyrosd_core::proctable::{EXEC_NO_CMDLINE, EXEC_TOTAL};
+                    let (t, n, q) = (EXEC_TOTAL.load(Ordering::Relaxed), EXEC_NO_CMDLINE.load(Ordering::Relaxed), EXEC_QUEUE_FULL.load(Ordering::Relaxed));
+                    if t > 0 {
+                        tyrosd_core::elog!("[tyrosecd] process starts: {t} seen, {n} without command line ({:.2} %), {q} not evaluated (queue full)", 100.0 * n as f64 / t as f64);
+                    }
+                }
                 if last_reset.elapsed() > Duration::from_secs(6 * 3600) {
                     seen.clear(); // report persisting findings again every 6 h
                     last_reset = Instant::now();

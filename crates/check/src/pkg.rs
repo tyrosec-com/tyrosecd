@@ -129,7 +129,7 @@ impl PackageDb {
             // single values inside the array loop as %{=TAG}
             // (otherwise: "array iterator used with different sized arrays")
             let qf = "[%{FILENAMES}\\t%{=NAME}\\t%{=EPOCHNUM}:%{=VERSION}-%{=RELEASE}\\t%{=ARCH}\\t%{=FILEDIGESTALGO}\\t%{FILEDIGESTS}\\n]";
-            if let Ok(out) = std::process::Command::new("rpm").args(["-qa", "--qf", qf]).output() {
+            if let Some(out) = tyrosd_core::cmd::output(std::process::Command::new("rpm").args(["-qa", "--qf", qf]), std::time::Duration::from_secs(300), 256 << 20) {
                 db.kind = "rpm";
                 let s = String::from_utf8_lossy(&out.stdout);
                 for l in s.lines() {

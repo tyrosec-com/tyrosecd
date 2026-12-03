@@ -50,9 +50,10 @@ const FAN_EVENT_INFO_TYPE_DFID: u8 = 3;
 const METADATA_LEN: usize = 24;
 /// Upper limit of the path cache (directory handles → path). Real case desktop: 792,000 directories, 1 M entries at
 /// ~190 B would have blown the service's memory limit (256 MB) → compact entries (PathCache) and smaller limits.
-const HANDLE_CACHE_MAX: usize = 400_000;
+/// 0.9.6: halved – together with the other caches the old limits did not fit the memory budget on large hosts
+const HANDLE_CACHE_MAX: usize = 200_000;
 /// pre-resolve at most this many directories at startup (important places first, see PREWARM_FIRST)
-const PREWARM_MAX: usize = 200_000;
+const PREWARM_MAX: usize = 100_000;
 /// Pre-resolve these places first: mapping deleted directories matters there (webshells, payload download, persistence)
 const PREWARM_FIRST: &[&str] = &["/etc", "/var/www", "/srv", "/root", "/tmp", "/var/tmp", "/dev/shm", "/opt", "/usr/local",
     "/var/spool/cron", "/usr/lib/systemd", "/lib/systemd"];

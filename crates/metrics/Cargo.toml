@@ -6,5 +6,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+tyrosd-core.workspace = true
 libc.workspace = true
 tyrosd-proto.workspace = true

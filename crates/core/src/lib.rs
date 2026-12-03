@@ -15,6 +15,7 @@ macro_rules! elog {
 }
 
 pub mod state;
+pub mod cmd;
 pub mod trust;
 pub mod container;
 pub mod content;

@@ -131,7 +131,7 @@ impl Monitor {
         let mut chosen = "none";
         let b = opts.backend;
         if b == BackendChoice::Auto || b == BackendChoice::Fanotify {
-            match tyrosd_source_fanotify::FanotifySource::raise_queue_limit(262_144) {
+            match tyrosd_source_fanotify::FanotifySource::raise_queue_limit(131_072) {
                 Some((a, n)) if a != n => log(format!("fanotify queue: {a} → {n} events")),
                 Some((a, _)) => log(format!("fanotify queue: {a} events")),
                 None => {}
@@ -248,6 +248,8 @@ impl Monitor {
                 log(format!("Stop · statistics {}", serde_json::to_string(&*self.proc.stats.lock().unwrap())?));
                 return Ok(());
             }
+            // package installs: one summary per folder once the installation is quiet (0.9.6)
+            self.proc.flush_pkg_summary(false);
             let reason = match self.rescan_rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(r) => r,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -308,11 +310,11 @@ impl Monitor {
                     webroot_since.get_or_insert(now);
                 }
             }
-            // Overflow rescans at most every 30 s
-            if reason == "overflow" && last_scan.elapsed() < Duration::from_secs(30) {
+            // Overflow rescans at most every 5 min, measured from the END of the last scan (0.9.6): under permanent load the
+            // old 30 s from the start meant scanning without a break while the event backlog kept growing
+            if reason == "overflow" && last_scan.elapsed() < OVERFLOW_RESCAN_GAP {
                 continue;
             }
-            last_scan = Instant::now();
             log(format!("Scan ({reason}) …"));
             match tyrosd_source_scan::scan(&self.opts.scan, &self.proc) {
                 Ok(r) => {
@@ -321,6 +323,7 @@ impl Monitor {
                 }
                 Err(e) => log(format!("Scan error: {e:#}")),
             }
+            last_scan = Instant::now();
         }
     }
 }
@@ -328,6 +331,8 @@ impl Monitor {
 /// Spool for messages to the central server (set by main at startup)
 pub static REPORT_SPOOL: std::sync::OnceLock<Arc<tyrosd_transport::Spool>> = std::sync::OnceLock::new();
 
+/// Full re-scan after an overflow at most this often (measured from the end of the previous scan)
+const OVERFLOW_RESCAN_GAP: Duration = Duration::from_secs(300);
 /// Re-check webroots after an overflow at most this often
 const WEBROOT_RESCAN_EVERY: Duration = Duration::from_secs(600);
 /// pass on at most this many changed files per re-check

@@ -131,38 +131,16 @@ pub fn rpm_packages(eco: &str) -> Vec<Package> {
 
 /// `rpm -qa` with additional arguments, time limit 120 s
 fn rpm_query(extra: &[&str], eco: &str) -> Vec<Package> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new("rpm")
-        .args(extra)
-        .args(["-qa", "--qf", "%{SOURCERPM}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\n"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    use std::process::Command;
+    // shared helper: reads while rpm runs, time and size limit, never waits for the reader unbounded
+    let Some(o) = tyrosd_core::cmd::output(
+        Command::new("rpm").args(extra).args(["-qa", "--qf", "%{SOURCERPM}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\n"]),
+        std::time::Duration::from_secs(120),
+        64 << 20,
+    ) else {
         return vec![];
     };
-    // read output in a separate thread (else rpm blocks on a full buffer), wait for the end with a time limit
-    let Some(so) = child.stdout.take() else { return vec![] };
-    let reader = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = so.take(64 << 20).read_to_end(&mut v);
-        v
-    });
-    let t0 = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if t0.elapsed() < std::time::Duration::from_secs(120) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return vec![];
-            }
-        }
-    }
-    let out = reader.join().unwrap_or_default();
+    let out = o.stdout;
     parse_rpm_qa(&String::from_utf8_lossy(&out), eco)
 }
 

@@ -16,8 +16,25 @@ struct Pending {
     proc: Option<crate::procinfo::ProcInfo>,
 }
 
+/// Upper limit of paths held individually (0.9.6). A large package installation or an attack with millions of files used
+/// to grow this map without limit (purple-team test 2026-12-02: 178 MB, the memory throttle then stalled the agent for
+/// 50 min). Beyond the limit, non-critical paths are only remembered as a folder for a targeted re-scan.
+pub const MAX_PENDING: usize = 20_000;
+/// Critical paths are tracked individually up to this hard ceiling; beyond it everything is spilled (memory guard)
+pub const MAX_PENDING_CRITICAL: usize = 40_000;
+
+/// Paths that must always be seen individually and in real time: configuration, accounts and keys, persistence,
+/// temporary drop locations, code and scripts (webshells, droppers)
+pub fn critical(path: &str) -> bool {
+    const DIRS: &[&str] = &["/etc/", "/root/", "/var/spool/cron/", "/tmp/", "/var/tmp/", "/dev/shm/", "/usr/local/bin/", "/usr/local/sbin/", "/boot/"];
+    const EXT: &[&str] = &[".php", ".phtml", ".phar", ".inc", ".sh", ".py", ".pl", ".cgi", ".so", ".js", ".htaccess", ".user.ini", ".service", ".timer"];
+    DIRS.iter().any(|d| path.starts_with(d)) || path.contains("/.ssh/") || EXT.iter().any(|e| path.ends_with(e))
+}
+
 pub struct Debouncer {
     pending: Mutex<HashMap<String, Pending>>,
+    /// events not held individually because of the limit (for the log/metrics)
+    spilled: std::sync::atomic::AtomicU64,
     cv: Condvar,
     quiet_ns: i64,
     max_ns: i64,
@@ -42,6 +59,7 @@ impl Debouncer {
     pub fn new(processor: Arc<Processor>, quiet: Duration, max: Duration) -> Arc<Debouncer> {
         let d = Arc::new(Debouncer {
             pending: Mutex::new(HashMap::new()),
+            spilled: std::sync::atomic::AtomicU64::new(0),
             cv: Condvar::new(),
             quiet_ns: quiet.as_nanos() as i64,
             max_ns: max.as_nanos() as i64,
@@ -94,9 +112,22 @@ impl Debouncer {
                     }
             }
             None => {
+                let n = g.len();
+                if n >= MAX_PENDING_CRITICAL || (n >= MAX_PENDING && !critical(&ev.path)) {
+                    drop(g);
+                    // not held individually: ransomware watch still sees it, the folder is re-scanned later
+                    let k = self.spilled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k % 10_000 == 0 {
+                        crate::elog!("[tyrosecd] event backlog at its limit ({n} paths) – further changes are re-scanned per folder ({} so far)", k + 1);
+                    }
+                    self.processor.spill(&ev);
+                    return;
+                }
+                let mut ev = ev;
                 let op = ev.op;
                 let old_path = ev.old_path.clone();
-                let proc = ev.proc.clone();
+                // keep the process info once (it used to be stored twice per path)
+                let proc = ev.proc.take();
                 g.insert(
                     ev.path.clone(),
                     Pending { last_ts: ev.ts_ns, first: ev, op, old_path, proc },
@@ -109,6 +140,11 @@ impl Debouncer {
 
     pub fn pending_len(&self) -> usize {
         self.pending.lock().unwrap().len()
+    }
+
+    /// Events not held individually so far because of the limit
+    pub fn spilled(&self) -> u64 {
+        self.spilled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn run(&self) {
@@ -142,6 +178,22 @@ impl Debouncer {
                     quiet_nochange: false,
                 });
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::critical;
+
+    #[test]
+    fn critical_paths_stay_individual() {
+        for p in ["/etc/passwd", "/root/.bashrc", "/home/a/.ssh/authorized_keys", "/var/spool/cron/crontabs/root", "/tmp/x", "/dev/shm/.a",
+            "/var/www/html/wp-content/uploads/x.php", "/srv/app/run.sh", "/usr/lib/systemd/system/x.service", "/var/www/.htaccess"] {
+            assert!(critical(p), "{p}");
+        }
+        for p in ["/usr/src/linux-headers-6.8.0/include/linux/x.h", "/usr/share/doc/x/README", "/var/lib/apt/lists/x", "/home/a/photos/1.jpg"] {
+            assert!(!critical(p), "{p}");
         }
     }
 }

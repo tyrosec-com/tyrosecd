@@ -76,11 +76,26 @@ pub struct PkgWindow {
     cache: Mutex<(Instant, bool)>,
     /// last time a genuine package manager process was seen
     last_pm: Mutex<Option<Instant>>,
+    /// past windows (wall clock, start..end) in which a verified package manager was active – for events that arrive
+    /// late (backlog, re-scan after an overflow): their file ctime is compared instead of "now" (0.9.6; purple-team
+    /// test 2026-12-02: freshly installed /usr/bin/g++ etc. reported as critical after a backlog)
+    history: Mutex<Vec<(SystemTime, SystemTime)>>,
 }
+
+/// keep at most this many past windows; ranges closer than this are merged
+const HISTORY_MAX: usize = 32;
+const HISTORY_MERGE: Duration = Duration::from_secs(300);
+/// tolerance around a recorded window (file ctime vs. our observation)
+const HISTORY_SLACK: Duration = Duration::from_secs(120);
 
 impl Default for PkgWindow {
     fn default() -> Self {
-        PkgWindow { window: Duration::from_secs(120), cache: Mutex::new((Instant::now() - Duration::from_secs(10), false)), last_pm: Mutex::new(None) }
+        PkgWindow {
+            window: Duration::from_secs(120),
+            cache: Mutex::new((Instant::now() - Duration::from_secs(10), false)),
+            last_pm: Mutex::new(None),
+            history: Mutex::new(Vec::new()),
+        }
     }
 }
 
@@ -99,6 +114,37 @@ impl PkgWindow {
     /// An event with a verified package manager process was seen (extends the window).
     pub fn saw_pm(&self) {
         *self.last_pm.lock().unwrap() = Some(Instant::now());
+        self.record(SystemTime::now());
+    }
+
+    /// remember that a verified package manager was active at `t`
+    fn record(&self, t: SystemTime) {
+        let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = h.last_mut() {
+            if t.duration_since(last.1).map(|d| d <= HISTORY_MERGE).unwrap_or(true) {
+                if t > last.1 {
+                    last.1 = t;
+                }
+                return;
+            }
+        }
+        h.push((t, t));
+        if h.len() > HISTORY_MAX {
+            h.remove(0);
+        }
+    }
+
+    /// Like `applies`, but for an event that arrives late: was the file changed (`changed_at`, its ctime) while a
+    /// verified package manager was active? Same restrictions: no live process, never persistence paths.
+    pub fn applied_at(&self, path: &str, existed: bool, proc: Option<&ProcInfo>, changed_at: SystemTime) -> bool {
+        if proc.is_some_and(|p| !p.gone && !p.chain.is_empty()) {
+            return false;
+        }
+        if is_persistence(path) || !systemd_lib_update(path, existed) || !SYSTEM.iter().any(|s| path.starts_with(s)) {
+            return false;
+        }
+        let h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        h.iter().any(|(a, b)| changed_at + HISTORY_SLACK >= *a && changed_at <= *b + HISTORY_SLACK)
     }
 
     fn markers_fresh(&self) -> bool {
@@ -126,6 +172,9 @@ impl PkgWindow {
             self.last_pm.lock().unwrap().is_some_and(|t| t.elapsed() <= self.window)
         };
         *c = (Instant::now(), act);
+        if act {
+            self.record(SystemTime::now());
+        }
         act
     }
 
@@ -188,6 +237,26 @@ mod tests {
         assert_eq!(pkg_temp_target("/usr/lib/systemd/system/sshd.service;6553f2a1"), Some("/usr/lib/systemd/system/sshd.service"));
         assert_eq!(pkg_temp_target("/usr/lib/systemd/system/sshd.service;xyz"), None);
         assert_eq!(pkg_temp_target("/usr/lib/systemd/system/sshd.service"), None);
+    }
+
+    #[test]
+    fn late_events_by_ctime() {
+        let w = PkgWindow::default();
+        let now = SystemTime::now();
+        w.saw_pm();
+        // changed during the window, reported later (backlog / re-scan)
+        assert!(w.applied_at("/usr/bin/g++", false, None, now));
+        assert!(w.applied_at("/usr/bin/g++", false, None, now - Duration::from_secs(60)));
+        // long before or after: no
+        assert!(!w.applied_at("/usr/bin/g++", false, None, now - Duration::from_secs(3600)));
+        assert!(!w.applied_at("/usr/bin/g++", false, None, now + Duration::from_secs(3600)));
+        // persistence paths and paths outside system folders never
+        for p in ["/etc/cron.d/x", "/etc/systemd/system/x.service", "/etc/sudoers", "/root/.ssh/authorized_keys", "/var/www/x.php", "/tmp/x"] {
+            assert!(!w.applied_at(p, false, None, now), "{p}");
+        }
+        // with a living process the process chain decides
+        let alive = ProcInfo { pid: 42, comm: Some("bash".into()), chain: vec!["bash".into()], ..Default::default() };
+        assert!(!w.applied_at("/usr/bin/g++", false, Some(&alive), now));
     }
 
     #[test]

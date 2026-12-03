@@ -120,6 +120,54 @@ pub fn reboot() -> Reboot {
     Reboot { running_kernel: running, newest_kernel: newest, flag_file: flag, required }
 }
 
+/// USB mass storage drivers (usb-storage, uas): available, loaded, blocked? (0.9.7, usb2shell CVE-2026-98232 – the
+/// central server suggests blocking them until the kernel is updated, only where a matching kernel flaw is open)
+#[derive(Serialize, Debug, Default, PartialEq)]
+pub struct UsbStorage {
+    /// "module" (loadable), "builtin" (compiled into the kernel, cannot be blocked via modprobe), "none"
+    pub driver: String,
+    pub loaded: bool,
+    /// `install usb-storage /bin/false` (or /bin/true) in modprobe.d – loading is prevented
+    pub blocked: bool,
+    /// only `blacklist usb-storage` – does not stop loading on demand
+    pub blacklisted: bool,
+}
+
+pub fn usb_storage(root: &str) -> UsbStorage {
+    let rel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string();
+    let rd = |p: &str| std::fs::read_to_string(format!("{root}{p}")).unwrap_or_default();
+    let builtin = rd(&format!("/lib/modules/{rel}/modules.builtin")).lines().any(|l| l.ends_with("/usb-storage.ko") || l.ends_with("/uas.ko"));
+    let module = rd(&format!("/lib/modules/{rel}/modules.dep")).lines().any(|l| l.contains("/usb-storage.ko") || l.contains("/uas.ko"));
+    let loaded = Path::new(&format!("{root}/sys/module/usb_storage")).exists() || Path::new(&format!("{root}/sys/module/uas")).exists();
+    let (mut blocked, mut blacklisted) = (false, false);
+    for dir in ["/etc/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d", "/run/modprobe.d"] {
+        let Ok(rdir) = std::fs::read_dir(format!("{root}{dir}")) else { continue };
+        for e in rdir.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".conf")) {
+            let (b, bl) = modprobe_blocks(&std::fs::read_to_string(e.path()).unwrap_or_default());
+            blocked |= b;
+            blacklisted |= bl;
+        }
+    }
+    let driver = if builtin { "builtin" } else if module { "module" } else { "none" };
+    UsbStorage { driver: driver.into(), loaded, blocked, blacklisted }
+}
+
+/// modprobe.d content → (usb-storage blocked via `install … /bin/false|true`, only blacklisted)
+pub fn modprobe_blocks(conf: &str) -> (bool, bool) {
+    let mut blocked = false;
+    let mut blacklisted = false;
+    for l in conf.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let is_usb = |m: &str| m == "usb-storage" || m == "usb_storage";
+        match w.as_slice() {
+            ["install", m, cmd, ..] if is_usb(m) && (cmd.ends_with("/false") || cmd.ends_with("/true")) => blocked = true,
+            ["blacklist", m] if is_usb(m) => blacklisted = true,
+            _ => {}
+        }
+    }
+    (blocked, blacklisted)
+}
+
 /// Compare kernel versions numerically: "6.8.0-49-generic" → [6, 8, 0, 49]
 pub fn version_key(v: &str) -> Vec<u64> {
     v.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect()
@@ -127,6 +175,20 @@ pub fn version_key(v: &str) -> Vec<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn usb_storage_blocking() {
+        assert_eq!(modprobe_blocks("install usb-storage /bin/false
+install uas /bin/false
+"), (true, false));
+        assert_eq!(modprobe_blocks("install usb_storage /bin/true"), (true, false));
+        assert_eq!(modprobe_blocks("blacklist usb-storage
+"), (false, true));
+        assert_eq!(modprobe_blocks("# install usb-storage /bin/false
+blacklist pcspkr"), (false, false));
+        assert_eq!(modprobe_blocks("install usb-storage /sbin/modprobe --ignore-install usb-storage"), (false, false), "not a block");
+    }
+
     use super::*;
 
     #[test]

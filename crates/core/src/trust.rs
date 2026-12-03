@@ -22,7 +22,7 @@ pub const INSTALLERS: &[&str] = &["dpkg", "apt", "apt-get", "apt-key", "unattend
 
 /// Package managers in the narrow sense (file changes count as a package update, note "pkg")
 pub const PACKAGE_MANAGERS: &[&str] =
-    &["dpkg", "apt", "apt-get", "unattended-upgr", "rpm", "dnf", "dnf5", "yum", "apk", "pacman", "zypper", "packagekitd",
+    &["dpkg", "apt", "apt-get", "unattended-upgr", "rpm", "dnf", "dnf5", "yum", "apk", "pacman", "zypper", "Zypp-main", "packagekitd",
       // initramfs build (kernel updates, kdump at boot; test run on Rocky 9): writes copies of system programs to /var/tmp
       "dracut", "dracut-install", "mkdumprd", "kdumpctl", "mkinitramfs", "update-initramf", "mkinitcpio"];
 
@@ -105,7 +105,7 @@ fn unsafe_env_with(environ: &[u8], path_ok: &dyn Fn(&str) -> bool) -> Option<Str
         let (k, v) = (&kv[..i], &kv[i + 1..]);
         let k = String::from_utf8_lossy(k);
         let bad = if k.starts_with("BASH_FUNC_") {
-            true
+            !harmless_bash_func(&k, v)
         } else if v.is_empty() {
             false
         } else if CODE_ENV.contains(&k.as_ref()) {
@@ -121,6 +121,17 @@ fn unsafe_env_with(environ: &[u8], path_ok: &dyn Fn(&str) -> bool) -> Option<Str
         };
         bad.then(|| k.into_owned())
     })
+}
+
+/// Exported shell function that RHEL, Rocky, Alma, Fedora and CentOS put into every login shell
+/// (/etc/profile.d/which2.sh: `which` reads aliases and functions). Every `dnf` an admin starts over SSH inherits it –
+/// treating it as unsafe meant dnf was never a verified package manager there (quiet test Rocky 9, 03.12.2026: 195
+/// "system program changed" alarms per update). Only exactly this definition is accepted (whitespace ignored).
+fn harmless_bash_func(name: &str, value: &[u8]) -> bool {
+    const WHICH: &str = "(){(alias;eval${which_declare})|/usr/bin/which--tty-only--read-alias--read-functions--show-tilde--show-dot\"$@\"}";
+    // Rocky 9 exports `$@` without quotes (diagnosis on the VM, 03.12.2026), other releases with quotes
+    let compact: String = String::from_utf8_lossy(value).chars().filter(|c| !c.is_whitespace() && *c != '"').collect();
+    matches!(name, "BASH_FUNC_which%%" | "BASH_FUNC_which()") && compact == WHICH.replace('"', "")
 }
 
 /// Shebang line `#!/path [argument]` → (interpreter, optional argument as the kernel passes it: rest of the line)
@@ -163,6 +174,9 @@ fn shebang_index(args: &[String], exe: &str, first_line: &dyn Fn(&str) -> Option
 
 /// Is `pid` with the name `comm` really a package program of the system? (see module description)
 pub fn verified_program(pid: i32, comm: &str) -> bool {
+    // zypper renames its main thread to "Zypp-main" after the start (openSUSE 16, diagnosis 03.12.2026) – the program
+    // file must still be the real zypper
+    let comm = if comm == "Zypp-main" { "zypper" } else { comm };
     if proc_euid(pid) != Some(0) {
         return false;
     }
@@ -207,7 +221,21 @@ pub fn verified_program(pid: i32, comm: &str) -> bool {
     let canon = |p: &str| std::fs::canonicalize(p).ok().map(|p| p.to_string_lossy().into_owned());
     let Some(i) = shebang_index(&args, &exe, &first_line, &canon) else { return false };
     let Some(real) = resolve(&args[i]) else { return false };
-    trusted_file(&real) && comm_matches(comm, &real)
+    trusted_file(&real) && (comm_matches(comm, &real) || trusted_alias(&args[i], comm))
+}
+
+/// The script was started through a root-owned symlink in a system folder whose name matches the process name –
+/// RHEL/Rocky/Alma: `/usr/bin/dnf` (and `yum`) → `/usr/bin/dnf-3`. Without this, dnf was never recognised as a verified
+/// package manager there (quiet test Rocky 9, 02.12.2026: .build-id links reported as changed system libraries).
+fn trusted_alias(invoked: &str, comm: &str) -> bool {
+    invoked.starts_with('/')
+        && !invoked.contains("/../")
+        && !invoked.contains("/./")
+        && TRUSTED_DIRS.iter().any(|d| invoked.starts_with(d))
+        && comm_matches(comm, invoked)
+        && std::fs::symlink_metadata(invoked).is_ok_and(|m| m.file_type().is_symlink() && m.uid() == 0)
+        // the folder holding the link must not be writable by others either
+        && std::path::Path::new(invoked).parent().and_then(|d| std::fs::metadata(d).ok()).is_some_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
 /// The process or an ancestor (up to `depth`) is a verified program from `names`
@@ -330,6 +358,39 @@ pub fn benign(pid: i32) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rhel_which_function_is_harmless() {
+        let std = b"BASH_FUNC_which%%=() {  ( alias;\n eval ${which_declare} ) | /usr/bin/which --tty-only --read-alias --read-functions --show-tilde --show-dot \"$@\"\n}\0PATH=/usr/bin\0";
+        assert!(unsafe_env(std).is_none(), "RHEL default which() is fine");
+        let evil = b"BASH_FUNC_which%%=() { /tmp/x; }\0";
+        assert_eq!(unsafe_env(evil).as_deref(), Some("BASH_FUNC_which%%"));
+        let rocky = b"BASH_FUNC_which%%=() {  ( alias;
+ eval ${which_declare} ) | /usr/bin/which --tty-only --read-alias --read-functions --show-tilde --show-dot $@
+}\0";
+        assert!(unsafe_env(rocky).is_none(), "Rocky 9: $@ without quotes");
+        let other = b"BASH_FUNC_ls%%=() {  ( alias;\n eval ${which_declare} ) | /usr/bin/which --tty-only --read-alias --read-functions --show-tilde --show-dot \"$@\"\n}\0";
+        assert!(unsafe_env(other).is_some(), "only the name which");
+    }
+
+
+    /// dnf on RHEL/Rocky: /usr/bin/dnf → dnf-3 (only testable as root, e.g. in the build container)
+    #[test]
+    fn trusted_alias_symlink() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let link = "/usr/bin/tyrosec-alias-test";
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink("/bin/true", link).unwrap();
+        assert!(trusted_alias(link, "tyrosec-alias-t"), "comm is cut to 15 chars");
+        assert!(!trusted_alias(link, "other"), "name must match");
+        assert!(!trusted_alias("/tmp/tyrosec-alias-test", "tyrosec-alias-t"), "not a system folder");
+        assert!(!trusted_alias("/usr/bin/../tmp/x", "x"));
+        std::fs::remove_file(link).unwrap();
+        assert!(!trusted_alias("/usr/bin/true", "true"), "a regular file is no alias (checked elsewhere)");
+    }
+
     use super::*;
 
     const MOUNTS: &str = "/dev/md2 / ext4 rw 0 0\nCollabora /tmp/.mount_CollabjIprLa fuse.Collabora ro,nosuid,user_id=0,group_id=0 0 0\n\

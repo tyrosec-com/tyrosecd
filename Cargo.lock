@@ -1542,6 +1542,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tyrosd-check",
+ "tyrosd-core",
  "tyrosd-detect",
  "tyrosd-source-weblog",
  "walkdir",
@@ -1552,6 +1553,7 @@ name = "tyrosd-metrics"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "tyrosd-core",
  "tyrosd-proto",
 ]
 
@@ -1568,6 +1570,7 @@ version = "0.0.1"
 dependencies = [
  "regex",
  "serde_json",
+ "tyrosd-core",
  "tyrosd-proto",
 ]
 

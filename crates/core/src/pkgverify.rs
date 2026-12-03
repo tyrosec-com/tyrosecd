@@ -11,8 +11,7 @@
 //! minute (package updates themselves are tagged via the verified process or the update window), each call with a
 //! timeout.
 
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -47,23 +46,8 @@ fn take_budget() -> bool {
 
 /// Run a command with a timeout; returns its output (stdout) on success
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match child.try_wait().ok()? {
-            Some(st) => {
-                let mut out = String::new();
-                child.stdout.take()?.take(4 << 20).read_to_string(&mut out).ok()?;
-                return st.success().then_some(out);
-            }
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
+    // reads while the program runs (the old wait-then-read version stalled until the time limit on large output)
+    crate::cmd::text(Command::new(cmd).args(args), TIMEOUT, 4 << 20)
 }
 
 /// Output of `dpkg-query -S <path>` → owning packages (without diversion lines)

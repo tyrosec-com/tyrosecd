@@ -64,8 +64,9 @@ impl PortMeter {
 
     pub fn sample(&mut self) {
         let Some(ss) = self.ss_path() else { return };
-        let Ok(o) = Command::new(ss).args(["-tinH"]).output() else { return };
-        self.feed(&String::from_utf8_lossy(&o.stdout), &listening());
+        // time and size limit (thousands of connections on busy hosts; a hanging ss must not block the metrics)
+        let Some(o) = tyrosd_core::cmd::output(Command::new(ss).args(["-tinH"]), std::time::Duration::from_secs(10), 16 << 20) else { return };
+        self.feed(&o.text(), &listening());
     }
 
     pub fn feed(&mut self, out: &str, listen: &HashSet<u32>) {

@@ -384,49 +384,82 @@ fn cpu_pct(prev: u64, now: u64, secs: f32) -> f32 {
 /// Read the journal with the given filters and call `handle` for every entry (JSON); `false` ends it.
 /// Follows with `journalctl -f`; if that process stays expensive, it is stopped and the journal is queried every
 /// `JOURNAL_POLL` from the last cursor instead (short bursts instead of permanent load).
+/// If `journalctl` ends for any other reason (killed, out of memory, journald restarted), it is started again after a
+/// growing pause and continues after the last cursor – before 0.9.6 the login watch stayed blind until the agent restarted.
 fn journal_follow(filter: &'static [&'static str], mut handle: impl FnMut(&serde_json::Value) -> bool + Send + 'static) {
-    std::thread::spawn(move || {
-        let Ok(mut child) = Command::new("journalctl").args(["-f", "-n", "0", "-o", "json"]).args(filter).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
-            return;
-        };
-        let pid = child.id();
-        let out = child.stdout.take().unwrap();
-        let child = Arc::new(std::sync::Mutex::new(child));
-        let expensive = Arc::new(AtomicBool::new(false));
-        {
-            let (child, expensive) = (child.clone(), expensive.clone());
-            std::thread::spawn(move || {
-                let Some(mut prev) = proc_ticks(pid) else { return };
-                let mut over = 0;
-                loop {
-                    std::thread::sleep(Duration::from_secs(60));
-                    let Some(now) = proc_ticks(pid) else { return }; // ended
-                    over = if cpu_pct(prev, now, 60.0) > JOURNAL_CPU_MAX { over + 1 } else { 0 };
-                    prev = now;
-                    if over >= JOURNAL_CPU_MINUTES {
-                        expensive.store(true, Ordering::SeqCst);
-                        let _ = child.lock().unwrap().kill();
-                        return;
-                    }
-                }
-            });
-        }
+    let spawned = std::thread::Builder::new().name("journal-follow".into()).spawn(move || {
         let mut cursor: Option<String> = None;
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-            if let Some(c) = v.get("__CURSOR").and_then(|c| c.as_str()) {
-                cursor = Some(c.to_string());
+        let mut backoff = Duration::from_secs(5);
+        let expensive = loop {
+            let mut cmd = Command::new("journalctl");
+            cmd.args(["-f", "-o", "json"]);
+            match &cursor {
+                Some(c) => cmd.arg(format!("--after-cursor={c}")),
+                None => cmd.args(["-n", "0"]),
+            };
+            let Ok(mut child) = cmd.args(filter).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(300));
+                continue;
+            };
+            let started = Instant::now();
+            let pid = child.id();
+            let Some(out) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            };
+            let child = Arc::new(std::sync::Mutex::new(child));
+            let expensive = Arc::new(AtomicBool::new(false));
+            {
+                let (child, expensive) = (child.clone(), expensive.clone());
+                let _ = std::thread::Builder::new().name("journal-cpu".into()).spawn(move || {
+                    let Some(mut prev) = proc_ticks(pid) else { return };
+                    let mut over = 0;
+                    loop {
+                        std::thread::sleep(Duration::from_secs(60));
+                        let Some(now) = proc_ticks(pid) else { return }; // ended
+                        over = if cpu_pct(prev, now, 60.0) > JOURNAL_CPU_MAX { over + 1 } else { 0 };
+                        prev = now;
+                        if over >= JOURNAL_CPU_MINUTES {
+                            expensive.store(true, Ordering::SeqCst);
+                            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+                            return;
+                        }
+                    }
+                });
             }
-            if !handle(&v) {
-                break;
+            let mut ended_by_handler = false;
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                if let Some(c) = v.get("__CURSOR").and_then(|c| c.as_str()) {
+                    cursor = Some(c.to_string());
+                }
+                if !handle(&v) {
+                    ended_by_handler = true;
+                    break;
+                }
             }
-        }
-        {
-            let mut c = child.lock().unwrap();
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        if !expensive.load(Ordering::SeqCst) {
+            {
+                let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            if ended_by_handler {
+                return;
+            }
+            if expensive.load(Ordering::SeqCst) {
+                break true;
+            }
+            // ended on its own: start again (continue after the cursor, no gap); long runs reset the pause
+            if started.elapsed() > Duration::from_secs(600) {
+                backoff = Duration::from_secs(5);
+            }
+            let _ = writeln!(std::io::stderr(), "[tyrosecd] journalctl ({}) ended – restarting in {} s", filter.join(" "), backoff.as_secs());
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(300));
+        };
+        if !expensive {
             return;
         }
         // never panic on a failed stderr write (journald stopped) – see tyrosd_core::elog
@@ -444,7 +477,13 @@ fn journal_follow(filter: &'static [&'static str], mut handle: impl FnMut(&serde
                 Some(c) => cmd.arg(format!("--after-cursor={c}")),
                 None => cmd.args(["--since", "-60s"]),
             };
-            let Ok(o) = cmd.args(filter).stderr(Stdio::null()).output() else { continue };
+            // time and size limit; an invalid cursor (journal rotated/vacuumed) makes journalctl fail → start over
+            // from the last minute instead of staying blind for good
+            let Some(o) = tyrosd_core::cmd::output(cmd.args(filter), Duration::from_secs(60), 64 << 20) else { continue };
+            if !o.status.success() && cursor.is_some() {
+                cursor = None;
+                continue;
+            }
             for line in String::from_utf8_lossy(&o.stdout).lines() {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
                 if let Some(c) = v.get("__CURSOR").and_then(|c| c.as_str()) {
@@ -456,6 +495,9 @@ fn journal_follow(filter: &'static [&'static str], mut handle: impl FnMut(&serde
             }
         }
     });
+    if spawned.is_err() {
+        let _ = writeln!(std::io::stderr(), "[tyrosecd] login watch ({}) could not start a thread", filter.join(" "));
+    }
 }
 
 /// `tail -F`: follows the file across log rotation as well (inode change).

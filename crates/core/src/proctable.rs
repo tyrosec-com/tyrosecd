@@ -119,12 +119,20 @@ pub fn euid(pid: i32) -> Option<u32> {
 }
 
 /// exec: read the cheap values right now (the process may be gone in a few milliseconds)
+/// Program starts seen and those whose command line could not be read in time (0.9.7: measured instead of estimated)
+pub static EXEC_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static EXEC_NO_CMDLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn on_exec(pid: i32) -> Entry {
+    EXEC_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let e = read(pid).unwrap_or_else(|| {
         // already exited: keep what fork told us (parent), mark the program as unknown
         with(|t| t.map.get(&pid).map(|(e, _)| Entry { exe: String::new(), cmdline: String::new(), ..e.clone() }))
             .unwrap_or(Entry { pid, ..Default::default() })
     });
+    if e.cmdline.is_empty() {
+        EXEC_NO_CMDLINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     insert(e.clone());
     e
 }
@@ -203,6 +211,9 @@ pub fn len() -> usize {
 
 /// Read comm, exe, cmdline, uid, ppid and start time of a running process (None if it is gone)
 pub fn read(pid: i32) -> Option<Entry> {
+    // command line first: it disappears first when a short-lived process ends (0.9.7 – before, stat/exe were read first
+    // and short commands like `auditctl -D` were often gone by the time the command line was read)
+    let cmdline_raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok();
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (l, r) = (stat.find('(')?, stat.rfind(')')?);
     let comm = stat[l + 1..r].to_string();
@@ -210,7 +221,7 @@ pub fn read(pid: i32) -> Option<Entry> {
     let ppid = rest.get(1)?.parse().ok()?;
     let start = rest.get(19).and_then(|s| s.parse().ok());
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
+    let cmdline = cmdline_raw
         .map(|b| {
             let b = &b[..b.len().min(4096)];
             b.split(|c| *c == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<_>>().join(" ")

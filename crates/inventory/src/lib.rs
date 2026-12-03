@@ -31,6 +31,8 @@ pub struct Inventory {
     /// SSH server settings and "reboot required" (security score)
     pub ssh: host::Ssh,
     pub reboot: host::Reboot,
+    /// USB mass storage drivers: available/loaded/blocked (0.9.7)
+    pub usb_storage: host::UsbStorage,
     /// detected shops (stage C1) and outgoing connections (stage C3)
     pub shops: Vec<shop::Shop>,
     pub egress: Vec<shop::Egress>,
@@ -177,10 +179,12 @@ pub fn processes() -> Vec<ProcGroup> {
 }
 
 pub fn services() -> Vec<Service> {
-    let Ok(out) = Command::new("systemctl")
-        .args(["list-units", "--type=service", "--state=running", "--no-legend", "--plain", "--no-pager"])
-        .output()
-    else {
+    // time and size limit: a hanging helper must never block the inventory thread (purple-team test 2026-12-02)
+    let Some(out) = tyrosd_core::cmd::output(
+        Command::new("systemctl").args(["list-units", "--type=service", "--state=running", "--no-legend", "--plain", "--no-pager"]),
+        std::time::Duration::from_secs(20),
+        4 << 20,
+    ) else {
         return vec![];
     };
     let mut v: Vec<Service> = String::from_utf8_lossy(&out.stdout)
@@ -196,12 +200,10 @@ pub fn services() -> Vec<Service> {
     v
 }
 
+/// External helper (iptables-save, nft, ufw …) with a time and size limit – `iptables-save` hung for good in the
+/// purple-team test of 2026-12-02 and blocked the inventory
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let o = Command::new(cmd).args(args).output().ok()?;
-    if !o.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&o.stdout).into_owned())
+    tyrosd_core::cmd::text(Command::new(cmd).args(args), std::time::Duration::from_secs(20), 8 << 20)
 }
 
 /// Ports from "dport 80", "--dport 443", "dport { 80, 443 }", "22/tcp ALLOW".
@@ -441,6 +443,7 @@ pub fn collect_in(webroots: Vec<String>) -> Inventory {
         containers: cts,
         ssh: host::ssh("/"),
         reboot: host::reboot(),
+        usb_storage: host::usb_storage(""),
         shops: shop::from_apps(&apps),
         backups: backup::detect("/"),
         sites: sites(),
@@ -495,6 +498,7 @@ pub fn fingerprint(inv: &Inventory) -> String {
         s.push_str(&format!("\n{}|{}|{}|{}", p.ecosystem, p.name, p.version, p.location));
     }
     s.push_str(&format!("\nssh:{:?}\nreboot:{}:{}:{}", inv.ssh, inv.reboot.required, inv.reboot.running_kernel, inv.reboot.newest_kernel));
+    s.push_str(&format!("\nusb:{:?}", inv.usb_storage));
     for x in &inv.shops {
         s.push_str(&format!("\nshop:{}:{}:{}", x.kind, x.root, x.version));
     }
