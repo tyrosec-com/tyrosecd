@@ -28,7 +28,11 @@ pub const MAX_PENDING_CRITICAL: usize = 40_000;
 pub fn critical(path: &str) -> bool {
     const DIRS: &[&str] = &["/etc/", "/root/", "/var/spool/cron/", "/tmp/", "/var/tmp/", "/dev/shm/", "/usr/local/bin/", "/usr/local/sbin/", "/boot/"];
     const EXT: &[&str] = &[".php", ".phtml", ".phar", ".inc", ".sh", ".py", ".pl", ".cgi", ".so", ".js", ".htaccess", ".user.ini", ".service", ".timer"];
-    DIRS.iter().any(|d| path.starts_with(d)) || path.contains("/.ssh/") || EXT.iter().any(|e| path.ends_with(e))
+    DIRS.iter().any(|d| path.starts_with(d))
+        || path.contains("/.ssh/")
+        || EXT.iter().any(|e| path.ends_with(e))
+        // versioned shared libraries (`libx.so.1.2`) are loaded like `.so` (0.9.8)
+        || crate::processor::is_versioned_lib(path)
 }
 
 pub struct Debouncer {
@@ -189,10 +193,12 @@ mod tests {
     #[test]
     fn critical_paths_stay_individual() {
         for p in ["/etc/passwd", "/root/.bashrc", "/home/a/.ssh/authorized_keys", "/var/spool/cron/crontabs/root", "/tmp/x", "/dev/shm/.a",
-            "/var/www/html/wp-content/uploads/x.php", "/srv/app/run.sh", "/usr/lib/systemd/system/x.service", "/var/www/.htaccess"] {
+            "/var/www/html/wp-content/uploads/x.php", "/srv/app/run.sh", "/usr/lib/systemd/system/x.service", "/var/www/.htaccess",
+            "/usr/lib/x86_64-linux-gnu/libevil.so.1", "/usr/lib/x86_64-linux-gnu/libssl.so.3.0.13", "/lib64/ld-linux-x86-64.so.2"] {
             assert!(critical(p), "{p}");
         }
-        for p in ["/usr/src/linux-headers-6.8.0/include/linux/x.h", "/usr/share/doc/x/README", "/var/lib/apt/lists/x", "/home/a/photos/1.jpg"] {
+        for p in ["/usr/src/linux-headers-6.8.0/include/linux/x.h", "/usr/share/doc/x/README", "/var/lib/apt/lists/x", "/home/a/photos/1.jpg",
+            "/srv/data.so.d/readme.txt"] {
             assert!(!critical(p), "{p}");
         }
     }

@@ -182,6 +182,14 @@ pub fn verified_program(pid: i32, comm: &str) -> bool {
     }
     let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else { return false };
     let exe = exe.to_string_lossy().into_owned();
+    // The program file was replaced while the process runs: a full `dnf upgrade` updates python3 and bash under the
+    // running dnf and dracut (quiet test Rocky 9, 2026-12-04: initramfs build reported as suspicious `mkfifo`). Trusted
+    // only if the file now at that path is a trusted system file; the running (deleted) file itself must still be
+    // root-owned and not writable by others (checked below via /proc/<pid>/exe).
+    let exe = match exe.strip_suffix(" (deleted)") {
+        Some(path) => path.to_string(),
+        None => exe,
+    };
     if !trusted_file(&exe) {
         return false;
     }

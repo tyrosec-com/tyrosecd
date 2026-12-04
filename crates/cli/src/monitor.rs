@@ -256,13 +256,15 @@ impl Monitor {
                     // Downgrade of a hot folder ended: catch up on files skipped there via a re-scan
                     // (only after the first complete capture – a partial scan must not finalize the baseline)
                     let due = if self.proc.state.is_complete() { self.proc.take_due_rescans() } else { Vec::new() };
-                    let due: Vec<String> = due.into_iter().filter(|d| std::path::Path::new(d).is_dir()).collect();
+                    let due: Vec<_> = due.into_iter().filter(|(d, _)| std::path::Path::new(d).is_dir()).collect();
                     if !due.is_empty() {
-                        log(format!("Re-scan after downgrade: {}", due.join(", ")));
-                        let cfg = ScanConfig { roots: due, ..self.opts.scan.clone() };
-                        match tyrosd_source_scan::scan(&cfg, &self.proc) {
-                            Ok(r) => log(format!("Re-scan done: {}", serde_json::to_string(&r)?)),
-                            Err(e) => log(format!("Re-scan error: {e:#}")),
+                        log(format!("Re-scan after downgrade: {}", due.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", ")));
+                        for (dir, since) in due {
+                            let cfg = rescan_cfg(&self.opts.scan, dir, since);
+                            match tyrosd_source_scan::scan(&cfg, &self.proc) {
+                                Ok(r) => log(format!("Re-scan done ({}): {}", cfg.roots[0], serde_json::to_string(&r)?)),
+                                Err(e) => log(format!("Re-scan error ({}): {e:#}", cfg.roots[0])),
+                            }
                         }
                         continue;
                     }
@@ -316,6 +318,7 @@ impl Monitor {
                 continue;
             }
             log(format!("Scan ({reason}) …"));
+            // also after an overflow: no `unknown_since` here – see `rescan_cfg`
             match tyrosd_source_scan::scan(&self.opts.scan, &self.proc) {
                 Ok(r) => {
                     scans_done += 1;
@@ -325,6 +328,29 @@ impl Monitor {
             }
             last_scan = Instant::now();
         }
+    }
+}
+
+/// Configuration for the re-check of one directory after a downgrade or a debouncer spill (0.9.8): only the directory
+/// level itself (the downgrade is per parent directory; subdirectories have their own entries), events marked
+/// `hot_rescan`. Directories outside the configured scan roots were never part of the baseline – there, unknown files
+/// whose ctime/mtime predate `since` are recorded silently instead of being reported as new (otherwise every
+/// pre-existing library in e.g. /usr/lib/x86_64-linux-gnu was reported after a package installation). Inside the scan
+/// roots the baseline is complete, so an unknown file there is always a missed event and stays reported.
+///
+/// The full re-scan after a queue overflow deliberately keeps reporting every unknown file: it only walks the scan
+/// roots (complete baseline), where an unknown old file means an event was missed, not a baseline gap.
+pub fn rescan_cfg(base: &ScanConfig, dir: String, since: std::time::SystemTime) -> ScanConfig {
+    let covered = base.roots.iter().any(|r| {
+        let r = r.trim_end_matches('/');
+        r.is_empty() || dir == r || dir.starts_with(&format!("{r}/"))
+    });
+    ScanConfig {
+        roots: vec![dir],
+        unknown_since: (!covered).then_some(since),
+        max_depth: Some(1),
+        note: Some("hot_rescan".into()),
+        ..base.clone()
     }
 }
 
@@ -489,5 +515,31 @@ mod rescan_tests {
         assert_eq!((r.seen, r.changed), (files, files), "each file exactly once");
         assert!(r.summary().contains("steps"));
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn rescan_cfg_primes_only_outside_the_scan_roots() {
+        let base = ScanConfig {
+            roots: vec!["/etc".into(), "/usr/bin".into(), "/usr/lib/systemd/system/".into()],
+            threads: 1,
+            rate_mb_s: None,
+            low_prio: true,
+            one_fs: false,
+            full_hash: false,
+            unknown_since: None,
+            max_depth: None,
+            note: None,
+        };
+        let since = std::time::SystemTime::now();
+        let c = rescan_cfg(&base, "/usr/lib/x86_64-linux-gnu".into(), since);
+        assert_eq!(c.roots, vec!["/usr/lib/x86_64-linux-gnu".to_string()]);
+        assert_eq!((c.unknown_since, c.max_depth, c.note.as_deref()), (Some(since), Some(1), Some("hot_rescan")));
+        assert!(c.low_prio, "other settings kept");
+        for d in ["/etc", "/etc/ssl/certs", "/usr/bin", "/usr/lib/systemd/system"] {
+            assert_eq!(rescan_cfg(&base, d.into(), since).unknown_since, None, "{d}");
+        }
+        assert!(rescan_cfg(&base, "/etcx".into(), since).unknown_since.is_some(), "prefix only at a path boundary");
+        let all = ScanConfig { roots: vec!["/".into()], ..base };
+        assert_eq!(rescan_cfg(&all, "/usr/lib/x86_64-linux-gnu".into(), since).unknown_since, None);
     }
 }

@@ -3,6 +3,61 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.8
+- Fix (false alarm on RHEL-like systems during kernel updates): dracut's `mkfifo` in its own temporary folder
+  (`/var/tmp/dracut.*`) is no longer reported as a suspicious command. Its subshell is often gone before the start is
+  evaluated, so the package-manager chain could not be verified. Only the plain command in that folder with dracut in
+  the chain is exempt; FIFO-based reverse shells still match the other patterns.
+- Fix (false alarm on RHEL-like systems): a full `dnf upgrade` replaces python3 and bash while dnf and dracut are
+  still running, so their program files show as deleted. Such a process now still counts as verified package
+  management if the file now at that path is a trusted system file and the running one is root-owned and not
+  writable by others. Before, the initramfs build during a kernel update was reported as a suspicious `mkfifo`.
+- Fix: stopping or killing a logging or security service is reported once per kind *and service* within 10 minutes.
+  Before, stopping rsyslog hid stopping the firewall (`systemctl stop ufw`) a minute later.
+- The rsyslog journal cursor (`/var/lib/rsyslog`) is ignored like other state folders: it is rewritten for every
+  forwarded batch and could throttle the folder under load.
+- Fix (false alarms after package installations): when a directory was throttled because of very many changes per
+  minute (or the event queue spilled), the re-check afterwards scanned the whole directory tree. Directories outside
+  the scan roots (e.g. `/usr/lib/x86_64-linux-gnu`) were never part of the baseline, so every pre-existing library
+  was reported as a new file – up to 2000 alarms after a single `apt install`. The re-check now only covers the
+  throttled directory level itself; unknown files that have not changed since before the throttled period (ctime and
+  mtime older than its start minus 2 minutes, unchanged while being read) are recorded silently, exactly as the first
+  scan would have done. Known files are still compared by hash, and every file written or replaced during the
+  throttled period is still checked and reported as before. Inside the scan roots (complete baseline) and in the full
+  re-scan after a queue overflow, every unknown file is still reported.
+- Versioned shared libraries (`libx.so.1`, `libx.so.1.2.3`) count as code: they are always processed in real time,
+  also in a throttled directory, so the writing process stays attached to the event.
+- Detection by behaviour instead of command text:
+  - Fix: a security log that was emptied and later deleted (or tampered with twice) is reported every time – before,
+    the second event within 6 hours was swallowed. Only lasting states (hidden process, mount over /proc) are still
+    reported once per 6 hours.
+  - Shell history switched off or wiped, however it is done: `history -c`, `unset HISTFILE`, `HISTFILE=/dev/null`,
+    `HISTSIZE=0`, `set +o history`, truncating redirects, links to /dev/null, shred/truncate (medium); a history file
+    emptied down to one or two bytes or shrunk from a real history to almost nothing (medium). History files are
+    watched by size and hash only – their content is never read or sent (hard limit).
+  - Shell traps with any signal (INT, HUP, USR1, TERM, RETURN …), with a stricter check of the action: only detached
+    starts, network tools, decoded or inline code and programs run from temporary folders count – cleanup traps in
+    scripts stay silent.
+  - Logging configuration (journald, rsyslog, syslog-ng, auditd) changed outside the package manager (medium); an
+    active line that switches logging off, such as `Storage=none` or `*.* stop` (high). Killing a logging or security
+    daemon by name (`killall`, `pkill`, `kill $(pidof …)`) and vacuuming the journal to nothing are reported as
+    switching off protection; reload signals (HUP/USR1 from logrotate) are not – this also ends a false alarm on
+    `systemctl kill -s HUP rsyslog.service`.
+  - `systemd-run` with a timer option (medium; shell one-liner, temporary folder or network tool as payload: high);
+    Podman health checks are exempt. systemd user units in `~/.local/share/systemd/user` and `/etc/systemd/user`,
+    `.path`/`.socket` units, drop-ins and enable links (high/medium).
+  - `LD_PRELOAD`/`LD_AUDIT` pointing at a library in a temporary, home, web or hidden folder (or a file not owned by
+    root) when a program starts (high). Only these two variables are taken from the environment at the start.
+  - Python startup hooks: `sitecustomize.py`/`usercustomize.py` in a module folder (medium; with code that starts
+    programs, opens connections or decodes a payload: high), `.pth` files whose import lines do that (high). Ordinary
+    path files of editable installs, setuptools and namespace packages stay silent.
+  - The sudo rules (`/etc/sudoers`, `/etc/sudoers.d/*`) join the credential file read watch (medium, learned per
+    program like the other classes).
+  - Recursive searches for passwords, keys or tokens over whole top-level folders (`grep -ri password /`, `rg secret
+    ~`) count as credential hunting; searching inside one application's folder does not.
+  - Discovery: more command variants (`ip neighbour`, `localectl`, DMI fields, release files, `/etc/mtab`, init
+    scripts, kernel module listings); VM/sandbox and privilege checks count twice towards the unchanged threshold.
+
 ## 0.9.7
 - Process starts: the command line is read first (it disappears first when a short-lived process ends), and
   receiving process starts and evaluating them now run in separate threads – under load, later starts no longer wait

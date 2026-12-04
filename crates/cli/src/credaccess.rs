@@ -1,5 +1,6 @@
 //! E8 (plan 2026-11-27, package D): reading of credential files – `/etc/shadow`, `/etc/gshadow` and private SSH
-//! keys (`~/.ssh/id_*`). Plain open notifications (`FAN_OPEN`), never a permission request: logins must never wait
+//! keys (`~/.ssh/id_*`); since 0.9.8 also the sudo rules (`/etc/sudoers`, `/etc/sudoers.d/*` – who may become root
+//! without a password is among the first things an intruder looks up). Plain open notifications (`FAN_OPEN`), never a permission request: logins must never wait
 //! for the agent. Read only, nothing is prevented.
 //!
 //! Many programs read these files on purpose (login, sudo, cron, backups). Besides a fixed list, the agent learns per
@@ -20,6 +21,7 @@ const AUTH: &[&str] = &[
     "grpconv", "grpunconv", "vipw", "vigr", "cron", "crond", "atd", "polkitd", "polkit-agent-helper-1", "pkexec", "systemd", "systemd-logind",
     "systemd-userdbd", "systemd-homed", "dovecot", "auth", "saslauthd", "vsftpd", "proftpd", "pure-ftpd", "cockpit-session", "sssd", "nscd",
     "faillock", "doas", "run0", "accounts-daemon", "ssh", "scp", "sftp", "ssh-add", "ssh-agent", "ssh-keygen", "ssh-copy-id", "tyrosecd",
+    "visudo", "sudoedit", "sudoreplay", "cvtsudoers", "sudo-rs", "sudo_logsrvd",
 ];
 
 pub fn routine(comm: &str, exe: &str) -> bool {
@@ -33,7 +35,9 @@ pub const TOKEN_FILES: &[&str] = &[".npmrc", ".aws/credentials", ".git-credentia
 
 /// File class for the learned profile and the report
 pub fn class(path: &str) -> &'static str {
-    if path.starts_with("/etc/") {
+    if path == "/etc/sudoers" || path.starts_with("/etc/sudoers.d/") {
+        "sudoers"
+    } else if path.starts_with("/etc/") {
         "shadow"
     } else if path.contains("/.ssh/") {
         "ssh_key"
@@ -42,9 +46,18 @@ pub fn class(path: &str) -> &'static str {
     }
 }
 
-/// Files to watch: password databases and private SSH keys of root and the users in /home
+/// Files to watch: password databases, sudo rules and private SSH keys of root and the users in /home
 pub fn targets() -> Vec<String> {
-    let mut v: Vec<String> = ["/etc/shadow", "/etc/gshadow"].iter().filter(|p| std::path::Path::new(p).is_file()).map(|p| p.to_string()).collect();
+    let mut v: Vec<String> = ["/etc/shadow", "/etc/gshadow", "/etc/sudoers"].iter().filter(|p| std::path::Path::new(p).is_file()).map(|p| p.to_string()).collect();
+    // sudo reads every file in sudoers.d without a dot and without a trailing ~ (regular files only, no symlinks)
+    if let Ok(rd) = std::fs::read_dir("/etc/sudoers.d") {
+        for e in rd.flatten().take(100) {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if !n.contains('.') && !n.ends_with('~') && e.file_type().is_ok_and(|t| t.is_file()) {
+                v.push(e.path().to_string_lossy().into_owned());
+            }
+        }
+    }
     let mut homes = vec![std::path::PathBuf::from("/root")];
     if let Ok(rd) = std::fs::read_dir("/home") {
         homes.extend(rd.flatten().take(500).map(|e| e.path()));
@@ -199,6 +212,9 @@ mod tests {
         assert_eq!(class("/root/.ssh/id_ed25519"), "ssh_key");
         assert_eq!(class("/home/dev/.npmrc"), "token");
         assert_eq!(class("/root/.aws/credentials"), "token");
+        assert_eq!(class("/etc/sudoers"), "sudoers");
+        assert_eq!(class("/etc/sudoers.d/90-cloud-init-users"), "sudoers");
+        assert!(routine("visudo", "/usr/sbin/visudo") && routine("sudo", "/usr/bin/sudo"));
     }
 
     #[test]

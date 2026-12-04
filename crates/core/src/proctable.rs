@@ -33,6 +33,8 @@ pub struct Entry {
     pub euid: Option<u32>,
     /// set on exit
     pub exited: Option<Instant>,
+    /// `LD_PRELOAD`/`LD_AUDIT` from the environment at the start, as `NAME='value'` (0.9.8) – no other variable is kept
+    pub preload: String,
 }
 
 #[derive(Default)]
@@ -214,6 +216,8 @@ pub fn read(pid: i32) -> Option<Entry> {
     // command line first: it disappears first when a short-lived process ends (0.9.7 – before, stat/exe were read first
     // and short commands like `auditctl -D` were often gone by the time the command line was read)
     let cmdline_raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok();
+    // environment right after it (0.9.8): only the preload variables are kept
+    let preload = read_head(&format!("/proc/{pid}/environ"), 64 << 10).map(|b| preload_vars(&b)).unwrap_or_default();
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (l, r) = (stat.find('(')?, stat.rfind(')')?);
     let comm = stat[l + 1..r].to_string();
@@ -231,7 +235,29 @@ pub fn read(pid: i32) -> Option<Entry> {
         .ok()
         .and_then(|s| s.lines().find(|l| l.starts_with("Uid:")).map(|l| l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect()))
         .unwrap_or_default();
-    Some(Entry { pid, ppid, start, comm, exe, cmdline: cmdline.chars().take(MAX_CMDLINE).collect(), uid: ids.first().copied(), euid: ids.get(1).copied(), exited: None })
+    Some(Entry { pid, ppid, start, comm, exe, cmdline: cmdline.chars().take(MAX_CMDLINE).collect(), uid: ids.first().copied(), euid: ids.get(1).copied(), exited: None, preload })
+}
+
+/// First `max` bytes of a file
+fn read_head(path: &str, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    std::fs::File::open(path).ok()?.take(max).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+
+/// `LD_PRELOAD`/`LD_AUDIT` from an environment block (`NAME=value\0…`) as `NAME='value' …`; every other variable is
+/// dropped (environments hold passwords and tokens)
+pub fn preload_vars(environ: &[u8]) -> String {
+    environ
+        .split(|b| *b == 0)
+        .filter_map(|kv| {
+            let name = ["LD_PRELOAD", "LD_AUDIT"].into_iter().find(|n| kv.starts_with(n.as_bytes()) && kv.get(n.len()) == Some(&b'='))?;
+            let v = String::from_utf8_lossy(&kv[name.len() + 1..]).replace('\'', "");
+            (!v.trim().is_empty()).then(|| format!("{name}='{}'", v.chars().take(512).collect::<String>()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// After lost kernel messages: take up all running processes that are not yet known (at most every 30 s)
@@ -265,7 +291,18 @@ mod tests {
 
     // tests share the global table: unique PID ranges per test
     fn e(pid: i32, ppid: i32, comm: &str, start: Option<u64>) -> Entry {
-        Entry { pid, ppid, start, comm: comm.into(), exe: format!("/usr/bin/{comm}"), cmdline: comm.into(), uid: Some(33), euid: Some(33), exited: None }
+        Entry { pid, ppid, start, comm: comm.into(), exe: format!("/usr/bin/{comm}"), cmdline: comm.into(), uid: Some(33), euid: Some(33), exited: None, preload: String::new() }
+    }
+
+    #[test]
+    fn only_preload_variables_are_kept() {
+        let env = b"PATH=/usr/bin\0DB_PASSWORD=secret\0LD_PRELOAD=/tmp/x.so\0LD_AUDIT=\0LD_PRELOAD_X=1\0LD_LIBRARY_PATH=/opt/lib\0";
+        assert_eq!(preload_vars(env), "LD_PRELOAD='/tmp/x.so'");
+        assert_eq!(preload_vars(b"LD_AUDIT=/dev/shm/a'b.so\0LD_PRELOAD=libjemalloc.so.2"), "LD_AUDIT='/dev/shm/ab.so' LD_PRELOAD='libjemalloc.so.2'");
+        assert_eq!(preload_vars(b""), "");
+        // the agent's own environment can be read and has no preload
+        let own = read(std::process::id() as i32).unwrap();
+        assert!(!own.preload.contains("PATH"));
     }
 
     #[test]

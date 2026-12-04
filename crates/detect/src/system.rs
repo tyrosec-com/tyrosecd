@@ -169,6 +169,14 @@ pub struct Watch {
 /// One finding of the system watch: (rule, severity, title, detail, key)
 pub type Finding = (&'static str, &'static str, String, String, String);
 
+/// Findings about a state that lasts – reported again in every round while it exists (a mount over /proc/<pid>, a
+/// hidden process) – are deduplicated by the caller. All other findings describe an event (a log deleted or emptied,
+/// auditing switched off, a module loaded, a service stopped) and are reported every time (0.9.8: deleting a log that
+/// had been emptied 40 minutes before was swallowed by the 6-hour deduplication).
+pub fn lasting_state(rule: &str) -> bool {
+    matches!(rule, "proc_hidden_mount" | "process_hidden")
+}
+
 impl Watch {
     pub fn round(&mut self, candidates: &[i32]) -> Vec<Finding> {
         let mut out = Vec::new();
@@ -409,6 +417,11 @@ mod tests {
         z.state.as_mut().unwrap().zero_head = true;
         assert_eq!(log_verdict(&before, &z), Some("overwritten with zeros"));
         assert_eq!(log_verdict(&z, &z), None, "reported once, not again while it stays zero");
+        // emptied, then deleted later: two separate events, both reported (no 6-hour deduplication for events)
+        let emptied = s(1, 0, &[("auth.log.1", 7)]);
+        assert_eq!(log_verdict(&before, &emptied), Some("emptied"));
+        assert_eq!(log_verdict(&emptied, &LogSnap { state: None, siblings: emptied.siblings.clone() }), Some("deleted"));
+        assert!(!lasting_state("log_tampered") && !lasting_state("audit_disabled") && lasting_state("process_hidden") && lasting_state("proc_hidden_mount"));
         let f = std::env::temp_dir().join(format!("zh-{}", std::process::id()));
         std::fs::write(&f, vec![0u8; 8000]).unwrap();
         assert!(zero_head(f.to_str().unwrap(), 8000));

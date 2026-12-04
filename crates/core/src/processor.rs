@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::content;
 use crate::diff;
@@ -37,9 +37,10 @@ pub struct Processor {
     pub stats: Mutex<Stats>,
     /// Event rate per directory (automatic downgrade, main plan 5)
     hot: Mutex<HashMap<String, Hot>>,
-    /// downgraded directories → end of the downgrade; then rescan
-    /// (catch up on skipped files)
-    hot_rescan: Mutex<HashMap<String, Instant>>,
+    /// downgraded directories → (end of the downgrade, wall-clock “since”); then rescan
+    /// (catch up on skipped files). Files unknown to the state that did not change since “since” are only recorded
+    /// (`prime_if_older`, 0.9.8)
+    hot_rescan: Mutex<HashMap<String, (Instant, SystemTime)>>,
     /// package installs collected per folder instead of one message per file (0.9.6)
     pkg_summary: Mutex<PkgSummary>,
     /// Deploy window (marker file), optional
@@ -72,6 +73,35 @@ struct Hot {
 /// More events per minute in a directory → only process code files for `HOT_HOLD`.
 pub const HOT_PER_MIN: u32 = 200;
 pub const HOT_HOLD: Duration = Duration::from_secs(600);
+/// Safety margin before a downgrade/spill for the re-check: files changed after `since` minus this margin are still
+/// checked as new (0.9.8)
+pub const RESCAN_MARGIN: Duration = Duration::from_secs(120);
+
+/// Wall-clock start of the period a re-check must cover: the earlier of now and the event time, minus `RESCAN_MARGIN`
+/// (an event from a backlog may be older than the moment it is processed).
+fn rescan_since(ev_ts_ns: i64) -> SystemTime {
+    let now = SystemTime::now();
+    let ev = if ev_ts_ns > 0 { UNIX_EPOCH + Duration::from_nanos(ev_ts_ns as u64) } else { now };
+    now.min(ev).checked_sub(RESCAN_MARGIN).unwrap_or(UNIX_EPOCH)
+}
+
+/// Remember a directory for a re-check. `replace_due`: the due time is replaced (downgrade extended); `since` only ever
+/// moves back so the whole throttled period stays covered.
+fn schedule_rescan(m: &mut HashMap<String, (Instant, SystemTime)>, dir: String, due: Instant, since: SystemTime, replace_due: bool) {
+    if let Some(e) = m.get_mut(&dir) {
+        if replace_due {
+            e.0 = due;
+        }
+        e.1 = e.1.min(since);
+    } else if m.len() < 1000 {
+        m.insert(dir, (due, since));
+    }
+}
+
+/// Unix nanoseconds of a wall-clock time (for comparisons with `FileMeta` timestamps).
+pub fn unix_ns(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
+}
 
 enum HotState {
     Normal,
@@ -104,8 +134,18 @@ pub fn build_root(path: &str) -> Option<String> {
     (rest.starts_with("server/") || rest.starts_with("static/")).then(|| path[..i + 6].to_string())
 }
 
+/// Versioned shared library (`libx.so.1`, `libx.so.1.2.3`, `ld-linux-x86-64.so.2`): loaded exactly like `.so`
+/// and therefore code (0.9.8). Only the file name counts, not directory names.
+pub fn is_versioned_lib(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.to_ascii_lowercase().find(".so.").is_some_and(|i| i > 0)
+}
+
 pub fn is_code(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
+    if is_versioned_lib(&l) {
+        return true;
+    }
     const EXT: &[&str] = &[".php", ".phtml", ".phar", ".php5", ".php7", ".pht", ".inc", ".js", ".mjs", ".html", ".htm", ".sh", ".py", ".pl", ".rb", ".cgi", ".so", ".htaccess", ".service", ".timer",
         ".user.ini", "/php.ini", "/authorized_keys", "/authorized_keys2", ".twig", ".tpl", ".latte", ".blade.php", ".ejs", ".hbs", ".mustache", ".jinja", ".j2", ".erb", ".ctp", ".volt"];
     if EXT.iter().any(|e| l.ends_with(e)) {
@@ -196,20 +236,24 @@ impl Processor {
             Some((d, _)) => d.to_string(),
         };
         let mut r = self.hot_rescan.lock().unwrap();
-        if r.len() < 1000 {
-            r.entry(dir).or_insert_with(|| Instant::now() + Duration::from_secs(60));
-        }
+        // an existing (possibly later) due time is kept; `since` moves back to cover this event as well
+        schedule_rescan(&mut r, dir, Instant::now() + Duration::from_secs(60), rescan_since(ev.ts_ns), false);
     }
 
-    /// Directories whose downgrade has expired and which should now be rescanned (once per downgrade).
-    pub fn take_due_rescans(&self) -> Vec<String> {
+    /// Directories whose downgrade has expired and which should now be rescanned (once per downgrade), each with the
+    /// wall-clock time from which changes must be checked (`since`, see `rescan_since`).
+    pub fn take_due_rescans(&self) -> Vec<(String, SystemTime)> {
         let now = Instant::now();
         let mut m = self.hot_rescan.lock().unwrap();
-        let due: Vec<String> = m.iter().filter(|(_, u)| **u <= now).map(|(d, _)| d.clone()).collect();
-        for d in &due {
-            m.remove(d);
+        let due: Vec<String> = m.iter().filter(|(_, (u, _))| *u <= now).map(|(d, _)| d.clone()).collect();
+        let mut out = Vec::with_capacity(due.len());
+        for d in due {
+            if let Some((_, since)) = m.remove(&d) {
+                out.push((d, since));
+            }
         }
-        due
+        out.sort();
+        out
     }
 
     /// Remember the raw hash for the restore check (SHA-256 only, content-monitored files only)
@@ -221,22 +265,49 @@ impl Processor {
 
     /// Record a baseline for a path, without an event (agent start).
     pub fn prime(&self, path: &str) {
+        self.prime_inner(path, None);
+    }
+
+    /// Re-check after a downgrade/spill (0.9.8): a path unknown to the state is recorded silently – exactly what the
+    /// first scan would have done – only if neither its ctime nor its mtime reaches `since_ns` and it did not change
+    /// while being read. Returns false if the file must be checked (and reported) as new instead: a file written or
+    /// replaced during the throttled period always has a ctime at/after `since_ns` (moving ctime back needs root and a
+    /// clock change; tampered system files are still found by the package hash comparison).
+    pub fn prime_if_older(&self, path: &str, since_ns: i64) -> bool {
+        self.prime_inner(path, Some(since_ns))
+    }
+
+    fn prime_inner(&self, path: &str, since_ns: Option<i64>) -> bool {
         let mode = self.policy.mode_for(path);
         if mode < ContentMode::Hash {
-            return;
+            return since_ns.is_none();
         }
-        let Some(meta) = FileMeta::from_path(path) else { return };
+        let Some(meta) = FileMeta::from_path(path) else { return since_ns.is_none() };
+        if since_ns.is_some_and(|s| meta.ctime_ns >= s || meta.mtime_ns >= s) {
+            return false;
+        }
+        // unchanged while it was read (a write in between changes ctime; a swap changes the inode)
+        let steady = || {
+            since_ns.is_none()
+                || FileMeta::from_path(path)
+                    .is_some_and(|n| n.ctime_ns == meta.ctime_ns && n.mtime_ns == meta.mtime_ns && n.ino == meta.ino && n.size == meta.size)
+        };
         if meta.mode & libc::S_IFMT == libc::S_IFLNK {
             // Symlinks: remember the target as “content”, otherwise every scan reports them again
-            if let Some(t) = link_target(path) {
-                self.state.put(path, Entry { hash: link_hash(&t), stored: None, meta });
+            let Some(t) = link_target(path) else { return since_ns.is_none() };
+            if !steady() {
+                return false;
             }
-            return;
+            self.state.put(path, Entry { hash: link_hash(&t), stored: None, meta });
+            return true;
         }
         if meta.mode & libc::S_IFMT != libc::S_IFREG {
-            return;
+            return since_ns.is_none();
         }
-        let Some(c) = self.read_content(path, mode, &meta) else { return };
+        let Some(c) = self.read_content(path, mode, &meta) else { return since_ns.is_none() };
+        if !steady() {
+            return false;
+        }
         let stored = c.stored.as_ref().and_then(|(h, d)| {
             if self.state.blob_put(h, d) {
                 Some(*h)
@@ -247,9 +318,10 @@ impl Processor {
         });
         self.remember(path, mode, &c.raw);
         self.state.put(path, Entry { hash: c.raw, stored, meta });
+        true
     }
 
-    fn hot_check(&self, path: &str, origin: PkgOrigin) -> HotState {
+    fn hot_check(&self, path: &str, origin: PkgOrigin, ev_ts_ns: i64) -> HotState {
         let build = build_root(path);
         let dir = match (&build, path.rfind('/')) {
             (Some(b), _) => b.clone(),
@@ -310,9 +382,7 @@ impl Processor {
             // do not rescan build output (would re-report every newly built file individually)
             if dir != "/" && build.is_none() {
                 let mut r = self.hot_rescan.lock().unwrap();
-                if r.len() < 1000 {
-                    r.insert(dir.clone(), now + HOT_HOLD);
-                }
+                schedule_rescan(&mut r, dir.clone(), now + HOT_HOLD, rescan_since(ev_ts_ns), true);
             }
             return HotState::JustDowngraded(dir, n, pkg);
         }
@@ -470,7 +540,7 @@ impl Processor {
             }
         }
         if inp.backend != Backend::Scan && inp.op != Op::Overflow {
-            match self.hot_check(&inp.path, origin) {
+            match self.hot_check(&inp.path, origin, inp.first_ts_ns) {
                 HotState::Normal => {}
                 HotState::Skip => return false,
                 HotState::JustDowngraded(dir, n, pkg) => {
@@ -963,8 +1033,10 @@ mod tests {
         }
         // Rescan of the directory is scheduled (due after the downgrade ends)
         assert!(p.take_due_rescans().is_empty());
-        p.hot_rescan.lock().unwrap().values_mut().for_each(|u| *u = Instant::now());
-        assert_eq!(p.take_due_rescans(), vec!["/srv/hot".to_string()]);
+        p.hot_rescan.lock().unwrap().values_mut().for_each(|u| u.0 = Instant::now());
+        let due = p.take_due_rescans();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, "/srv/hot");
         assert!(p.take_due_rescans().is_empty(), "only once");
     }
 
@@ -993,7 +1065,7 @@ mod tests {
         assert_eq!(hot[0].path, "/srv/app/.next");
         assert!(hot[0].note.as_deref().unwrap().contains("build_output"));
         // no rescan of the build output
-        p.hot_rescan.lock().unwrap().values_mut().for_each(|u| *u = Instant::now());
+        p.hot_rescan.lock().unwrap().values_mut().for_each(|u| u.0 = Instant::now());
         assert!(p.take_due_rescans().is_empty());
         // Code outside the build output in the same project is still reported individually
         drop(evs);
@@ -1005,6 +1077,74 @@ mod tests {
         fn emit(&self, e: &Event) {
             self.0.lock().unwrap().push(e.clone());
         }
+    }
+
+    /// Re-check after a downgrade remembers the wall-clock start of the throttled period; a later spill in the same
+    /// directory can only move it back (0.9.8)
+    #[test]
+    fn hot_rescan_records_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = State::open(&dir.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();
+        let p = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(Collect(Arc::new(Mutex::new(Vec::new())))), Algo::Sha256);
+        for i in 0..300 {
+            p.process(input(&format!("/srv/hot/item_{i}")));
+        }
+        let expect = SystemTime::now() - RESCAN_MARGIN;
+        let since = p.hot_rescan.lock().unwrap()["/srv/hot"].1;
+        let diff = since.duration_since(expect).unwrap_or_else(|e| e.duration());
+        assert!(diff < Duration::from_secs(5), "since ≈ now − 120 s");
+        // spill with an older event (backlog): since moves back, the due time stays
+        let due_before = p.hot_rescan.lock().unwrap()["/srv/hot"].0;
+        let old_ts = crate::now_ns() - 1000 * 1_000_000_000;
+        p.spill(&crate::event::RawEvent { ts_ns: old_ts, backend: Backend::Fanotify, op: Op::Modify, path: "/srv/hot/x".into(), old_path: None, proc: None, note: None });
+        let (due_after, since2) = p.hot_rescan.lock().unwrap()["/srv/hot"];
+        assert_eq!(due_after, due_before);
+        assert!(since2 < since && since2 <= UNIX_EPOCH + Duration::from_nanos(old_ts as u64) - RESCAN_MARGIN);
+        // a newer spill does not move it forward
+        p.spill(&crate::event::RawEvent { ts_ns: crate::now_ns(), backend: Backend::Fanotify, op: Op::Modify, path: "/srv/hot/y".into(), old_path: None, proc: None, note: None });
+        assert_eq!(p.hot_rescan.lock().unwrap()["/srv/hot"].1, since2);
+        // spill in a new folder: 60 s, own since
+        p.spill(&crate::event::RawEvent { ts_ns: crate::now_ns(), backend: Backend::Fanotify, op: Op::Modify, path: "/srv/other/z".into(), old_path: None, proc: None, note: None });
+        p.hot_rescan.lock().unwrap().values_mut().for_each(|u| u.0 = Instant::now());
+        let due = p.take_due_rescans();
+        assert_eq!(due.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), vec!["/srv/hot", "/srv/other"]);
+        assert_eq!(due[0].1, since2);
+    }
+
+    /// Versioned shared libraries are code: never skipped in a hot directory (0.9.8)
+    #[test]
+    fn versioned_lib_is_code() {
+        for l in ["/usr/lib/x86_64-linux-gnu/libevil.so.1", "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33", "/lib64/ld-linux-x86-64.so.2"] {
+            assert!(is_code(l), "{l}");
+            assert!(crate::debounce::critical(l), "{l}");
+        }
+        assert!(!is_versioned_lib("/srv/x.so.d/readme.txt"), "directory names do not count");
+        assert!(!is_versioned_lib("/srv/.so.1"));
+        let dir = tempfile::tempdir().unwrap();
+        let st = State::open(&dir.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();
+        let p = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(Collect(Arc::new(Mutex::new(Vec::new())))), Algo::Sha256);
+        for i in 0..300 {
+            p.process(input(&format!("/srv/hot/item_{i}")));
+        }
+        let skipped = p.stats.lock().unwrap().hot_skipped;
+        let foreign = ProcInfo { pid: 4242, exe: Some("/usr/bin/php-fpm".into()), comm: Some("php-fpm".into()), chain: vec!["php-fpm".into()], gone: false, pkg: false };
+        assert!(p.process(Input { proc: Some(foreign), ..input("/srv/hot/libevil.so.1") }), "processed in real time");
+        assert_eq!(p.stats.lock().unwrap().hot_skipped, skipped);
+    }
+
+    /// Re-check primes only unknown files that did not change since `since`
+    #[test]
+    fn prime_if_older_only_for_unchanged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = State::open(&dir.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();
+        let p = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(Collect(Arc::new(Mutex::new(Vec::new())))), Algo::Sha256);
+        let f = dir.path().join("lib.so.1");
+        std::fs::write(&f, b"x").unwrap();
+        let path = f.to_string_lossy().to_string();
+        assert!(!p.prime_if_older(&path, crate::now_ns() - 10_000_000_000), "changed after since");
+        assert!(p.entry(&path).is_none());
+        assert!(p.prime_if_older(&path, crate::now_ns() + 10_000_000_000));
+        assert!(p.entry(&path).is_some());
     }
 
     /// The watch hook (ransomware detection) sees every event, also after the directory was throttled

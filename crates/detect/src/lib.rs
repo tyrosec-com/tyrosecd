@@ -13,6 +13,7 @@
 pub mod beacon;
 pub mod behavior;
 pub mod deploy;
+pub mod filerules;
 pub mod lateral;
 pub mod dns;
 pub mod net;
@@ -94,6 +95,17 @@ fn suspicious_cmd() -> &'static Regex {
 /// An AppImage unmounting itself on exit (`fusermount -u -q -z -- /tmp/.mount_CollabXXXX`): the mount is often already
 /// gone when the agent looks, so the AppImage path is not recognised by its mount (data check 01.12.2026, Collabora
 /// Office). Only a plain unmount of exactly one `/tmp/.mount_*` folder, nothing else on the command line.
+/// dracut (initramfs build during a kernel update on RHEL-like systems) creates a FIFO in its own temporary folder
+/// (`mkfifo /var/tmp/dracut.XXXXXX/systemd-cat`). Its subshell is often gone before the start is evaluated, so the
+/// package-manager chain cannot always be verified (quiet test Rocky 9, 2026-12-04). Only the plain command, only in
+/// dracut's temporary folder, only with dracut in the chain – a reverse shell built on a FIFO still matches the other
+/// patterns (nc -e, sh -i, /dev/tcp …).
+fn dracut_fifo(cmd: &str, chain: &[String]) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    chain.iter().any(|c| c == "dracut")
+        && R.get_or_init(|| Regex::new(r"^(\S*/)?mkfifo(\s+-m\s*[0-7]{3,4})?\s+/(var/)?tmp/dracut\.[A-Za-z0-9]{6,12}/[A-Za-z0-9._-]+$").unwrap()).is_match(cmd.trim())
+}
+
 fn appimage_unmount(cmd: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"^(\S*/)?fusermount3?(\s+-[uqz]+)+(\s+--)?\s+/tmp/\.mount_[A-Za-z0-9]{2,40}/?$").unwrap()).is_match(cmd.trim())
@@ -439,6 +451,13 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
                 format!("{}\nProgram: {}", p.cmdline, p.exe), &p, chain, p.exe.trim_end_matches(" (deleted)").to_string()));
         }
     }
+    // 3a) Library preloaded from an odd place (0.9.8) – also under package management: `LD_PRELOAD=/tmp/x.so` in a
+    //     maintainer script is never legitimate. Only the agent's own processes are exempt.
+    if !trust::own_descendant(anc, 16) {
+        if let Some(d) = preload_detection(pid, &p, &chain) {
+            return Some(d);
+        }
+    }
     // 3b) Behaviour patterns (agent 0.9.5, purple-team test 2026-12-01) – package management and the agent itself are exempt
     if !trust::installer_ancestor(anc, 16) && !trust::own_descendant(anc, 16) {
         let web = chain.iter().skip(1).any(|c| is_web(c));
@@ -450,7 +469,7 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
     //    matched pattern: "bash -c '… | base64 -d'" starts bash *and* base64 – one report is enough.
     //    Called by package management (e.g. apt-key → base64 -d during an update): not an attack.
     let cmd = trust::strip_appimages(&p.cmdline, (!p.gone).then_some(pid as i32));
-    if let Some(m) = suspicious_cmd().find(&cmd).filter(|m| !harmless_base64(m.as_str(), pid as i32) && !official_installer(&cmd) && !appimage_unmount(&cmd)) {
+    if let Some(m) = suspicious_cmd().find(&cmd).filter(|m| !harmless_base64(m.as_str(), pid as i32) && !official_installer(&cmd) && !appimage_unmount(&cmd) && !dracut_fifo(&cmd, &chain)) {
         // deeper than the displayed chain: dpkg → run-parts → initramfs-tools → update-initramfs → mkinitramfs → … → ln
         let by_installer = trust::installer_ancestor(anc, 16);
         // Exception only for the agent's own processes (PID chain), not for every command line containing "tyrosecd"
@@ -472,6 +491,28 @@ App root: {root}", p.cmdline), &p, chain, root));
     None
 }
 
+/// 0.9.8: `LD_PRELOAD`/`LD_AUDIT` pointing at a library in a temporary, home, web or hidden folder (or a file that is
+/// not root-owned): the library runs inside the started program before its own code – user-mode rootkits and
+/// credential stealers work this way. The values come from the environment the receiver thread read at the start
+/// (short commands are gone before evaluation), else from the command line (`LD_PRELOAD=/tmp/x.so ls`).
+fn preload_detection(pid: u32, p: &proc::Info, chain: &[String]) -> Option<Detection> {
+    let env = tyrosd_core::proctable::get(pid as i32, None).map(|e| e.preload).unwrap_or_default();
+    let (var, lib) = behavior::preload_findings(&env).or_else(|| behavior::preload_findings(&p.cmdline))?;
+    let web = chain.iter().skip(1).any(|c| is_web(c));
+    Some(det(
+        "ld_preload_env",
+        if web { "critical" } else { "high" },
+        format!("Library injected via {var}: {lib}"),
+        format!(
+            "{}\nProgram: {}\n{var}={lib}\nThe library is loaded into the program before its own code – user-mode rootkits and password stealers work this way. Libraries normally come from root-owned system folders.",
+            p.cmdline, p.exe
+        ),
+        p,
+        chain.to_vec(),
+        format!("{var}|{lib}"),
+    ))
+}
+
 /// Behaviour patterns at process start (see `behavior`); the web server as an ancestor raises everything to critical
 fn behavior_detection(pid: u32, p: &proc::Info, chain: &[String], web: bool) -> Option<Detection> {
     use behavior as b;
@@ -489,15 +530,30 @@ Program: {}
     // firewall rules flushed by the firewall manager itself (ufw reload, fail2ban, Docker) are routine; one report per
     // kind and 10 minutes (key = kind) – `ufw disable` alone flushes some 40 chains
     if let Some(what) = b::impairment(c).filter(|_| !b::firewall_manager(chain)) {
-        return Some(d("defense_impairment", sev("high"), format!("Logging or protection switched off: {}", short(80)), what, what.to_string()));
+        // key = kind, for service stops/kills also the service (see behavior::impairment_target)
+        let key = match b::impairment_target(c).filter(|_| what.contains("service")) {
+            Some(svc) => format!("{what}: {svc}"),
+            None => what.to_string(),
+        };
+        return Some(d("defense_impairment", sev("high"), format!("Logging or protection switched off: {}", short(80)), what, key));
     }
     if b::proc_mem(c) {
         return Some(d("proc_mem_access", sev("high"), format!("Process memory read via /proc: {}", p.comm),
             "Reading another process's memory is used to steal passwords and keys from running programs", p.comm.clone()));
     }
     if let Some((s, what)) = b::credential_hunt(c) {
-        let title = if s == "high" { "Cloud credentials requested from the metadata service".to_string() } else { format!("Search for key or credential files: {}", p.comm) };
+        let title = if s == "high" {
+            "Cloud credentials requested from the metadata service".to_string()
+        } else if what.contains("passwords") {
+            format!("Search for passwords in files: {}", p.comm)
+        } else {
+            format!("Search for key or credential files: {}", p.comm)
+        };
         return Some(d("credential_hunt", sev(s), title, what, short(80)));
+    }
+    // 0.9.8: shell history switched off or wiped by command (key = kind: one report per kind and 10 minutes)
+    if let Some(what) = b::history_tamper(c) {
+        return Some(d("history_tampered", sev("medium"), format!("Command history cleared or switched off: {}", short(80)), what, what.to_string()));
     }
     if b::security_discovery(c) {
         return Some(d("security_discovery", sev("medium"), "Search for installed security software".into(), "Attackers check which protection runs before they act", short(80)));
@@ -523,7 +579,13 @@ Program: {}
             "User database, keys, shell history or app passwords are packed – typical preparation for taking data away", short(80)));
     }
     if b::trap_payload(c) {
-        return Some(d("trap_payload", sev("medium"), "Shell trap runs a payload".into(), "A trap runs a command when the shell exits or before every command – used to hide persistence", short(80)));
+        return Some(d("trap_payload", sev("medium"), "Shell trap runs a payload".into(), "A trap runs a command when the shell receives a signal, exits or before every command – used to hide persistence", short(80)));
+    }
+    // 0.9.8: transient timer via systemd-run – a scheduled payload without a unit file on disk
+    if let Some((s, part)) = b::systemd_run_timer(c, chain) {
+        let part: String = part.chars().take(80).collect();
+        return Some(d("systemd_run_timer", sev(s), format!("Timer started with systemd-run: {part}"),
+            "systemd-run with a timer option runs a command later or repeatedly; the timer lives only in /run (no unit file on disk) – a quiet way to schedule a payload", part));
     }
     if let Some(v) = b::recon_burst(p, chain, web) {
         return Some(det("recon_burst", if web { "critical" } else { "medium" }, format!("Burst of discovery commands ({} different in 2 min)", v.len()),
@@ -631,6 +693,14 @@ mod odd_tests {
             "bash -c eval \"$(echo eA== | base64 -d)\"", "sh -c $(echo eA== | base64 -d)", "bash -c bash <(echo eA== | base64 -d)"] {
             assert!(super::base64_executed(c), "{c}");
         }
+    }
+
+    #[test]
+    fn impairment_key_per_service() {
+        assert_eq!(crate::behavior::impairment_target("sh -c systemctl stop rsyslog ; systemctl disable rsyslog").as_deref(), Some("rsyslog"));
+        assert_eq!(crate::behavior::impairment_target("systemctl stop ufw").as_deref(), Some("ufw"));
+        assert_eq!(crate::behavior::impairment_target("systemctl stop firewalld.service").as_deref(), Some("firewalld"));
+        assert_ne!(crate::behavior::impairment_target("systemctl stop rsyslog"), crate::behavior::impairment_target("systemctl stop ufw"));
     }
 
     #[test]
@@ -832,19 +902,23 @@ pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + '
                     emit(d);
                 }
                 // kernel modules every 5 s (0.9.7), the full system round every 30 s
+                // findings about a lasting state (hidden process, mount over /proc) are reported once per 6 h; findings
+                // about an event (log deleted, audit switched off, module loaded) every time it happens (0.9.8: the
+                // deletion of a log that had been emptied 40 minutes earlier was swallowed) – bursts are bundled centrally
+                let mut report = |(rule, sev, title, detail, key): system::Finding| {
+                    if !system::lasting_state(rule) || seen.insert(format!("{rule}|{key}")) {
+                        emit(Detection { rule: rule.into(), severity: sev.into(), title, detail, pid: 0, exe: String::new(), proc_chain: vec![], key });
+                    }
+                };
                 if round % 6 != 0 {
-                    for (rule, sev, title, detail, key) in watch.fast_round() {
-                        if seen.insert(format!("{rule}|{key}")) {
-                            emit(Detection { rule: rule.into(), severity: sev.into(), title, detail, pid: 0, exe: String::new(), proc_chain: vec![], key });
-                        }
+                    for f in watch.fast_round() {
+                        report(f);
                     }
                 }
                 if round % 6 == 0 {
                     let cand = if tyrosd_core::proctable::active() { tyrosd_core::proctable::running(Duration::from_secs(10)) } else { vec![] };
-                    for (rule, sev, title, detail, key) in watch.round(&cand) {
-                        if seen.insert(format!("{rule}|{key}")) {
-                            emit(Detection { rule: rule.into(), severity: sev.into(), title, detail, pid: 0, exe: String::new(), proc_chain: vec![], key });
-                        }
+                    for f in watch.round(&cand) {
+                        report(f);
                     }
                 }
                 round = round.wrapping_add(1);
@@ -918,6 +992,17 @@ mod tests {
         for c in ["sh -c /usr/sbin/sendmail -t -i", "convert in.jpg out.png", "git pull", "bash /usr/local/bin/backup.sh"] {
             assert!(!suspicious_cmd().is_match(c), "{c}");
         }
+    }
+
+    #[test]
+    fn dracut_fifo_only_plain_in_its_folder() {
+        let ch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let d = ch(&["mkfifo", "dracut", "50-dracut.insta", "kernel-install", "sh", "dnf"]);
+        assert!(dracut_fifo("mkfifo /var/tmp/dracut.F5eIDS/systemd-cat", &d));
+        assert!(dracut_fifo("/usr/bin/mkfifo /tmp/dracut.cLPXgx/systemd-cat", &d));
+        assert!(!dracut_fifo("mkfifo /var/tmp/dracut.F5eIDS/systemd-cat", &ch(&["mkfifo", "bash", "sshd"])));
+        assert!(!dracut_fifo("mkfifo /tmp/f", &d));
+        assert!(!dracut_fifo("sh -c mkfifo /tmp/dracut.abcdef/p; cat /tmp/dracut.abcdef/p | sh -i", &d));
     }
 
     #[test]

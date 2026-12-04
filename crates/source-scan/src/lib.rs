@@ -7,7 +7,7 @@
 //! state lives in the processor's `State` (embedded database).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -27,6 +27,15 @@ pub struct ScanConfig {
     pub one_fs: bool,
     /// Rehash all files, not only on metadata mismatch
     pub full_hash: bool,
+    /// Re-check of a throttled directory (0.9.8): files unknown to the state whose ctime and mtime are both older than
+    /// this time are recorded silently (as in the first scan) instead of being reported as new. Known files are
+    /// compared as usual; unknown files changed at/after this time are still reported. None = report every unknown
+    /// file (regular scans).
+    pub unknown_since: Option<SystemTime>,
+    /// Maximum walk depth (1 = only the entries of the root directory itself); None = recursive
+    pub max_depth: Option<usize>,
+    /// Note attached to reported events (origin of the scan, e.g. `hot_rescan`)
+    pub note: Option<String>,
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -36,6 +45,8 @@ pub struct ScanReport {
     pub hashed: u64,
     pub bytes_hashed: u64,
     pub changes: u64,
+    /// unknown files older than `unknown_since`, recorded without an event
+    pub primed: u64,
     pub deleted: u64,
     pub errors: u64,
     pub duration_ms: u128,
@@ -109,6 +120,8 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
     let bytes = AtomicU64::new(0);
     let changes = AtomicU64::new(0);
     let errors = AtomicU64::new(0);
+    let primed = AtomicU64::new(0);
+    let since_ns = cfg.unknown_since.map(tyrosd_core::processor::unix_ns);
 
     let low_prio = cfg.low_prio;
     let pool = rayon::ThreadPoolBuilder::new()
@@ -122,9 +135,11 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
 
     let policy = proc.policy.clone();
     for root in &cfg.roots {
-        let walker = walkdir::WalkDir::new(root)
-            .same_file_system(cfg.one_fs)
-            .follow_links(false)
+        let mut walk = walkdir::WalkDir::new(root).same_file_system(cfg.one_fs).follow_links(false);
+        if let Some(d) = cfg.max_depth {
+            walk = walk.max_depth(d);
+        }
+        let walker = walk
             .into_iter()
             // do not even enter ignored directories
             .filter_entry(|e| {
@@ -159,6 +174,10 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
                     }
                     if prev.is_none() && baseline {
                         proc.prime(&p); // baseline: record only, no event
+                    } else if prev.is_none() && since_ns.is_some_and(|s| proc.prime_if_older(&p, s)) {
+                        // re-check after a downgrade/spill: unknown, but unchanged since before the throttled period
+                        // (directory outside the baseline) – record only, like the first scan
+                        primed.fetch_add(1, Ordering::Relaxed);
                     } else {
                         // Modify vs. Attrib vs. WriteNochange is decided by the processor via the hash;
                         // pure timestamp changes are adopted silently.
@@ -171,7 +190,7 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
                             path: p,
                             old_path: None,
                             proc: None,
-                            note: None,
+                            note: cfg.note.clone(),
                             quiet_nochange: true,
                         });
                         if emitted {
@@ -199,7 +218,7 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
                     path: p,
                     old_path: None,
                     proc: None,
-                    note: None,
+                    note: cfg.note.clone(),
                     quiet_nochange: true,
                 });
                 rep.deleted += 1;
@@ -211,9 +230,118 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
     rep.hashed = hashed.into_inner();
     rep.bytes_hashed = bytes.into_inner();
     rep.changes = changes.into_inner();
+    rep.primed = primed.into_inner();
     rep.errors = errors.into_inner();
     rep.cache_bytes = proc.state.blob_bytes();
     rep.known = proc.known();
     rep.duration_ms = t0.elapsed().as_millis();
     Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tyrosd_core::event::Event;
+    use tyrosd_core::hash::Algo;
+    use tyrosd_core::policy::Policy;
+    use tyrosd_core::sink::Sink;
+    use tyrosd_core::state::State;
+
+    struct Collect(Arc<Mutex<Vec<Event>>>);
+    impl Sink for Collect {
+        fn emit(&self, e: &Event) {
+            self.0.lock().unwrap().push(e.clone());
+        }
+    }
+
+    fn cfg(root: &str, since: Option<SystemTime>) -> ScanConfig {
+        ScanConfig {
+            roots: vec![root.to_string()],
+            threads: 2,
+            rate_mb_s: None,
+            low_prio: false,
+            one_fs: false,
+            full_hash: false,
+            unknown_since: since,
+            max_depth: Some(1),
+            note: Some("hot_rescan".into()),
+        }
+    }
+
+    fn setup(tmp: &tempfile::TempDir) -> (Processor, Arc<Mutex<Vec<Event>>>) {
+        let evs = Arc::new(Mutex::new(Vec::new()));
+        let st = State::open(&tmp.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();
+        let proc = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(Collect(evs.clone())), Algo::Sha256);
+        save_state(&proc, true).unwrap(); // baseline complete, but the test directory is unknown
+        (proc, evs)
+    }
+
+    /// Re-check of a throttled directory that was never part of the baseline (0.9.8): pre-existing unknown files are
+    /// recorded silently; a known file that changed and a file created during the throttled period are still reported.
+    #[test]
+    fn rescan_primes_old_unknown_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hot = tmp.path().join("hot");
+        std::fs::create_dir_all(hot.join("sub")).unwrap();
+        let (proc, evs) = setup(&tmp);
+        for i in 0..50 {
+            std::fs::write(hot.join(format!("lib{i}.so.1")), format!("old {i}")).unwrap();
+        }
+        std::os::unix::fs::symlink("lib0.so.1", hot.join("libzero.so")).unwrap();
+        std::fs::write(hot.join("sub/deep.so.2"), b"deep").unwrap();
+        let root = hot.to_string_lossy().to_string();
+        let later = SystemTime::now() + Duration::from_secs(10);
+
+        // the downgrade happened after these files were written: no event at all
+        let r = scan(&cfg(&root, Some(later)), &proc).unwrap();
+        assert_eq!(evs.lock().unwrap().len(), 0, "{:?}", evs.lock().unwrap().iter().map(|e| e.path.clone()).collect::<Vec<_>>());
+        assert_eq!(r.primed, 51);
+        assert_eq!(r.changes, 0);
+        for i in 0..50 {
+            assert!(proc.entry(&format!("{root}/lib{i}.so.1")).is_some());
+        }
+        assert!(proc.entry(&format!("{root}/libzero.so")).is_some(), "symlink recorded");
+        assert!(proc.entry(&format!("{root}/sub/deep.so.2")).is_none(), "only the directory level itself");
+
+        // a known file modified: reported even with an old `since`
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(hot.join("lib7.so.1"), b"tampered content").unwrap();
+        let r = scan(&cfg(&root, Some(later)), &proc).unwrap();
+        {
+            let e = evs.lock().unwrap();
+            assert_eq!(e.len(), 1);
+            assert_eq!(e[0].op, Op::Modify);
+            assert!(e[0].path.ends_with("/lib7.so.1"));
+        }
+        assert_eq!(r.primed, 0);
+
+        // a file created during the throttled period (ctime after `since`): still reported as new
+        evs.lock().unwrap().clear();
+        let since = SystemTime::now() - Duration::from_secs(10);
+        std::fs::write(hot.join("libevil.so.1"), b"evil").unwrap();
+        let r = scan(&cfg(&root, Some(since)), &proc).unwrap();
+        let e = evs.lock().unwrap();
+        assert_eq!(e.len(), 1, "{:?}", e.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
+        assert_eq!(e[0].op, Op::Create);
+        assert!(e[0].path.ends_with("/libevil.so.1"));
+        assert!(e[0].note.as_deref().unwrap_or_default().contains("hot_rescan"));
+        assert_eq!(r.primed, 0);
+    }
+
+    /// Without `unknown_since` (regular and overflow scans) every unknown file is reported as before
+    #[test]
+    fn regular_scan_reports_unknown_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("r");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let (proc, evs) = setup(&tmp);
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"b").unwrap();
+        let r = scan(&ScanConfig { unknown_since: None, max_depth: None, note: None, ..cfg(&root.to_string_lossy(), None) }, &proc).unwrap();
+        assert_eq!(r.primed, 0);
+        let e = evs.lock().unwrap();
+        assert_eq!(e.len(), 2);
+        assert!(e.iter().all(|e| e.op == Op::Create && e.note.is_none()));
+    }
 }

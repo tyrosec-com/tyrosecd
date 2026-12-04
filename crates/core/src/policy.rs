@@ -84,6 +84,16 @@ pub fn default_rules() -> Vec<(&'static str, ContentMode)> {
         ("/home/*/.profile", Full),
         ("/root/.config/systemd/**", Full),
         ("/home/*/.config/systemd/**", Full),
+        // 0.9.8: more autostart and trace locations in home folders – systemd user units, Python startup hooks
+        // (usercustomize.py, *.pth) and shell histories (hash and size only – capped below, never content)
+        ("/root/.local/share/systemd/**", Full),
+        ("/home/*/.local/share/systemd/**", Full),
+        ("/root/.local/lib/python*/site-packages/**", Hash),
+        ("/home/*/.local/lib/python*/site-packages/**", Hash),
+        ("/root/.*_history", Hash),
+        ("/home/*/.*_history", Hash),
+        ("/root/.history", Hash),
+        ("/home/*/.history", Hash),
         // Webroots
         ("/var/www/**", Full),
         ("/srv/**", Full),
@@ -126,6 +136,9 @@ pub fn default_rules() -> Vec<(&'static str, ContentMode)> {
         ("/var/lib/loki/**", Ignore),
         // systemd-timesyncd writes a timestamp every minute (~1,300 events per day per server)
         ("/var/lib/systemd/timesync/**", Ignore),
+        // rsyslog imjournal cursor (`imjournal.state`): rewritten for every forwarded journal batch – under load more
+        // than 200 times a minute (quiet test Rocky 9, 2026-12-03: directory throttled); state only, no code
+        ("/var/lib/rsyslog/**", Ignore),
         // runc creates and deletes a process file for each "docker exec" (real-world case on a mail server:
         // 23,000 per day)
         ("/tmp/runc-process*", Ignore),
@@ -242,6 +255,9 @@ pub fn hard_caps() -> Vec<(&'static str, ContentMode)> {
         ("**/.pgpass", Hash),
         ("**/.netrc", Hash),
         ("**/.git-credentials", Hash),
+        // shell histories hold typed passwords and tokens: never content (0.9.8 watches them for wiping)
+        ("**/.*_history", Hash),
+        ("**/.history", Hash),
         // Security review H6: files that consist almost entirely of secrets – never content, only hash/metadata
         ("/etc/wireguard/**", Hash),
         ("**/wg*.conf", Hash),
@@ -455,6 +471,21 @@ mod tests {
         assert_eq!(p.mode_for("/dev/shm/x.sh"), Hash);
         assert_eq!(p.mode_for("/etc/ssh/ssh_host_ed25519_key"), Hash);
         assert_eq!(p.mode_for("/etc/ssh/ssh_host_ed25519_key.pub"), Full);
+    }
+
+    #[test]
+    fn home_autostart_and_history_watched_0_9_8() {
+        let p = Policy::default_policy();
+        assert_eq!(p.mode_for("/root/.bash_history"), Hash);
+        assert_eq!(p.mode_for("/home/anna/.zsh_history"), Hash);
+        assert_eq!(p.mode_for("/root/.local/lib/python3.12/site-packages/usercustomize.py"), Hash);
+        assert_eq!(p.mode_for("/home/anna/.local/lib/python3.11/site-packages/x.pth"), Hash);
+        assert_eq!(p.mode_for("/home/anna/.local/share/systemd/user/x.service"), Full);
+        // a policy from the central server cannot make history content readable
+        let mut r: Vec<(String, ContentMode)> = default_rules().into_iter().map(|(g, m)| (g.to_string(), m)).collect();
+        r.push(("/root/**".into(), Full));
+        assert_eq!(Policy::new(&r).mode_for("/root/.bash_history"), Hash);
+        assert_eq!(Policy::new(&r).mode_for("/root/.mysql_history"), Hash);
     }
 
     #[test]

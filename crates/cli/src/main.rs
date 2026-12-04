@@ -350,6 +350,9 @@ fn scan_cfg(c: &Common, roots: Vec<String>, full_hash: bool) -> ScanConfig {
         low_prio: c.low_prio,
         one_fs: false,
         full_hash,
+        unknown_since: None,
+        max_depth: None,
+        note: None,
     }
 }
 
@@ -630,6 +633,21 @@ impl Sink for RecentPhpSink {
             return;
         }
         self.0.note(&e.path, e.comm.as_deref().unwrap_or(""));
+    }
+}
+
+/// 0.9.8: file-based detections on the finished events (history emptied, logging configuration, Python startup hooks,
+/// systemd user units) – see `tyrosd_detect::filerules`. Reports only.
+struct FileRuleSink {
+    rules: tyrosd_detect::filerules::FileRules,
+    spool: Arc<Spool>,
+}
+
+impl Sink for FileRuleSink {
+    fn emit(&self, e: &tyrosd_core::Event) {
+        if let Some(d) = self.rules.check(e) {
+            let _ = self.spool.push(tyrosd_core::now_ns(), pb::envelope::Body::Detection(d));
+        }
     }
 }
 
@@ -951,8 +969,12 @@ fn run_agent(config: &str) -> Result<()> {
     let recent_php = Arc::new(tyrosd_source_weblog::RecentPhp::default());
     let recent_path = format!("{}/recent_php.json", cfg.data_dir);
     recent_php.load(&recent_path);
-    let mut sinks: Vec<Box<dyn Sink>> =
-        vec![Box::new(SpoolSink { spool: spool.clone() }), Box::new(RecentPhpSink(recent_php.clone())), Box::new(webshell_worker(spool.clone()))];
+    let mut sinks: Vec<Box<dyn Sink>> = vec![
+        Box::new(SpoolSink { spool: spool.clone() }),
+        Box::new(RecentPhpSink(recent_php.clone())),
+        Box::new(webshell_worker(spool.clone())),
+        Box::new(FileRuleSink { rules: Default::default(), spool: spool.clone() }),
+    ];
     if let Some(j) = &cfg.events_jsonl {
         sinks.push(Box::new(JsonlSink::open(Some(j))?));
     }
@@ -1154,7 +1176,17 @@ fn run_agent(config: &str) -> Result<()> {
         MonitorOpts {
             backend: BackendChoice::Auto,
             roots: cfg.roots.clone(),
-            scan: ScanConfig { roots: scan_roots, threads: auto_threads(0), rate_mb_s: None, low_prio: true, one_fs: false, full_hash: false },
+            scan: ScanConfig {
+                roots: scan_roots,
+                threads: auto_threads(0),
+                rate_mb_s: None,
+                low_prio: true,
+                one_fs: false,
+                full_hash: false,
+                unknown_since: None,
+                max_depth: None,
+                note: None,
+            },
             scan_interval: Duration::from_secs(cfg.scan_interval_s.max(300)),
             start_scan: true,
             debounce: Duration::from_millis(300),
@@ -1244,14 +1276,17 @@ fn run_agent(config: &str) -> Result<()> {
             let comm = p.comm.clone().unwrap_or_default();
             let exe = p.exe.clone().unwrap_or_default();
             let web = p.chain.iter().skip(1).any(|c| c.starts_with("php") || matches!(c.as_str(), "apache2" | "httpd" | "nginx" | "lsphp" | "frankenphp"));
-            let what = match credaccess::class(&path) {
+            let class = credaccess::class(&path);
+            let what = match class {
                 "shadow" => "Password database",
                 "ssh_key" => "Private SSH key",
+                "sudoers" => "Sudo rules",
                 _ => "Access token file",
             };
+            // sudo rules hold no secret themselves (who may become root) – medium; secrets and keys – high
             let d = pb::Detection {
                 rule: "credential_access".into(),
-                severity: if web { "critical" } else { "high" }.into(),
+                severity: if web { "critical" } else if class == "sudoers" { "medium" } else { "high" }.into(),
                 title: format!("{what} read by {comm}"),
                 detail: format!("{path}\nProgram: {exe}\nProcess chain: {}\nThis program has never read this kind of file on this server before – attackers search for password hashes and SSH keys to move on to other servers", p.chain.join(" ← ")),
                 pid: p.pid.max(0) as u32,
