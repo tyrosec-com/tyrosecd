@@ -3,6 +3,19 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.11
+- Commands run as the web server account (www-data, apache, nginx, wwwrun, http, lighttpd, caddy) but started outside the
+  web server now count like commands started by the web server. Before, the web-shell rules only applied when the web
+  server was in the process chain, so an intruder who already had a shell as the web user (stabilised reverse shell,
+  `su`/`sudo -u` after finding a password, the web user's cron) went unnoticed. New rules:
+  - `web_user_attack` (high): network tools, reverse-shell patterns and `base64 -d` (no exemption for the web user).
+  - `web_user_recon` (high): a single strong discovery command – reading `/etc/passwd`/`shadow`/`group`, `id`,
+    `whoami`, `getent`, `ip route|addr|neigh`, `ss`/`netstat`, `sudo -l`, permission searches and the like. Two
+    different ones within 2 minutes are a critical `recon_burst` as from the web server.
+  - `web_user_tamper` (high): secure delete (`shred`, `srm`, `wipe`) and file encryption (`ccrypt`, `openssl enc`,
+    `gpg --symmetric`, password-protected zip/7z).
+  Package management and the agent itself stay exempt; per-site users of hosting panels are not web server accounts.
+
 ## 0.9.10
 - Fix: blocks lifted locally (`tyrosecd actions disable block_ip`) are now reported to the control center within
   15 seconds. In 0.9.9 the report was only sent at the next service start, but `actions enable|disable` changes the

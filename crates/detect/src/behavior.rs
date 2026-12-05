@@ -501,6 +501,39 @@ pub fn recon_verb(cmd: &str) -> Option<String> {
     }
 }
 
+/// Discovery verbs that say something on their own when the web server account runs them (0.9.11, purple-team web set
+/// 05.12.2026: `cat /etc/passwd`, `grep x:0: /etc/passwd`, `ip route` as www-data went unnoticed). A web application does
+/// not start such programs; an intruder with a shell as the web user does.
+pub fn strong_recon(verb: &str) -> bool {
+    matches!(
+        verb,
+        "id" | "whoami" | "getent" | "groups" | "ifconfig" | "netstat" | "ss" | "arp" | "route" | "ip-address" | "ip-route" | "ip-neighbour"
+            | "read:/etc/passwd" | "read:/etc/shadow" | "read:/etc/group" | "read:/etc/sudoers" | "read:/proc/net/tcp" | "read:/proc/net/arp"
+            | "sudo-l" | "find-perm" | "getcap" | "crontab-l" | "lsof-i"
+    )
+}
+
+/// Wiping or encrypting files with tools a web application never starts (0.9.11): secure delete (`shred`), file
+/// encryption (`ccrypt`, `openssl enc`, `gpg --symmetric`, password-protected zip/7z) – covering tracks or ransomware
+/// done by hand. Only checked for the web server account.
+pub fn wipe_or_encrypt(cmd: &str) -> Option<&'static str> {
+    let mut it = cmd.split_whitespace();
+    let prog = base(it.next()?);
+    let args: Vec<&str> = it.collect();
+    let has = |a: &str| args.iter().any(|x| *x == a);
+    match prog {
+        "shred" | "srm" | "wipe" => Some("files securely deleted (shred/srm/wipe)"),
+        "ccrypt" | "ccencrypt" | "ccat" | "cccrypt" => Some("files encrypted (ccrypt)"),
+        "openssl" if args.first().is_some_and(|a| *a == "enc" || a.starts_with("aes") || a.starts_with("des") || a.starts_with("chacha")) => {
+            Some("files encrypted (openssl enc)")
+        }
+        "gpg" | "gpg2" if has("-c") || has("--symmetric") => Some("files encrypted (gpg --symmetric)"),
+        "zip" if has("-e") || has("--encrypt") || has("-P") || has("--password") => Some("password-protected archive (zip)"),
+        "7z" | "7za" | "7zz" if args.iter().any(|a| a.starts_with("-p")) => Some("password-protected archive (7z)"),
+        _ => None,
+    }
+}
+
 /// Weight of a discovery verb (0.9.8): checking for a VM/sandbox and looking for ways to become root say more about
 /// intent than listing users or addresses – they count twice. The threshold stays the same.
 pub fn recon_weight(verb: &str) -> usize {
@@ -657,6 +690,26 @@ mod tests {
         assert!(trap_payload("bash -c trap 'nohup sh /tmp/x &' EXIT"));
         assert!(trap_payload("sh -c trap \"echo x >> /tmp/log\" DEBUG"));
         assert!(!trap_payload("bash -c trap 'rm -f $tmpfile' EXIT") && !trap_payload("trap cleanup EXIT"));
+    }
+
+    #[test]
+    fn web_user_single_commands() {
+        // purple-team web set 05.12.2026 (Atomic Red Team as www-data)
+        for c in ["cat /etc/passwd", "grep 'x:0:' /etc/passwd", "ip route", "id", "whoami", "ss -tlnp", "/usr/bin/getent passwd"] {
+            assert!(recon_verb(c).is_some_and(|v| strong_recon(&v)), "{c}");
+        }
+        for c in ["uname -a", "hostname", "ps aux", "cat /etc/os-release", "nproc"] {
+            assert!(!recon_verb(c).is_some_and(|v| strong_recon(&v)), "weak alone: {c}");
+        }
+        assert!(wipe_or_encrypt("shred -u /tmp/victim-shred.txt").is_some());
+        assert!(wipe_or_encrypt("ccencrypt -T -K passwd /tmp/victim-files/a").is_some());
+        assert!(wipe_or_encrypt("openssl enc -aes-256-cbc -in a -out a.enc").is_some());
+        assert!(wipe_or_encrypt("gpg --symmetric x").is_some() && wipe_or_encrypt("zip -P secret a.zip a").is_some());
+        assert!(wipe_or_encrypt("7z a -psecret a.7z a").is_some());
+        // everyday tools of web applications
+        for c in ["openssl x509 -in cert.pem -noout -dates", "gpg --verify x.sig", "zip -r backup.zip wp-content", "7z a b.7z c", "rm -f /tmp/x"] {
+            assert!(wipe_or_encrypt(c).is_none(), "{c}");
+        }
     }
 
     #[test]

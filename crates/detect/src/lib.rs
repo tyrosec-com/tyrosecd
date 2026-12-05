@@ -189,6 +189,34 @@ fn is_web(name: &str) -> bool {
     WEB.iter().any(|w| name == *w || name.starts_with(&format!("{w}-")) || (name.starts_with("php") && w == &"php"))
 }
 
+/// Service accounts of web servers (0.9.11). Per-site users of hosting panels are not in the list – they are also SSH
+/// users, and their own commands are everyday work.
+const WEB_ACCOUNTS: &[&str] = &["www-data", "apache", "nginx", "wwwrun", "http", "lighttpd", "caddy"];
+
+/// uid → name of the web server accounts on this system (read once from /etc/passwd)
+fn web_account_uids() -> &'static Vec<(u32, String)> {
+    static U: OnceLock<Vec<(u32, String)>> = OnceLock::new();
+    U.get_or_init(|| web_accounts_from(&std::fs::read_to_string("/etc/passwd").unwrap_or_default()))
+}
+
+fn web_accounts_from(passwd: &str) -> Vec<(u32, String)> {
+    passwd
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            let uid = f.get(2)?.parse::<u32>().ok()?;
+            // never root, even if an account of that name was mapped to uid 0
+            (uid != 0 && WEB_ACCOUNTS.contains(f.first()?)).then(|| (uid, f[0].to_string()))
+        })
+        .collect()
+}
+
+/// The process runs (real user) as a web server account → its name
+fn web_account(pid: i32) -> Option<String> {
+    let uid = ids(pid).0?;
+    web_account_uids().iter().find(|(u, _)| *u == uid).map(|(_, n)| n.clone())
+}
+
 /// Root-owned SUID program (sudo, su, passwd, mount, pkexec, chrome-sandbox …): the regular way to become root.
 /// Creating one needs root already (reported as new_suid), so its use is no escalation by itself.
 fn suid_root(exe: &str) -> bool {
@@ -432,11 +460,33 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
         }
     }
     // 2) Web server starts a network tool or attack command
-    if let Some(wp) = web_parent {
+    if let Some(wp) = &web_parent {
         let tool = NET_TOOLS.contains(&exe.as_str());
         if tool || suspicious_cmd().is_match(&p.cmdline) {
             return Some(det("web_spawned_attack", "critical", format!("{wp} starts a suspicious command: {}", p.comm),
                 p.cmdline.clone(), &p, chain, format!("{wp}|{}", p.cmdline.chars().take(80).collect::<String>())));
+        }
+    }
+    // 2b) 0.9.11: no web server in the chain, but the process runs as the web server account – an intruder who already
+    //     has a shell as the web user (stabilised reverse shell, `su`/`sudo -u` after finding a password, the web user's
+    //     cron). Purple-team web set 05.12.2026: 6 of 9 such commands went unnoticed.
+    let web_user = if web_parent.is_none() && !trust::installer_ancestor(anc, 16) && !trust::own_descendant(anc, 16) {
+        web_account(pid as i32)
+    } else {
+        None
+    };
+    if let Some(acc) = &web_user {
+        let tool = NET_TOOLS.contains(&exe.as_str());
+        // `base64 -d` alone is harmless only for root's maintenance scripts (apt-key, Chrome); never for the web user
+        if tool || suspicious_cmd().is_match(&p.cmdline) {
+            return Some(det("web_user_attack", "high", format!("Web server account runs a suspicious command: {}", p.comm),
+                format!("{}\nUser: {acc} (web server account, started outside the web server)\nWeb applications do not start such commands – typical of an intruder with a shell as the web user", p.cmdline),
+                &p, chain, format!("{acc}|{}", p.cmdline.chars().take(80).collect::<String>())));
+        }
+        if let Some(what) = behavior::wipe_or_encrypt(&p.cmdline) {
+            return Some(det("web_user_tamper", "high", format!("Web server account wipes or encrypts files: {}", p.comm),
+                format!("{}\nUser: {acc}\n{what} – web applications do not use these tools; typical of covering tracks or encrypting data by hand", p.cmdline),
+                &p, chain, format!("{acc}|{what}")));
         }
     }
     // 3) Program from /tmp, hidden or deleted; known miners
@@ -460,9 +510,20 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
     }
     // 3b) Behaviour patterns (agent 0.9.5, purple-team test 2026-12-01) – package management and the agent itself are exempt
     if !trust::installer_ancestor(anc, 16) && !trust::own_descendant(anc, 16) {
-        let web = chain.iter().skip(1).any(|c| is_web(c));
+        // the web server account counts like a web server in the chain (0.9.11): bursts from 2 verbs, everything critical
+        let web = chain.iter().skip(1).any(|c| is_web(c)) || web_user.is_some();
         if let Some(d) = behavior_detection(pid, &p, &chain, web) {
             return Some(d);
+        }
+        // a single strong discovery command as the web server account (a burst would have been reported above)
+        if let Some(acc) = &web_user {
+            let verb = behavior::recon_verb(&p.cmdline)
+                .or_else(|| behavior::recon_verb(&format!("{} {}", p.comm, p.cmdline.split_once(' ').map(|x| x.1).unwrap_or(""))));
+            if let Some(v) = verb.filter(|v| behavior::strong_recon(v)).filter(|_| !behavior::routine_recon(&chain)) {
+                return Some(det("web_user_recon", "high", format!("Web server account runs a discovery command: {v}"),
+                    format!("{}\nUser: {acc} (web server account, started outside the web server)\nWeb applications do not look up users, addresses or routes with such commands – typical of an intruder with a shell as the web user", p.cmdline),
+                    &p, chain, format!("{acc}|{v}")));
+            }
         }
     }
     // 4) Attack command without web server (e.g. via SSH or cron) – medium. Deduplicated by the
@@ -1020,5 +1081,12 @@ mod tests {
         assert!(is_web("php8.2"));
         assert!(is_web("apache2"));
         assert!(!is_web("sshd"));
+    }
+
+    #[test]
+    fn web_accounts_from_passwd() {
+        let pw = "root:x:0:0:root:/root:/bin/bash\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n\
+                  nginx:x:996:994::/var/lib/nginx:/sbin/nologin\nalice:x:1000:1000::/home/alice:/bin/bash\nhttp:x:0:0::/:/bin/sh\nbroken\n";
+        assert_eq!(web_accounts_from(pw), vec![(33, "www-data".to_string()), (996, "nginx".to_string())]);
     }
 }
