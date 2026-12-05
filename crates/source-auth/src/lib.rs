@@ -212,10 +212,16 @@ pub fn parse_line(msg: &str) -> Option<LoginEvent> {
     None
 }
 
+/// Failed attempts in one window after which the attempts so far are sent at once (window keeps running): the central
+/// server can block a brute-force series within seconds instead of after the window (comparison run 05.12.2026: WordPress
+/// block only after ~5.5 min). Not for unconfirmed sources – they never lead to blocks.
+pub const EARLY_SEND: [u32; 2] = [10, 20];
+
 /// Aggregates failed attempts per IP.
 pub struct Aggregator {
     window: Duration,
-    fails: HashMap<String, (Instant, LoginEvent)>,
+    /// key → (window start, attempts not yet sent, attempts in the whole window)
+    fails: HashMap<String, (Instant, LoginEvent, u32)>,
 }
 
 impl Aggregator {
@@ -229,18 +235,29 @@ impl Aggregator {
             // report previous failed attempts of the same IP first (context for "success after brute force")
             let mut out: Vec<LoginEvent> = [e.service.as_str(), SERVICE_UNVERIFIED, "ssh"]
                 .iter()
-                .filter_map(|s| self.fails.remove(&format!("{s}|{}", e.ip)).map(|(_, f)| f))
+                .filter_map(|s| self.fails.remove(&format!("{s}|{}", e.ip)).map(|(_, f, _)| f))
+                .filter(|f| f.count > 0)
                 .collect();
             out.push(e);
             return out;
         }
         // confirmed and unconfirmed failed attempts separately (else a forged entry would taint real ones and vice versa)
         let key = format!("{}|{}", e.service, e.ip);
-        let entry = self.fails.entry(key).or_insert_with(|| (Instant::now(), LoginEvent { count: 0, ..e.clone() }));
+        let early = e.service != SERVICE_UNVERIFIED;
+        let entry = self.fails.entry(key).or_insert_with(|| (Instant::now(), LoginEvent { count: 0, ..e.clone() }, 0));
+        if entry.1.count == 0 && entry.2 > 0 {
+            entry.1.user = e.user.clone(); // first attempt after an early send: user names count again from here
+        }
         entry.1.count += 1;
+        entry.2 += 1;
         entry.1.invalid_user |= e.invalid_user;
         if entry.1.user != e.user {
             entry.1.user = "*".into(); // different user names (typical for scanners)
+        }
+        if early && EARLY_SEND.contains(&entry.2) {
+            let out = entry.1.clone();
+            entry.1.count = 0;
+            return vec![out];
         }
         Vec::new()
     }
@@ -254,10 +271,11 @@ impl Aggregator {
         let keys: Vec<String> = self
             .fails
             .iter()
-            .filter(|(_, (t, e))| force || t.elapsed() >= if local(&e.ip) { w.min(Duration::from_secs(30)) } else { w })
+            .filter(|(_, (t, e, _))| force || t.elapsed() >= if local(&e.ip) { w.min(Duration::from_secs(30)) } else { w })
             .map(|(k, _)| k.clone())
             .collect();
-        keys.into_iter().filter_map(|k| self.fails.remove(&k).map(|(_, e)| e)).collect()
+        // windows whose attempts all went out early end without another event
+        keys.into_iter().filter_map(|k| self.fails.remove(&k).map(|(_, e, _)| e)).filter(|e| e.count > 0).collect()
     }
 }
 
@@ -698,6 +716,31 @@ mod tests {
         a.push(fail(SERVICE_UNVERIFIED));
         assert_eq!(a.push(parse_line("Accepted password for root from 198.51.100.7 port 2 ssh2").unwrap()).len(), 3);
         assert!(a.flush(true).is_empty());
+    }
+
+    #[test]
+    fn early_send_at_10_and_20_attempts() {
+        let mut a = Aggregator::new(Duration::from_secs(300));
+        let f = || parse_line("Failed password for deploy from 198.51.100.7 port 1 ssh2").unwrap();
+        let mut sent = Vec::new();
+        for _ in 0..25 {
+            sent.extend(a.push(f()));
+        }
+        assert_eq!(sent.iter().map(|e| e.count).collect::<Vec<_>>(), vec![10, 10]);
+        assert_eq!(sent[0].user, "deploy");
+        // rest at window end; total unchanged
+        let rest = a.flush(true);
+        assert_eq!(rest.iter().map(|e| e.count).collect::<Vec<_>>(), vec![5]);
+        // exactly 20: nothing left at window end
+        for _ in 0..20 {
+            a.push(f());
+        }
+        assert!(a.flush(true).is_empty());
+        // unconfirmed source (auth.log): no early send
+        for _ in 0..25 {
+            assert!(a.push(LoginEvent { service: SERVICE_UNVERIFIED.into(), ..f() }).is_empty());
+        }
+        assert_eq!(a.flush(true)[0].count, 25);
     }
 
     #[test]

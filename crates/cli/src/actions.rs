@@ -662,16 +662,21 @@ fn load_blocks(data_dir: &str) -> Vec<Block> {
 static BLOCKS_LOCK: Mutex<()> = Mutex::new(());
 
 fn save_blocks(data_dir: &str, b: &[Block]) {
-    // replace atomically (temp file with random name, O_EXCL|O_NOFOLLOW)
-    let tmp = Path::new(data_dir).join(format!(".blocks-{}.tmp", random_hex()));
+    write_private(&blocks_file(data_dir), &serde_json::to_vec(b).unwrap_or_default());
+}
+
+/// replace a file in the data directory atomically (temp file with random name, O_EXCL|O_NOFOLLOW, mode 0600)
+fn write_private(target: &Path, data: &[u8]) {
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(".blocks-{}.tmp", random_hex()));
     let ok = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)
-        .and_then(|mut f| f.write_all(&serde_json::to_vec(b).unwrap_or_default()).and_then(|_| f.sync_all()))
-        .and_then(|_| std::fs::rename(&tmp, blocks_file(data_dir)));
+        .and_then(|mut f| f.write_all(data).and_then(|_| f.sync_all()))
+        .and_then(|_| std::fs::rename(&tmp, target));
     if ok.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -779,7 +784,32 @@ pub fn lift_blocks(data_dir: &str) -> usize {
         }
     }
     save_blocks(data_dir, &[]);
+    if !all.is_empty() {
+        // remember for the central server (start lifecycle "blocks_lifted"): otherwise it keeps these IPs as blocked
+        // and never blocks them again (comparison run 05.12.2026: SSH series after a lifted WordPress block not blocked)
+        let mut ips = load_lifted(data_dir);
+        ips.extend(all.iter().map(|b| b.ip.clone()));
+        ips.sort();
+        ips.dedup();
+        ips.truncate(500);
+        write_private(&lifted_file(data_dir), &serde_json::to_vec(&ips).unwrap_or_default());
+    }
     all.len()
+}
+
+fn lifted_file(data_dir: &str) -> PathBuf {
+    Path::new(data_dir).join("blocks_lifted.json")
+}
+fn load_lifted(data_dir: &str) -> Vec<String> {
+    std::fs::read(lifted_file(data_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// IPs whose blocks were lifted locally since the last call (and forget them): for the lifecycle "blocks_lifted"
+pub fn take_lifted(data_dir: &str) -> Vec<String> {
+    let _g = BLOCKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ips = load_lifted(data_dir);
+    let _ = std::fs::remove_file(lifted_file(data_dir));
+    ips.into_iter().filter(|ip| ip.parse::<IpAddr>().is_ok()).collect()
 }
 
 pub fn maintain_blocks(data_dir: &str, reapply: bool) {
@@ -814,6 +844,20 @@ mod tests {
 
     fn sha(b: &[u8]) -> [u8; 32] {
         Sha256::digest(b).into()
+    }
+
+    #[test]
+    fn lifted_blocks_are_reported_once() {
+        let dir = std::env::temp_dir().join(format!("lift-{}", random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dd = dir.to_string_lossy().into_owned();
+        save_blocks(&dd, &[Block { ip: "203.0.113.7".into(), until: 0 }, Block { ip: "2001:db8::1".into(), until: 0 }]);
+        assert_eq!(lift_blocks(&dd), 2);
+        assert!(load_blocks(&dd).is_empty());
+        assert_eq!(lift_blocks(&dd), 0); // nothing left: the list stays as it is
+        assert_eq!(take_lifted(&dd), vec!["2001:db8::1".to_string(), "203.0.113.7".to_string()]);
+        assert!(take_lifted(&dd).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

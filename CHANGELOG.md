@@ -3,6 +3,22 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.9
+- Faster blocking of brute-force series: failed SSH and WordPress logins of one IP are sent at once on the 10th and
+  20th attempt of a window (the window keeps running) instead of only when the 5-minute window ends. Unconfirmed
+  sources (`auth.log` without journal) are unchanged – they never lead to blocks.
+- Web attack attempts in the access log: unambiguous patterns in the request line (SQL injection, cross-site
+  scripting, path traversal, command and code injection) and known attack tools in the user agent are counted as
+  probing with a marker `[attack:<kind>]`. Only what is in the access log is read – no request bodies, no other
+  headers. There is no separate alarm; the control center can block such an IP with the measure "web scanner".
+  Checked against 3.4 million real requests: shortened crawler links (`…/.../…`) and broken `data:` URIs do not match.
+- Probing statistics are sent early (at most every 15 s) when one IP reaches 50 probing requests or makes an attack
+  attempt, instead of only every 10 minutes.
+- Blocks lifted locally (`tyrosecd actions disable block_ip`) are reported to the control center at the next start
+  (lifecycle `blocks_lifted`), so it no longer treats these IPs as blocked and can block them again on new attacks.
+- The EICAR anti-virus test file is recognised with any file extension in web directories (standard form: test string
+  at the start, at most 128 bytes, only whitespace after it). Before, it went unnoticed as `.txt`.
+
 ## 0.9.8
 - Fix (false alarm on RHEL-like systems during kernel updates): dracut's `mkfifo` in its own temporary folder
   (`/var/tmp/dracut.*`) is no longer reported as a suspicious command. Its subshell is often gone before the start is

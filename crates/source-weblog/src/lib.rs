@@ -242,6 +242,8 @@ pub struct Analyzer {
     /// Probing by scanners (IP → (count, path → count)), reported every 10 min as statistics
     probes: HashMap<String, (u32, HashMap<String, u32>)>,
     probes_since: Instant,
+    /// an IP reached `PROBES_URGENT` or made an attack attempt → send the statistics soon (at most every `PROBES_EARLY`)
+    probes_urgent: bool,
     /// Apache modules for /server-status and /server-info loaded? (status, info)
     pub handlers: (bool, bool),
     /// per website: sizes of the fallback page served with 200 for non-existent addresses
@@ -256,6 +258,11 @@ pub struct Analyzer {
     /// plugins answer POST /wp-login.php with a short 302 on sites without WordPress)
     pending_wp: HashMap<String, (Instant, LoginEvent)>,
 }
+
+/// Probing requests of one IP after which the statistics go out early (default threshold of the measure "web scanner")
+const PROBES_URGENT: u32 = 50;
+/// Early statistics at most this often (comparison run 05.12.2026: scanner block came only up to 10 min after the scan)
+const PROBES_EARLY: Duration = Duration::from_secs(15);
 
 /// Time window in which a WordPress login must be followed by a /wp-admin page
 const WP_CONFIRM: Duration = Duration::from_secs(120);
@@ -284,6 +291,37 @@ pub fn scanner_path(path: &str) -> bool {
         "/autodiscover", "/geoserver", "/console", "/manager/html", "/shell", "/eval-stdin", "/.well-known/security.txt.bak"]
         .iter()
         .any(|p| l.contains(p))
+}
+
+/// Unambiguous attack pattern in the request line (path + query, URL-decoded twice) or in the user agent – web attacks
+/// such as SQL injection, XSS, path traversal, command/code injection and known attack tools (comparison run 05.12.2026:
+/// 0 of 20 OWASP CRS tests recognised). Only what is in the access log (no request bodies, no other headers).
+/// Result: short kind for the statistics; the central server blocks such an IP with the measure "web scanner".
+pub fn attack_pattern(r: &Req) -> Option<&'static str> {
+    static R: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    static UA: OnceLock<Regex> = OnceLock::new();
+    let rules = R.get_or_init(|| {
+        [
+            ("sqli", r"\bunion\b[\s(+/*]+(?:all[\s(+/*]+)?select\b|\binformation_schema\b|\b(?:sleep|benchmark|pg_sleep|extractvalue|updatexml)\s*\(|'\s*(?:or|and)\s+'?\w+'?\s*=\s*'?\w|\bwaitfor\s+delay\b|;\s*(?:drop|shutdown)\s"),
+            ("xss", r"<\s*/?\s*script|<[^>]*\bon[a-z]{3,}\s*=|javascript\s*:|document\s*\.\s*(?:cookie|domain|write)|\balert\s*\(|<\s*(?:iframe|object|embed)\b"),
+            // "(^|[^.])..": shortened links "…/.../…" that crawlers request are not traversal (live logs 05.12.2026)
+            ("traversal", r"(?:^|[^.])\.\.[/\\]|/etc/(?:passwd|shadow|group|hosts)\b|/proc/self/|\b(?:php|file|expect|phar|zip|data|glob)://|\\windows\\|boot\.ini"),
+            ("command", r"(?:[;|`&]|\$\()\s*(?:id|uname|whoami|cat|ls|wget|curl|nc|ncat|bash|sh|python3?|perl|ping|nslookup|echo)\b|/bin/(?:ba|z|da|k)?sh\b|\$\{jndi:|\(\)\s*\{\s*:\s*;\s*\}"),
+            ("code", r"\b(?:base64_decode|eval|assert|system|passthru|shell_exec|proc_open|popen|phpinfo|file_get_contents|fsockopen)\s*\(|<\?php|allow_url_include|auto_prepend_file"),
+        ]
+        .into_iter()
+        .map(|(k, re)| (k, Regex::new(&format!("(?i){re}")).unwrap()))
+        .collect()
+    });
+    let ua = UA.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:nikto|sqlmap|nmap scripting engine|masscan|dirbuster|gobuster|wpscan|nuclei|acunetix|nessus|openvas|w3af|havij|arachni|skipfish|zmeu|ffuf|feroxbuster|wfuzz|jaeles|commix|fimap|netsparker|whatweb)\b|\$\{jndi:|\(\)\s*\{\s*:\s*;\s*\}").unwrap()
+    });
+    let q = url_decode(&url_decode(&r.query));
+    let text = if q.is_empty() { url_decode(&r.path) } else { format!("{}?{q}", url_decode(&r.path)) };
+    if let Some((k, _)) = rules.iter().find(|(_, re)| re.is_match(&text)) {
+        return Some(k);
+    }
+    ua.is_match(&r.ua).then_some("tool")
 }
 
 /// A risky action in the backend of a web application, recognised from method, path and query of a successful
@@ -363,7 +401,7 @@ impl Analyzer {
     pub const MAX_PER_MIN: u32 = 60;
 
     pub fn new(recent: Arc<RecentPhp>) -> Self {
-        Analyzer { recent, probes: HashMap::new(), probes_since: Instant::now(), handlers: apache_handlers(), fallback: HashMap::new(), redirects: HashMap::new(), fails: HashMap::new(), pending_wp: HashMap::new(), roots: Vec::new(), sites: HashMap::new(), logins: tyrosd_source_auth::Aggregator::new(Duration::from_secs(300)), seen: HashMap::new(), budget: (Instant::now(), 0) }
+        Analyzer { recent, probes: HashMap::new(), probes_since: Instant::now(), probes_urgent: false, handlers: apache_handlers(), fallback: HashMap::new(), redirects: HashMap::new(), fails: HashMap::new(), pending_wp: HashMap::new(), roots: Vec::new(), sites: HashMap::new(), logins: tyrosd_source_auth::Aggregator::new(Duration::from_secs(300)), seen: HashMap::new(), budget: (Instant::now(), 0) }
     }
 
     fn once(&mut self, key: &str) -> bool {
@@ -512,8 +550,11 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
                 }
             }
         }
-        // Probing: scanner paths and non-existent PHP files (4xx) count only for the statistics
-        if (400..500).contains(&r.status) && sensitive(&r.path).is_none() && (scanner_path(&r.path) || (r.status == 404 && is_php(&r.path))) {
+        // Probing: attack patterns (any status – an attack answered with 200 is still an attack), scanner paths and
+        // non-existent PHP files (4xx) count only for the statistics
+        if let Some(kind) = attack_pattern(r) {
+            self.probe_attack(r, kind);
+        } else if (400..500).contains(&r.status) && sensitive(&r.path).is_none() && (scanner_path(&r.path) || (r.status == 404 && is_php(&r.path))) {
             self.probe(r);
         } else if (400..500).contains(&r.status) && sensitive(&r.path).is_some() {
             self.probe(r);
@@ -652,13 +693,34 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
         if e.1.len() < 20 || e.1.contains_key(&r.path) {
             *e.1.entry(r.path.chars().take(120).collect()).or_default() += 1;
         }
+        if e.0 == PROBES_URGENT {
+            self.probes_urgent = true;
+        }
+    }
+
+    /// Attack attempt: counted like probing, path marked "[attack:<kind>] path?query" (the central server recognises the
+    /// marker), statistics go out soon
+    fn probe_attack(&mut self, r: &Req, kind: &str) {
+        if self.probes.len() >= 5000 && !self.probes.contains_key(&r.ip) {
+            return;
+        }
+        let q = if r.query.is_empty() { String::new() } else { format!("?{}", r.query) };
+        let key: String = format!("[attack:{kind}] {}{q}", r.path).chars().take(120).collect();
+        let e = self.probes.entry(r.ip.clone()).or_default();
+        e.0 += 1;
+        if e.1.len() < 20 || e.1.contains_key(&key) {
+            *e.1.entry(key).or_default() += 1;
+        }
+        self.probes_urgent = true;
     }
 
     /// Statistics of the last 10 minutes (severity "info": the server does not raise an alarm from it)
     fn probe_stats(&mut self, force: bool) -> Option<Out> {
-        if self.probes.is_empty() || (!force && self.probes_since.elapsed() < Duration::from_secs(600)) {
+        let due = self.probes_since.elapsed() >= Duration::from_secs(600) || (self.probes_urgent && self.probes_since.elapsed() >= PROBES_EARLY);
+        if self.probes.is_empty() || (!force && !due) {
             return None;
         }
+        self.probes_urgent = false;
         let window = self.probes_since.elapsed().as_secs();
         self.probes_since = Instant::now();
         let mut ips: Vec<(String, (u32, HashMap<String, u32>))> = std::mem::take(&mut self.probes).into_iter().collect();
@@ -987,6 +1049,70 @@ mod tests {
     }
 
     #[test]
+    fn attack_patterns_in_request_line_and_user_agent() {
+        let req = |target: &str, ua: &str| parse_line(&format!(r#"203.0.113.5 - - [05/Dec/2026:10:00:00 +0100] "GET {target} HTTP/1.1" 404 10 "-" "{ua}""#)).unwrap();
+        for (t, k) in [
+            ("/?id=1%20UNION%20ALL%20SELECT%20NULL,version()--", "sqli"),
+            ("/?q=1'%20or%20'1'='1", "sqli"),
+            ("/item?id=1%20AND%20SLEEP(5)", "sqli"),
+            ("/?s=x%20from%20information_schema.tables", "sqli"),
+            ("/?q=%3Cscript%3Ealert(1)%3C/script%3E", "xss"),
+            ("/?q=%253Cscript%253Ealert(1)", "xss"),
+            ("/?x=%3Cimg%20src=x%20onerror=prompt(1)%3E", "xss"),
+            ("/?u=javascript:prompt(1)", "xss"),
+            ("/index.php?file=../../../../etc/passwd", "traversal"),
+            ("/?f=..%2f..%2fetc%2fshadow", "traversal"),
+            ("/?page=php://filter/convert.base64-encode/resource=index", "traversal"),
+            ("/?cmd=;cat%20/etc/hosts", "traversal"),
+            ("/?host=127.0.0.1;id", "command"),
+            ("/?x=$(whoami)", "command"),
+            ("/cgi-bin/x?a=/bin/bash%20-c", "command"),
+            ("/?c=system('id')", "code"),
+            ("/?x=%3C?php%20phpinfo();", "code"),
+        ] {
+            assert_eq!(attack_pattern(&req(t, "Mozilla/5.0")), Some(k), "{t}");
+        }
+        assert_eq!(attack_pattern(&req("/", "Mozilla/5.00 (Nikto/2.5.0) (Evasions:None) (Test:000001)")), Some("tool"));
+        assert_eq!(attack_pattern(&req("/", "sqlmap/1.8#stable (https://sqlmap.org)")), Some("tool"));
+        // ordinary requests of websites and shops
+        for t in [
+            "/", "/wp-login.php", "/?s=union+station+select+menu", "/blog/how-to-select-a-union", "/?p=123&preview=true",
+            "/shop/category?order=price&dir=asc", "/wp-json/wp/v2/posts?_embed", "/?utm_source=newsletter&utm_campaign=x",
+            "/search?q=system+requirements", "/?q=evaluation+report", "/catalog/cats-and-dogs", "/en/identity/", "/assets/app.js?v=1.2.3",
+            "/?redirect_to=https%3A%2F%2Fexample.com%2Fwp-admin%2F", "/?q=rock+%26+roll", "/?q=O'Reilly+books",
+            // live logs 05.12.2026: shortened links of crawlers, broken data URI
+            "/en/usa/boston/restaurants/x/www.yellowpages.com/hyde-park.../little-haiti", "/de/x/www.rent.com/.../denham-springs",
+            "/data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E",
+        ] {
+            assert_eq!(attack_pattern(&req(t, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn attack_attempt_sends_statistics_early_with_marker() {
+        let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+        a.probes_since = Instant::now() - Duration::from_secs(20);
+        let r = parse_line(r#"203.0.113.5 - - [05/Dec/2026:10:00:00 +0100] "GET /?id=1%20UNION%20SELECT%201 HTTP/1.1" 200 10 "-" "x""#).unwrap();
+        assert!(a.feed(&r, "l").is_empty());
+        let Some(Out::Detect(d)) = a.flush(false).into_iter().next() else { panic!("no early statistics") };
+        assert_eq!(d.rule, "web_probes");
+        assert!(d.detail.contains("[attack:sqli] /?id="), "{}", d.detail);
+        // next one only after PROBES_EARLY
+        assert!(a.feed(&r, "l").is_empty());
+        assert!(a.flush(false).is_empty());
+        // 50 ordinary probes of one IP → urgent as well
+        let mut b = Analyzer::new(Arc::new(RecentPhp::default()));
+        b.probes_since = Instant::now() - Duration::from_secs(20);
+        let p = parse_line(r#"198.51.100.4 - - [05/Dec/2026:10:00:00 +0100] "GET /phpmyadmin/ HTTP/1.1" 404 10 "-" "x""#).unwrap();
+        for _ in 0..49 {
+            b.feed(&p, "l");
+        }
+        assert!(b.flush(false).is_empty());
+        b.feed(&p, "l");
+        assert_eq!(b.flush(false).len(), 1);
+    }
+
+    #[test]
     fn redirected_scanner_paths_count_as_probes() {
         let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
         for (p, st) in [("/.env", 301), ("/phpmyadmin/index.php", 302), ("/wp-config.php.save", 302), ("/about-us", 301)] {
@@ -1100,16 +1226,19 @@ mod tests {
     fn wordpress_logins_aggregate_and_flush_before_success() {
         let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
         let fail = parse_line(r#"shop.example:443 203.0.113.9 - - [15/Nov/2026:10:00:00 +0100] "POST /wp-login.php HTTP/1.1" 200 4000 "-" "x""#).unwrap();
+        // the 10th and 20th attempt go out at once (early send for blocks), the rest stays in the window
+        let mut early = Vec::new();
         for _ in 0..30 {
-            assert!(a.feed(&fail, "l").is_empty());
+            early.extend(a.feed(&fail, "l").into_iter().filter_map(|o| if let Out::Login(l) = o { Some(l.count) } else { None }));
         }
+        assert_eq!(early, vec![10, 10]);
         let ok = parse_line(r#"shop.example:443 203.0.113.9 - - [15/Nov/2026:10:01:00 +0100] "POST /wp-login.php HTTP/1.1" 302 0 "-" "x""#).unwrap();
         assert!(a.feed(&ok, "l").is_empty(), "success only after /wp-admin");
         let dash = parse_line(r#"shop.example:443 203.0.113.9 - - [15/Nov/2026:10:01:01 +0100] "GET /wp-admin/ HTTP/1.1" 200 51234 "-" "x""#).unwrap();
         let out = a.feed(&dash, "l");
         let l: Vec<_> = out.iter().filter_map(|o| if let Out::Login(l) = o { Some(l) } else { None }).collect();
         assert_eq!(l.len(), 2);
-        assert_eq!((l[0].success, l[0].count, l[0].service.as_str()), (false, 30, "wordpress"));
+        assert_eq!((l[0].success, l[0].count, l[0].service.as_str()), (false, 10, "wordpress"));
         assert!(l[1].success && l[1].user == "shop.example");
         // website redirects everything the same way (302, ~5450 bytes): a 302 on wp-login.php is then not a success
         let mut b = Analyzer::new(Arc::new(RecentPhp::default()));

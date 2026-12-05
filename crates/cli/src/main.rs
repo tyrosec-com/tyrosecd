@@ -751,16 +751,40 @@ const WEBSHELL_RESCAN_DIRS: usize = 2000;
 /// at most this many files per re-checked folder
 const WEBSHELL_RESCAN_FILES: usize = 5000;
 
-fn web_code(path: &str) -> bool {
+fn web_dir(path: &str) -> bool {
     // in containers the path inside the container counts (/var/lib/machines/app/var/www/… → /var/www/…)
     let l = tyrosd_core::container::effective(path).to_ascii_lowercase();
-    let web = l.starts_with("/var/www/") || l.starts_with("/srv/") || l.contains("/public_html/") || l.contains("/httpdocs/") || l.starts_with("/usr/share/nginx/");
-    web && [".php", ".phtml", ".phar", ".php5", ".php7", ".pht", ".inc", ".js"].iter().any(|e| l.ends_with(e)) && !l.contains("/node_modules/")
+    l.starts_with("/var/www/") || l.starts_with("/srv/") || l.contains("/public_html/") || l.contains("/httpdocs/") || l.starts_with("/usr/share/nginx/")
 }
+
+fn web_code(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    web_dir(path) && [".php", ".phtml", ".phar", ".php5", ".php7", ".pht", ".inc", ".js"].iter().any(|e| l.ends_with(e)) && !l.contains("/node_modules/")
+}
+
+/// EICAR test file (any extension): the 68-character test string at the start, at most 128 bytes in total, only
+/// whitespace after it – the standard definition. Comparison run 05.12.2026: as .txt in the uploads it went unnoticed.
+fn eicar_file(path: &str) -> bool {
+    // assembled at runtime so that the agent binary itself does not contain the test string
+    let s = format!("{}{}", r"X5O!P%@AP[4\PZX54(P^)7CC)7}$", "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
+    let Ok(m) = std::fs::symlink_metadata(path) else { return false };
+    if !m.is_file() || m.len() < s.len() as u64 || m.len() > EICAR_MAX {
+        return false;
+    }
+    let Ok(b) = std::fs::read(path) else { return false };
+    b.starts_with(s.as_bytes()) && b[s.len()..].iter().all(|c| c.is_ascii_whitespace())
+}
+const EICAR_MAX: u64 = 128;
 
 impl Sink for WebshellSink {
     fn emit(&self, e: &tyrosd_core::Event) {
-        if !matches!(e.op, tyrosd_core::Op::Create | tyrosd_core::Op::Modify | tyrosd_core::Op::Rename) || !(web_code(&e.path) || yara_rules::tmp_file(&e.path)) {
+        if !matches!(e.op, tyrosd_core::Op::Create | tyrosd_core::Op::Modify | tyrosd_core::Op::Rename) {
+            return;
+        }
+        // other files in the webroots only if small enough for the EICAR test file (one stat per write)
+        if !(web_code(&e.path) || yara_rules::tmp_file(&e.path)
+            || (web_dir(&e.path) && std::fs::symlink_metadata(&e.path).is_ok_and(|m| m.is_file() && m.len() <= EICAR_MAX)))
+        {
             return;
         }
         let note = e.note.as_deref().unwrap_or("");
@@ -792,6 +816,31 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
             // YARA: scan the same file at most once per minute (temp files are often written in many steps)
             let mut yara_seen: std::collections::HashMap<String, std::time::Instant> = Default::default();
             let mut check = |(path, comm, chain, deploy, pid, exe): WebshellJob| {
+                if eicar_file(&path) {
+                    let key = format!("yara|{path}|EICAR_Test_File");
+                    if !recent.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
+                        recent.insert(key.clone(), std::time::Instant::now());
+                        let by = if comm.is_empty() { String::new() } else { format!("\nWritten by: {comm}") };
+                        let _ = spool.push(
+                            tyrosd_core::now_ns(),
+                            pb::envelope::Body::Detection(pb::Detection {
+                                rule: "yara".into(),
+                                severity: "high".into(),
+                                title: format!("Malware signature in file: {} (EICAR test file)", path.rsplit('/').next().unwrap_or(&path)),
+                                detail: format!("{path}\nSignature: EICAR anti-virus test file (harmless test pattern, used to check malware detection){by}"),
+                                pid: pid.max(0) as u32,
+                                exe: exe.clone(),
+                                proc_chain: chain.clone(),
+                                key,
+                            }),
+                        );
+                    }
+                    return;
+                }
+                // small non-code files of the webroots were only queued for the EICAR check
+                if !web_code(&path) && !yara_rules::tmp_file(&path) {
+                    return;
+                }
                 if !yara_seen.get(&path).is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
                     if yara_seen.len() > 20_000 {
                         yara_seen.retain(|_, t| t.elapsed() < Duration::from_secs(60));
@@ -1204,6 +1253,14 @@ fn run_agent(config: &str) -> Result<()> {
             detail: if first_run { "first_run".into() } else { String::new() },
         }),
     )?;
+    // blocks lifted locally (`actions disable block_ip`) → tell the central server, so it can block these IPs again
+    let lifted = actions::take_lifted(&cfg.data_dir);
+    if !lifted.is_empty() {
+        spool.push(
+            tyrosd_core::now_ns(),
+            pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "blocks_lifted".into(), host: None, detail: lifted.join(",") }),
+        )?;
+    }
 
     // Renew the client certificate (security review K4): check daily, renew via mTLS once < 14 days remain
     {
@@ -1533,4 +1590,30 @@ fn probe() -> Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod eicar_tests {
+    use super::*;
+
+    #[test]
+    fn eicar_file_any_extension_only_standard_form() {
+        let dir = std::env::temp_dir().join(format!("eicar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = format!("{}{}", r"X5O!P%@AP[4\PZX54(P^)7CC)7}$", "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
+        let f = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        assert!(eicar_file(&f("a.txt", &s)));
+        assert!(eicar_file(&f("b.jpg", &format!("{s}\r\n  "))));
+        assert!(!eicar_file(&f("c.txt", &format!("x{s}"))), "must start with the string");
+        assert!(!eicar_file(&f("d.txt", &format!("{s} more text"))), "only whitespace after it");
+        assert!(!eicar_file(&f("e.txt", "hello")));
+        assert!(!eicar_file(&dir.join("missing").to_string_lossy()));
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(web_dir("/var/www/html/wp-content/uploads/x.txt") && !web_code("/var/www/html/wp-content/uploads/x.txt"));
+        assert!(web_code("/var/www/html/x.PHP") && !web_dir("/home/u/x.txt"));
+    }
 }
