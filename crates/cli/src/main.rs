@@ -1253,13 +1253,24 @@ fn run_agent(config: &str) -> Result<()> {
             detail: if first_run { "first_run".into() } else { String::new() },
         }),
     )?;
-    // blocks lifted locally (`actions disable block_ip`) → tell the central server, so it can block these IPs again
-    let lifted = actions::take_lifted(&cfg.data_dir);
-    if !lifted.is_empty() {
-        spool.push(
-            tyrosd_core::now_ns(),
-            pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "blocks_lifted".into(), host: None, detail: lifted.join(",") }),
-        )?;
+    // blocks lifted locally (`actions disable block_ip`) → tell the central server, so it can block these IPs again.
+    // Checked every 15 s, not only at start: `actions enable|disable` changes the permissions of the running service
+    // without a restart (lab run 05.12.2026: the note stayed on disk and was never sent).
+    {
+        let (sp, dd, st) = (spool.clone(), cfg.data_dir.clone(), stop.clone());
+        std::thread::Builder::new().name("blocks-lifted".into()).spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                let lifted = actions::take_lifted(&dd);
+                if !lifted.is_empty() {
+                    log(format!("{} lifted IP block(s) reported to the central server", lifted.len()));
+                    let _ = sp.push(
+                        tyrosd_core::now_ns(),
+                        pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "blocks_lifted".into(), host: None, detail: lifted.join(",") }),
+                    );
+                }
+                std::thread::sleep(Duration::from_secs(15));
+            }
+        })?;
     }
 
     // Renew the client certificate (security review K4): check daily, renew via mTLS once < 14 days remain

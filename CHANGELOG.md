@@ -3,6 +3,12 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.10
+- Fix: blocks lifted locally (`tyrosecd actions disable block_ip`) are now reported to the control center within
+  15 seconds. In 0.9.9 the report was only sent at the next service start, but `actions enable|disable` changes the
+  permissions of the running service without a restart – so the report was never sent and the control center kept
+  treating these IPs as blocked.
+
 ## 0.9.9
 - Faster blocking of brute-force series: failed SSH and WordPress logins of one IP are sent at once on the 10th and
   20th attempt of a window (the window keeps running) instead of only when the 5-minute window ends. Unconfirmed
