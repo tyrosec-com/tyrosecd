@@ -33,6 +33,8 @@ pub mod processor;
 pub mod redact;
 pub mod rootfs;
 pub mod safemode;
+pub mod guard;
+pub mod supervise;
 pub mod sink;
 
 pub use event::{Backend, Event, Op, RawEvent};

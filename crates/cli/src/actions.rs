@@ -31,6 +31,15 @@ pub const DEFAULT_KINDS: [&str; 4] = ["restore", "quarantine", "block_ip", "deco
 const MAX_RESTORE: usize = 32 << 20;
 /// largest file that is copied into quarantine
 const MAX_QUARANTINE: u64 = 16 << 20;
+/// quarantine as a whole (0.9.12): at most this much, entries kept this long, never below this much free space on its
+/// file system – quarantine must never fill the disk of the server
+const QUARANTINE_TOTAL: u64 = 500 << 20;
+const QUARANTINE_KEEP_S: i64 = 30 * 86400;
+const QUARANTINE_MIN_FREE_PCT: u64 = 5;
+/// most IP blocks the agent keeps (0.9.12): nft sets stay small and fast; the iptables fallback is one rule per address
+/// and gets slow far earlier
+pub const MAX_BLOCKS_NFT: usize = 5000;
+pub const MAX_BLOCKS_IPTABLES: usize = 200;
 
 /// Folders (including their contents) in which nothing is restored or moved into quarantine.
 /// Additionally all locations from which root executes files or reads commands as
@@ -541,6 +550,9 @@ fn quarantine(p: &str, data_dir: &str) -> Result<String, String> {
     let qdir = Path::new(data_dir).join("quarantine");
     std::fs::create_dir_all(&qdir).map_err(|e| e.to_string())?;
     let _ = std::fs::set_permissions(&qdir, std::fs::Permissions::from_mode(0o700));
+    // 0.9.12: limits of the quarantine as a whole (old entries first, then size and free space)
+    prune_quarantine(data_dir, now_s());
+    quarantine_room(&qdir, data.len() as u64)?;
     let safe: String = resolved.trim_start_matches('/').chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).take(120).collect();
     let target = qdir.join(format!("{}-{}-{safe}", tyrosd_core::now_ns() / 1_000_000_000, &random_hex()[..8]));
     let write_new = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
@@ -576,6 +588,66 @@ fn quarantine(p: &str, data_dir: &str) -> Result<String, String> {
         return Err(format!("Removal failed (copy is in {}): {}", target.display(), std::io::Error::last_os_error()));
     }
     Ok(format!("Quarantined: {} (SHA-256 {}…)", target.display(), &hash[..16]))
+}
+
+/// Total size of the quarantine folder (copies and their metadata)
+fn quarantine_bytes(qdir: &Path) -> u64 {
+    std::fs::read_dir(qdir).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0)
+}
+
+/// Free and total bytes of the file system of `p` (free = what unprivileged users may still use)
+fn fs_space(p: &Path) -> Option<(u64, u64)> {
+    let c = cstr(&p.to_string_lossy()).ok()?;
+    // SAFETY: valid path and an out-parameter of the right type
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let f = st.f_frsize as u64;
+    Some((st.f_bavail as u64 * f, st.f_blocks as u64 * f))
+}
+
+/// After writing `size` bytes at least `QUARANTINE_MIN_FREE_PCT` % of the file system must stay free
+fn space_ok(avail: u64, total: u64, size: u64) -> bool {
+    total == 0 || avail.saturating_sub(size).saturating_mul(100) >= total.saturating_mul(QUARANTINE_MIN_FREE_PCT)
+}
+
+/// May another `size` bytes go into the quarantine? Otherwise the reason (reported to the central server)
+fn quarantine_room(qdir: &Path, size: u64) -> Result<(), String> {
+    let used = quarantine_bytes(qdir);
+    if used + size > QUARANTINE_TOTAL {
+        return Err(format!(
+            "Quarantine full ({} MB used, limit {} MB; entries are kept for 30 days) – not moved, please check manually",
+            used >> 20,
+            QUARANTINE_TOTAL >> 20
+        ));
+    }
+    if let Some((avail, total)) = fs_space(qdir) {
+        if !space_ok(avail, total, size) {
+            return Err(format!(
+                "Less than {QUARANTINE_MIN_FREE_PCT} % free disk space for the quarantine ({} MB free of {} MB) – not moved, please check manually",
+                avail >> 20,
+                total >> 20
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Remove quarantine entries older than 30 days (the name starts with the Unix time of the quarantine).
+/// → number of quarantined files removed (their metadata files are not counted)
+pub fn prune_quarantine(data_dir: &str, now: i64) -> usize {
+    let qdir = Path::new(data_dir).join("quarantine");
+    let Ok(rd) = std::fs::read_dir(&qdir) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(ts) = name.split('-').next().and_then(|t| t.parse::<i64>().ok()) else { continue };
+        if ts + QUARANTINE_KEEP_S < now && e.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(e.path()).is_ok() && !name.ends_with(".json") {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// `renameat2(RENAME_NOREPLACE)` in the same folder (never overwrites an existing name); 0 = success
@@ -632,16 +704,113 @@ fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// nftables table with sets (built-in expiry); creates table/chain/rules once
+/// nftables table with sets (built-in expiry); creates table/chain/rules once. 0.9.12: one `nft` call for table, sets
+/// and chain (one transaction; `add` leaves existing ones untouched), one to look at the chain, one for missing rules –
+/// before, 5–7 calls on every block.
 fn nft_ready() -> Result<(), String> {
-    run("nft", &["add", "table", "inet", "tyrosec"])?;
-    run("nft", &["add", "set", "inet", "tyrosec", "block4", "{ type ipv4_addr; flags timeout; }"])?;
-    run("nft", &["add", "set", "inet", "tyrosec", "block6", "{ type ipv6_addr; flags timeout; }"])?;
-    run("nft", &["add", "chain", "inet", "tyrosec", "input", "{ type filter hook input priority -5; policy accept; }"])?;
+    run("nft", &[NFT_SETUP])?;
     let o = Command::new("nft").args(["list", "chain", "inet", "tyrosec", "input"]).output().map_err(|e| e.to_string())?;
     if !String::from_utf8_lossy(&o.stdout).contains("@block4") {
-        run("nft", &["add", "rule", "inet", "tyrosec", "input", "ip", "saddr", "@block4", "drop"])?;
-        run("nft", &["add", "rule", "inet", "tyrosec", "input", "ip6", "saddr", "@block6", "drop"])?;
+        run("nft", &["add rule inet tyrosec input ip saddr @block4 drop; add rule inet tyrosec input ip6 saddr @block6 drop"])?;
+    }
+    Ok(())
+}
+
+const NFT_SETUP: &str = "add table inet tyrosec; \
+    add set inet tyrosec block4 { type ipv4_addr; flags timeout; }; \
+    add set inet tyrosec block6 { type ipv6_addr; flags timeout; }; \
+    add chain inet tyrosec input { type filter hook input priority -5; policy accept; }";
+
+/// Time of the last check of table, sets and rules
+static NFT_CHECKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Is the check due (never done or older than 10 min)? Marks it as done at `now`.
+fn nft_check_due(now: std::time::Instant) -> bool {
+    let mut g = NFT_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(600)) {
+        return false;
+    }
+    *g = Some(now);
+    true
+}
+
+fn nft_set(ip: &IpAddr) -> &'static str {
+    if ip.is_ipv4() {
+        "block4"
+    } else {
+        "block6"
+    }
+}
+
+fn nft_elem(ip: &IpAddr, secs: u32) -> String {
+    if secs > 0 {
+        format!("{ip} timeout {secs}s")
+    } else {
+        ip.to_string()
+    }
+}
+
+/// One block as a single nft transaction: make sure the element exists, remove it and add it again – so a repeated
+/// block gets the new duration (`add` alone keeps the old timeout) and there is no "element does not exist" error
+fn nft_block_cmd(ip: &IpAddr, secs: u32) -> String {
+    let set = nft_set(ip);
+    format!("add element inet tyrosec {set} {{ {ip} }}; delete element inet tyrosec {set} {{ {ip} }}; add element inet tyrosec {set} {{ {} }}", nft_elem(ip, secs))
+}
+
+/// Many blocks (restore after a restart) in few nft calls: `add` of elements that are still in the set leaves their
+/// remaining time in the kernel untouched; after a reboot the sets are empty and get the remaining time from blocks.json
+fn nft_batch_cmds(list: &[(IpAddr, u32)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for set in ["block4", "block6"] {
+        let els: Vec<String> = list.iter().filter(|(ip, _)| nft_set(ip) == set).map(|(ip, s)| nft_elem(ip, *s)).collect();
+        // at most 500 elements per call (length of the command line)
+        for chunk in els.chunks(500) {
+            out.push(format!("add element inet tyrosec {set} {{ {} }}", chunk.join(", ")));
+        }
+    }
+    out
+}
+
+/// Block several addresses at once (restore): `nft_ready` once, then one call per 500 addresses; iptables per address
+fn apply_blocks(list: &[(IpAddr, u32)]) {
+    if list.is_empty() {
+        return;
+    }
+    if have("nft") {
+        nft_check_due(std::time::Instant::now());
+        if nft_ready().is_ok() {
+            for c in nft_batch_cmds(list) {
+                let _ = run("nft", &[&c]);
+            }
+        }
+        return;
+    }
+    for (ip, secs) in list {
+        let _ = apply_block(ip, *secs);
+    }
+}
+
+/// Most blocks with the firewall in use
+fn max_blocks() -> usize {
+    if have("nft") {
+        MAX_BLOCKS_NFT
+    } else {
+        MAX_BLOCKS_IPTABLES
+    }
+}
+
+/// Room for a block of `ip`? Renewing an existing block is always allowed; a full list refuses new ones (a flood of
+/// blocks must not make the firewall slow or the list unbounded)
+fn block_room(list: &[Block], ip: &str, now: i64, max: usize) -> Result<(), String> {
+    let mut n = 0;
+    for b in list.iter().filter(|b| b.until == 0 || b.until > now) {
+        if b.ip == ip {
+            return Ok(());
+        }
+        n += 1;
+    }
+    if n >= max {
+        return Err(format!("Block list full ({n} of {max} addresses blocked) – not blocked; blocks expire on their own or can be lifted in the control center"));
     }
     Ok(())
 }
@@ -688,11 +857,21 @@ fn now_s() -> i64 {
 fn apply_block(ip: &IpAddr, secs: u32) -> Result<&'static str, String> {
     let s = ip.to_string();
     if have("nft") {
-        nft_ready()?;
-        let set = if ip.is_ipv4() { "block4" } else { "block6" };
-        let el = if secs > 0 { format!("{{ {s} timeout {secs}s }}") } else { format!("{{ {s} }}") };
-        let _ = run("nft", &["delete", "element", "inet", "tyrosec", set, &format!("{{ {s} }}")]);
-        run("nft", &["add", "element", "inet", "tyrosec", set, &el])?;
+        // usually one call; table, sets and drop rules are checked at most every 10 minutes (a removed drop rule would
+        // make blocks ineffective) and whenever the block fails (first block, ruleset flushed)
+        if nft_check_due(std::time::Instant::now()) {
+            nft_ready()?;
+        }
+        let cmd = nft_block_cmd(ip, secs);
+        if run("nft", &[&cmd]).is_err() {
+            nft_ready()?;
+            if run("nft", &[&cmd]).is_err() {
+                // last resort for nftables/kernels that reject the combined transaction: separate calls as before 0.9.12
+                let set = nft_set(ip);
+                let _ = run("nft", &["delete", "element", "inet", "tyrosec", set, &format!("{{ {s} }}")]);
+                run("nft", &["add", "element", "inet", "tyrosec", set, &format!("{{ {} }}", nft_elem(ip, secs))])?;
+            }
+        }
         return Ok("nftables");
     }
     let tool = if ip.is_ipv4() { "iptables" } else { "ip6tables" };
@@ -723,7 +902,13 @@ fn block_ip(ip: &str, secs: u32, data_dir: &str, central_host: &str) -> Result<S
     if let Some(why) = crate::keepout::reason(&addr, data_dir) {
         return Err(why.into());
     }
+    // 0.9.12: an address that makes a large share of the web traffic and looks like many clients behind one address
+    // (load balancer, reverse proxy, CDN) is not blocked – that would take the whole website offline
+    if let Some(why) = tyrosd_source_weblog::share::proxy_like(&addr) {
+        return Err(why);
+    }
     let _g = BLOCKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    block_room(&load_blocks(data_dir), &addr.to_string(), now_s(), max_blocks())?;
     let how = apply_block(&addr, secs)?;
     let mut b: Vec<Block> = load_blocks(data_dir).into_iter().filter(|x| x.ip != addr.to_string()).collect();
     b.push(Block { ip: addr.to_string(), until: if secs > 0 { now_s() + secs as i64 } else { 0 } });
@@ -819,6 +1004,7 @@ pub fn maintain_blocks(data_dir: &str, reapply: bool) {
     let _g = BLOCKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_s();
     let mut keep = Vec::new();
+    let mut again = Vec::new();
     for b in load_blocks(data_dir) {
         let Ok(ip) = b.ip.parse::<IpAddr>() else { continue };
         if b.until > 0 && b.until <= now {
@@ -826,10 +1012,12 @@ pub fn maintain_blocks(data_dir: &str, reapply: bool) {
             continue;
         }
         if reapply {
-            let _ = apply_block(&ip, if b.until > 0 { (b.until - now) as u32 } else { 0 });
+            again.push((ip, if b.until > 0 { (b.until - now) as u32 } else { 0 }));
         }
         keep.push(b);
     }
+    // 0.9.12: restored as a batch (before: 7–9 nft calls per block – thousands of processes after a restart)
+    apply_blocks(&again);
     save_blocks(data_dir, &keep);
 }
 
@@ -1062,6 +1250,113 @@ mod tests {
         let (ok, msg) = execute(&pb::Action { id: 7, mode: 0o4777, ..a }, &allowed, "/tmp", "localhost", &st);
         assert!(ok, "{msg}");
         assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o7777, 0o644);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quarantine_is_bounded_in_size_age_and_free_space() {
+        let dir = std::env::temp_dir().join(format!("act-qlim-{}", std::process::id()));
+        let q = dir.join("data").join("quarantine");
+        std::fs::create_dir_all(&q).unwrap();
+        let dd = dir.join("data").to_string_lossy().into_owned();
+        let now = 1_800_000_000i64;
+        // entries older than 30 days are removed (copy and metadata), younger ones stay; foreign names are untouched
+        let old = now - QUARANTINE_KEEP_S - 10;
+        std::fs::write(q.join(format!("{old}-aaaaaaaa-var_www_x.php")), "x").unwrap();
+        std::fs::write(q.join(format!("{old}-aaaaaaaa-var_www_x.json")), "{}").unwrap();
+        std::fs::write(q.join(format!("{}-bbbbbbbb-var_www_y.php", now - 86400)), "y").unwrap();
+        std::fs::write(q.join("README"), "z").unwrap();
+        assert_eq!(prune_quarantine(&dd, now), 1);
+        let left: Vec<String> = std::fs::read_dir(&q).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        // total cap: a (sparse) 500 MB entry fills the quarantine → further files are refused with a reason
+        assert!(quarantine_room(&q, 1024).is_ok());
+        let big = std::fs::File::create(q.join(format!("{now}-cccccccc-big"))).unwrap();
+        big.set_len(QUARANTINE_TOTAL).unwrap();
+        let e = quarantine_room(&q, 1024).unwrap_err();
+        assert!(e.starts_with("Quarantine full"), "{e}");
+        // the action reports it and leaves the file where it is
+        let st = state(&dir);
+        let f = dir.join("shell.php");
+        std::fs::write(&f, "<?php system($_GET['c']);").unwrap();
+        let allowed: Vec<String> = KINDS.iter().map(|s| s.to_string()).collect();
+        let a = pb::Action { id: 1, kind: "quarantine".into(), path: f.to_string_lossy().into(), ..Default::default() };
+        let (ok, msg) = execute(&a, &allowed, &dd, "localhost", &st);
+        assert!(!ok && msg.starts_with("Quarantine full"), "{msg}");
+        assert!(f.exists());
+        // free space: below 5 % after writing → refused
+        assert!(space_ok(50 << 30, 100 << 30, 1 << 20));
+        assert!(!space_ok(4 << 30, 100 << 30, 1 << 20));
+        assert!(!space_ok(5 << 30, 100 << 30, 1 << 20), "exactly 5 % before writing is not enough");
+        assert!(space_ok(0, 0, 1), "unknown size of the file system");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn block_list_is_bounded_and_nft_is_batched() {
+        let now = 1_800_000_000i64;
+        let list: Vec<Block> = (0..5).map(|i| Block { ip: format!("203.0.113.{i}"), until: now + 60 }).chain([Block { ip: "203.0.113.99".into(), until: now - 1 }]).collect();
+        assert!(block_room(&list, "198.51.100.1", now, 6).is_ok());
+        let e = block_room(&list, "198.51.100.1", now, 5).unwrap_err();
+        assert!(e.starts_with("Block list full (5 of 5"), "{e}");
+        assert!(block_room(&list, "203.0.113.3", now, 5).is_ok(), "renewing an existing block is allowed");
+        assert!(block_room(&list, "198.51.100.1", now + 120, 5).is_ok(), "expired blocks do not count");
+        assert_eq!(MAX_BLOCKS_NFT, 5000);
+        assert_eq!(MAX_BLOCKS_IPTABLES, 200);
+        // one block: one transaction that also renews the duration
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(
+            nft_block_cmd(&ip, 600),
+            "add element inet tyrosec block4 { 203.0.113.7 }; delete element inet tyrosec block4 { 203.0.113.7 }; add element inet tyrosec block4 { 203.0.113.7 timeout 600s }"
+        );
+        assert!(nft_block_cmd(&"2001:db8::1".parse().unwrap(), 0).ends_with("add element inet tyrosec block6 { 2001:db8::1 }"));
+        // restore of 1001 blocks: 3 calls for IPv4 (500 + 500 + 1), 1 for IPv6 – not one per block
+        let mut many: Vec<(IpAddr, u32)> = (0..1001u32).map(|i| (IpAddr::V4(std::net::Ipv4Addr::from(0xCB00_7100 + i)), 60)).collect();
+        many.push(("2001:db8::2".parse().unwrap(), 0));
+        let cmds = nft_batch_cmds(&many);
+        assert_eq!(cmds.len(), 4);
+        assert!(cmds[0].starts_with("add element inet tyrosec block4 { 203.0.113.0 timeout 60s, "));
+        assert_eq!(cmds[2], format!("add element inet tyrosec block4 {{ {} timeout 60s }}", std::net::Ipv4Addr::from(0xCB00_7100u32 + 1000)));
+        assert_eq!(cmds[3], "add element inet tyrosec block6 { 2001:db8::2 }");
+        assert!(cmds.iter().all(|c| c.len() < 32 * 1024), "well below the argument length limit");
+        assert!(nft_batch_cmds(&[]).is_empty());
+        // table/sets/rules are checked once per 10 minutes, not on every block
+        let t0 = std::time::Instant::now();
+        *NFT_CHECKED.lock().unwrap() = None;
+        assert!(nft_check_due(t0));
+        assert!(!nft_check_due(t0 + std::time::Duration::from_secs(5)));
+        assert!(!nft_check_due(t0 + std::time::Duration::from_secs(599)));
+        assert!(nft_check_due(t0 + std::time::Duration::from_secs(601)));
+    }
+
+    #[test]
+    fn proxy_like_source_is_not_blocked() {
+        let dir = std::env::temp_dir().join(format!("act-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = state(&dir);
+        // access log: 203.0.113.80 is a load balancer (600 of 800 requests, many paths and browsers, ordinary answers)
+        for i in 0..600 {
+            let r = tyrosd_source_weblog::Req {
+                vhost: String::new(),
+                ip: "203.0.113.80".into(),
+                method: "GET".into(),
+                path: format!("/shop/item/{}", i % 50),
+                query: String::new(),
+                status: 200,
+                size: 1000,
+                ua: format!("Mozilla/5.0 browser {}", i % 15),
+            };
+            tyrosd_source_weblog::share::note(&r, false);
+        }
+        for i in 0..200 {
+            let r = tyrosd_source_weblog::Req { ip: format!("198.51.100.{}", i % 100), ..tyrosd_source_weblog::parse_line(r#"1.2.3.4 - - [15/Nov/2026:10:00:00 +0100] "GET / HTTP/1.1" 200 5 "-" "x""#).unwrap() };
+            tyrosd_source_weblog::share::note(&r, false);
+        }
+        let allowed: Vec<String> = KINDS.iter().map(|s| s.to_string()).collect();
+        let a = pb::Action { id: 1, kind: "block_ip".into(), ip: "203.0.113.80".into(), duration_s: 600, ..Default::default() };
+        let (ok, msg) = execute(&a, &allowed, dir.to_str().unwrap(), "localhost", &st);
+        assert!(!ok && msg.starts_with("proxy-like source"), "{msg}");
+        assert!(load_blocks(dir.to_str().unwrap()).is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

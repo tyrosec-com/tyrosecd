@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tyrosd_core::debounce::Debouncer;
+use tyrosd_core::supervise::{Beat, Exit};
 use tyrosd_core::Processor;
 use tyrosd_source_scan::ScanConfig;
 
@@ -96,6 +97,24 @@ pub fn log(msg: impl AsRef<str>) {
     tyrosd_core::elog!("[tyrosecd] {}", msg.as_ref());
 }
 
+/// Run a real-time sensor under the supervisor (0.9.12): restarted after an error with backoff; every restart asks for
+/// the overflow re-check, so changes made while the sensor was down are not missed. `ticks`: the sensor ticks while
+/// idle (progress watchdog applies).
+fn supervised(name: &'static str, ticks: bool, rescan: &mpsc::Sender<&'static str>, mut run: impl FnMut(&Beat) -> Result<(), Exit>) {
+    let beat = tyrosd_core::supervise::register(name, ticks);
+    let mut runs = 0u32;
+    let r = tyrosd_core::supervise::supervise(&beat, &STOP, |b| {
+        runs += 1;
+        if runs > 1 {
+            let _ = rescan.send("overflow");
+        }
+        run(b)
+    });
+    if let Some(e) = r {
+        log(format!("{name} not available: {e}"));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BackendChoice {
     Auto,
@@ -152,12 +171,19 @@ impl Monitor {
                                 log(format!("Hybrid: inotify takes over {} ({} watches), fanotify marking not possible there", failed.join(", "), isrc.stats.watches));
                                 let d = deb.clone();
                                 let tx = rescan_tx.clone();
+                                let pol = proc.policy.clone();
                                 std::thread::Builder::new().name("inotify-hybrid".into()).spawn(move || {
-                                    if let Err(e) = isrc.run(d, move || {
-                                        let _ = tx.send("overflow");
-                                    }) {
-                                        log(format!("inotify (hybrid) ended: {e:#}"));
-                                    }
+                                    let mut first = Some(isrc);
+                                    supervised("inotify_hybrid", false, &tx, |_| {
+                                        let src = match first.take() {
+                                            Some(s) => s,
+                                            None => tyrosd_source_inotify::InotifySource::new(&failed, pol.clone(), true).map_err(|e| Exit::Failed(format!("{e:#}")))?,
+                                        };
+                                        src.run(d.clone(), || {
+                                            let _ = tx.send("overflow");
+                                        })
+                                        .map_err(|e| Exit::Failed(format!("{e:#}")))
+                                    });
                                 })?;
                             }
                             Err(e) => log(format!("Hybrid: inotify not possible for {}: {e:#}", failed.join(", "))),
@@ -165,12 +191,25 @@ impl Monitor {
                     }
                     let d = deb.clone();
                     let tx = rescan_tx.clone();
+                    let (roots, pol, unlimited) = (opts.roots.clone(), proc.policy.clone(), opts.unlimited_queue);
                     std::thread::Builder::new().name("fanotify".into()).spawn(move || {
-                        if let Err(e) = src.run(d, move || {
-                            let _ = tx.send("overflow");
-                        }) {
-                            log(format!("fanotify ended: {e:#}"));
-                        }
+                        // 0.9.12: a read error no longer ends real-time monitoring until the next agent restart – a new
+                        // fanotify group is set up (with backoff) and the gap is covered by the overflow re-check
+                        let mut first = Some(src);
+                        supervised("fanotify", true, &tx, |beat| {
+                            let src = match first.take() {
+                                Some(s) => s,
+                                None => tyrosd_source_fanotify::FanotifySource::new(&roots, pol.clone(), unlimited).map_err(|e| Exit::Failed(format!("{e:#}")))?,
+                            };
+                            src.run(
+                                d.clone(),
+                                || {
+                                    let _ = tx.send("overflow");
+                                },
+                                || beat.tick(),
+                            )
+                            .map_err(|e| Exit::Failed(format!("{e:#}")))
+                        });
                     })?;
                 }
                 Err(e) if b == BackendChoice::Auto => log(format!("fanotify not available ({e:#}) → inotify")),
@@ -183,10 +222,16 @@ impl Monitor {
             Ok(w) => {
                 log(format!("Program starts (protection trial run): {}", w.marked.join(", ")));
                 let d = deb.clone();
+                let tx = rescan_tx.clone();
                 std::thread::Builder::new().name("exec-watch".into()).spawn(move || {
-                    if let Err(e) = w.run(d) {
-                        log(format!("Program starts (trial run) ended: {e:#}"));
-                    }
+                    let mut first = Some(w);
+                    supervised("exec_watch", true, &tx, |beat| {
+                        let w = match first.take() {
+                            Some(w) => w,
+                            None => tyrosd_source_fanotify::exec::ExecWatch::new().map_err(|e| Exit::Failed(format!("{e:#}")))?,
+                        };
+                        w.run(d.clone(), || beat.tick()).map_err(|e| Exit::Failed(format!("{e:#}")))
+                    });
                 })?;
             }
             Err(e) => log(format!("Program starts (protection trial run) not available: {e:#}")),
@@ -206,12 +251,19 @@ impl Monitor {
             chosen = "inotify";
             let d = deb.clone();
             let tx = rescan_tx.clone();
+            let (roots, pol) = (opts.roots.clone(), proc.policy.clone());
             std::thread::Builder::new().name("inotify".into()).spawn(move || {
-                if let Err(e) = src.run(d, move || {
-                    let _ = tx.send("overflow");
-                }) {
-                    log(format!("inotify ended: {e:#}"));
-                }
+                let mut first = Some(src);
+                supervised("inotify", false, &tx, |_| {
+                    let src = match first.take() {
+                        Some(s) => s,
+                        None => tyrosd_source_inotify::InotifySource::new(&roots, pol.clone(), false).map_err(|e| Exit::Failed(format!("{e:#}")))?,
+                    };
+                    src.run(d.clone(), || {
+                        let _ = tx.send("overflow");
+                    })
+                    .map_err(|e| Exit::Failed(format!("{e:#}")))
+                });
             })?;
         }
         if chosen == "none" {

@@ -174,7 +174,7 @@ pub fn start(data_dir: &str, emit: impl Fn(String, tyrosd_core::procinfo::ProcIn
     std::thread::Builder::new()
         .name("cred-watch".into())
         .spawn(move || {
-            let _ = w.run(|path, pid| {
+            let on_read = |path: String, pid: i32| {
                 let p = tyrosd_core::procinfo::lookup(pid);
                 let comm = p.comm.clone().unwrap_or_default();
                 let exe = p.exe.clone().unwrap_or_default();
@@ -187,7 +187,15 @@ pub fn start(data_dir: &str, emit: impl Fn(String, tyrosd_core::procinfo::ProcIn
                 if profile.lock().unwrap_or_else(|e| e.into_inner()).note(&key, now_s()) {
                     emit(path, p);
                 }
+            };
+            // 0.9.12: restarted after a read error (before, the watch ended for good); same group and marks
+            let beat = tyrosd_core::supervise::register("credential_watch", true);
+            let r = tyrosd_core::supervise::supervise(&beat, &crate::monitor::STOP, |beat| {
+                w.run(on_read, || beat.tick()).map_err(|e| tyrosd_core::supervise::Exit::Failed(format!("{e:#}")))
             });
+            if let Some(e) = r {
+                crate::monitor::log(format!("Credential file watch ended: {e}"));
+            }
         })
         .map_err(|e| e.to_string())?;
     Ok(n)

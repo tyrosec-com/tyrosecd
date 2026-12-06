@@ -117,11 +117,19 @@ impl Sender {
 }
 
 fn rss_kb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
-        .unwrap_or(0)
+    status_kb(&std::fs::read_to_string("/proc/self/status").unwrap_or_default(), "VmRSS:")
 }
+
+/// Peak resident memory since the start (VmHWM, 0.9.12)
+fn rss_peak_kb() -> u64 {
+    status_kb(&std::fs::read_to_string("/proc/self/status").unwrap_or_default(), "VmHWM:")
+}
+
+/// value in kB of one line of /proc/<pid>/status
+fn status_kb(status: &str, key: &str) -> u64 {
+    status.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0)
+}
+
 
 /// Set by the fast channel: the next heartbeat is sent right away (actions, approvals waiting)
 pub static WAKE: AtomicBool = AtomicBool::new(false);
@@ -180,6 +188,13 @@ pub fn heartbeat_loop(
                 proc_tracking: tyrosd_core::proctable::active(),
                 proc_lost: tyrosd_core::proctable::LOST.load(Ordering::Relaxed),
                 proc_recalled: tyrosd_core::proctable::RECALLED.load(Ordering::Relaxed),
+                exec_total: tyrosd_core::proctable::EXEC_TOTAL.load(Ordering::Relaxed),
+                exec_no_cmdline: tyrosd_core::proctable::EXEC_NO_CMDLINE.load(Ordering::Relaxed),
+                exec_queue_full: tyrosd_core::proctable::EXEC_QUEUE_FULL.load(Ordering::Relaxed),
+                rss_peak_kb: rss_peak_kb(),
+                panics: tyrosd_core::guard::PANICS.load(Ordering::Relaxed),
+                sensor_restarts: tyrosd_core::supervise::RESTARTS.load(Ordering::Relaxed),
+                sensors_stalled: tyrosd_core::supervise::stalled().join(","),
             };
             if let Ok(r) = client.post("/v1/heartbeat", &hb.encode_to_vec(), false) {
                 if let Ok(ack) = pb::HeartbeatAck::decode(r.as_slice()) {
@@ -194,5 +209,46 @@ pub fn heartbeat_loop(
             continue;
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use prost::Message;
+
+    #[test]
+    fn status_values_and_peak() {
+        let st = "Name:	tyrosecd
+VmHWM:	  91234 kB
+VmRSS:	   40960 kB
+";
+        assert_eq!(status_kb(st, "VmRSS:"), 40960);
+        assert_eq!(status_kb(st, "VmHWM:"), 91234);
+        assert_eq!(status_kb(st, "VmSwap:"), 0);
+        // the test process itself reports a peak (both values read from the same snapshot: peak ≥ current)
+        let own = std::fs::read_to_string("/proc/self/status").unwrap();
+        assert!(status_kb(&own, "VmHWM:") >= status_kb(&own, "VmRSS:") && rss_peak_kb() > 0);
+    }
+
+    #[test]
+    fn health_fields_survive_the_wire() {
+        let hb = pb::Heartbeat {
+            exec_total: 1234,
+            exec_no_cmdline: 12,
+            exec_queue_full: 3,
+            rss_peak_kb: 98_765,
+            panics: 2,
+            sensor_restarts: 1,
+            sensors_stalled: "fanotify,proc_connector".into(),
+            proc_lost: 7,
+            ..Default::default()
+        };
+        let back = pb::Heartbeat::decode(hb.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back, hb);
+        // a heartbeat of an older agent decodes with zero values
+        let old = pb::Heartbeat { proc_lost: 7, ..Default::default() };
+        let back = pb::Heartbeat::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!((back.exec_total, back.rss_peak_kb, back.sensors_stalled.as_str()), (0, 0, ""));
     }
 }

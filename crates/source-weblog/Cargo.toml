@@ -11,3 +11,4 @@ regex.workspace = true
 serde_json.workspace = true
 tyrosd-proto.workspace = true
 tyrosd-source-auth.workspace = true
+tyrosd-core.workspace = true

@@ -19,6 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 use tyrosd_proto::{Detection, LoginEvent};
 
+pub mod share;
+
 fn now_s() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -179,7 +181,7 @@ impl RecentPhp {
         if !(is_php(path) || is_archive(path)) || !(path.starts_with("/var/www/") || path.starts_with("/srv/") || path.starts_with("/home/")) {
             return;
         }
-        let mut f = self.files.lock().unwrap();
+        let mut f = self.files.lock().unwrap_or_else(|e| e.into_inner());
         if f.len() >= 20_000 {
             let cut = now_s() - Self::KEEP_S;
             f.retain(|_, (t, _)| *t > cut);
@@ -196,7 +198,7 @@ impl RecentPhp {
             return None;
         }
         let cut = now_s() - Self::KEEP_S;
-        let f = self.files.lock().unwrap();
+        let f = self.files.lock().unwrap_or_else(|e| e.into_inner());
         f.iter()
             .filter(|(p, (t, _))| *t > cut && p.ends_with(url_path))
             .max_by_key(|(_, (t, _))| *t)
@@ -205,7 +207,7 @@ impl RecentPhp {
 
     pub fn save(&self, path: &str) {
         let cut = now_s() - Self::KEEP_S;
-        let f = self.files.lock().unwrap();
+        let f = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let v: Vec<_> = f.iter().filter(|(_, (t, _))| *t > cut).map(|(p, (t, c))| serde_json::json!([p, t, c])).collect();
         let _ = std::fs::write(path, serde_json::Value::Array(v).to_string());
     }
@@ -213,7 +215,7 @@ impl RecentPhp {
     pub fn load(&self, path: &str) {
         let Ok(s) = std::fs::read_to_string(path) else { return };
         let Ok(serde_json::Value::Array(v)) = serde_json::from_str(&s) else { return };
-        let mut f = self.files.lock().unwrap();
+        let mut f = self.files.lock().unwrap_or_else(|e| e.into_inner());
         for e in v {
             if let (Some(p), Some(t), Some(c)) = (e[0].as_str(), e[1].as_i64(), e[2].as_str()) {
                 f.insert(p.to_string(), (t, c.to_string()));
@@ -973,10 +975,15 @@ pub fn run(stop: Arc<AtomicBool>, recent: Arc<RecentPhp>, emit: impl Fn(Out)) {
             let log = path.rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
             for line in t.lines() {
                 busy = true;
-                if let Some(r) = parse_line(&line) {
-                    for o in az.feed(&r, &log) {
-                        emit(o);
-                    }
+                // 0.9.12: a line is untrusted input – a panic while parsing or analysing it skips only this line
+                let out = tyrosd_core::guard::isolated("access-log line", || {
+                    let r = parse_line(&line)?;
+                    // share of the requests per address (proxy protection before IP blocks)
+                    share::note(&r, r.status >= 400 || attack_pattern(&r).is_some());
+                    Some(az.feed(&r, &log))
+                });
+                for o in out.flatten().into_iter().flatten() {
+                    emit(o);
                 }
             }
         }

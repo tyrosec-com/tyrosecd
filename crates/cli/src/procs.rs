@@ -5,6 +5,10 @@
 //! and `proc_kill` (params `{"of": <id of the hold action>}`). Never: PID 1, the agent, sshd, systemd, package
 //! management, the master process of web server / PHP-FPM / databases. Held processes are kept in
 //! `held.json`; safe mode (central server unreachable for 10 min or local switch) releases all of them.
+//!
+//! 0.9.12: a hold ends on its own – after `hold_minutes` from the action (default 30, at most 24 h) the processes are
+//! continued, unless the central server released or killed them before. A false alarm therefore never freezes a
+//! service for good. Also protected now: container runtimes, virtual machines, mail servers, fail2ban, kernel threads.
 
 use std::sync::Mutex;
 
@@ -12,11 +16,20 @@ use tyrosd_proto as pb;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// Programs that are never held (system, remote access, the agent itself, package management)
+/// Programs that are never held (system, remote access, the agent itself, package management; since 0.9.12 also
+/// container runtimes, mail servers and fail2ban)
 const PROTECTED: &[&str] = &[
     "systemd", "init", "sshd", "sshd-session", "sshd-auth", "tyrosecd", "dpkg", "apt", "apt-get", "dnf", "yum", "rpm", "zypper", "apk", "journald",
-    "systemd-journal", "dbus-daemon", "containerd", "dockerd", "agetty", "login", "cron", "crond",
+    "systemd-journal", "dbus-daemon", "containerd", "dockerd", "agetty", "login", "cron", "crond", "runc", "crun", "conmon", "exim", "exim4",
+    "dovecot", "fail2ban-server",
 ];
+/// Name prefixes that are never held (the kernel cuts process names to 15 characters): containerd-shim-runc-v2,
+/// qemu-system-x86_64, qemu-kvm
+const PROTECTED_PREFIX: &[&str] = &["containerd-shim", "qemu"];
+
+/// Default and longest hold (minutes) – afterwards the processes are continued automatically
+pub const HOLD_DEFAULT_MIN: u64 = 30;
+pub const HOLD_MAX_MIN: u64 = 24 * 60;
 
 fn stat_of(pid: i32) -> Option<(i32, u64, String)> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -39,15 +52,33 @@ pub fn is_master(comm: &str, cmd: &str) -> bool {
 
 /// May this process be held?
 pub fn protected_pid(pid: i32) -> Option<String> {
-    if pid <= 1 || pid == std::process::id() as i32 {
+    if pid <= 2 || pid == std::process::id() as i32 {
         return Some("system process or the agent itself".into());
     }
     let (ppid, _, comm) = stat_of(pid)?;
     let cmd = cmdline(pid);
-    if PROTECTED.contains(&comm.as_str()) {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map(|x| x.to_string_lossy().into_owned()).ok();
+    protected(&comm, &cmd, exe.as_deref(), ppid)
+}
+
+/// Protection rules on the values of one process (`exe` = None: no program file, e.g. a kernel thread)
+pub fn protected(comm: &str, cmd: &str, exe: Option<&str>, ppid: i32) -> Option<String> {
+    // kernel threads: children of kthreadd (PID 2), no program file and no command line
+    if ppid == 2 || (exe.is_none() && cmd.trim().is_empty()) {
+        return Some(format!("{comm} is a kernel thread"));
+    }
+    if PROTECTED.contains(&comm) || PROTECTED_PREFIX.iter().any(|p| comm.starts_with(p)) {
         return Some(format!("{comm} is never held"));
     }
-    if is_master(&comm, &cmd) || (ppid == 1 && matches!(comm.as_str(), "apache2" | "httpd" | "nginx" | "lsphp" | "litespeed" | "frankenphp")) {
+    // fail2ban runs as a Python script (process name may be python3)
+    if cmd.contains("fail2ban-server") {
+        return Some("fail2ban is never held".into());
+    }
+    // the Postfix main process is called "master" (other programs use that name as well – only Postfix's)
+    if comm == "master" && exe.is_some_and(|e| e.contains("/postfix/")) {
+        return Some("the Postfix main process is never held".into());
+    }
+    if is_master(comm, cmd) || (ppid == 1 && matches!(comm, "apache2" | "httpd" | "nginx" | "lsphp" | "litespeed" | "frankenphp")) {
         return Some(format!("{comm} is the main process of a service – only its children can be held"));
     }
     None
@@ -104,8 +135,61 @@ fn load(data_dir: &str) -> Vec<serde_json::Value> {
     std::fs::read_to_string(store(data_dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+/// Write held.json atomically (0.9.12): temp file, sync, rename – an interrupted write never leaves a half file that
+/// would forget the held processes
 fn save(data_dir: &str, v: &[serde_json::Value]) {
-    let _ = std::fs::write(store(data_dir), serde_json::Value::Array(v.to_vec()).to_string());
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let target = store(data_dir);
+    let tmp = format!("{target}.{}.tmp", std::process::id());
+    let ok = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(serde_json::Value::Array(v.to_vec()).to_string().as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|_| std::fs::rename(&tmp, &target));
+    if ok.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Hold time from the action parameters (`hold_minutes`), default 30 min, at most 24 h
+fn hold_minutes(p: &serde_json::Value) -> u64 {
+    match p["hold_minutes"].as_u64() {
+        Some(m) if m > 0 => m.min(HOLD_MAX_MIN),
+        _ => HOLD_DEFAULT_MIN,
+    }
+}
+
+/// Continue holds whose time is over (called every 15 s). → one message per ended hold
+pub fn expire(data_dir: &str, now: i64) -> Vec<String> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let all = load(data_dir);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let (due, keep): (Vec<_>, Vec<_>) = all.into_iter().partition(|h| {
+        // holds of older versions have no end: 30 min after their start
+        let until = h["until"].as_i64().unwrap_or_else(|| h["since"].as_i64().unwrap_or(0) + HOLD_DEFAULT_MIN as i64 * 60);
+        until <= now
+    });
+    if due.is_empty() {
+        return Vec::new();
+    }
+    save(data_dir, &keep);
+    due.iter()
+        .map(|h| {
+            let n: usize = h["pids"].as_array().into_iter().flatten().filter_map(|x| Some((x[0].as_i64()?, x[1].as_u64()?))).map(|(pid, st)| signal(pid as i32, st, libc::SIGCONT) as usize).sum();
+            format!(
+                "Hold #{} ended after its hold time: {} continued ({n} process(es)) – it was neither released nor killed in time",
+                h["id"].as_u64().unwrap_or(0),
+                h["exe"].as_str().unwrap_or("?")
+            )
+        })
+        .collect()
 }
 
 /// `proc_hold`: freeze the process (its program must still match) and its children
@@ -131,11 +215,13 @@ pub fn hold(a: &pb::Action, data_dir: &str) -> Result<String, String> {
         return Err(format!("Could not freeze {now_exe} (PID {pid}) – no permission to signal it (run \"sudo tyrosecd actions enable procs\" again) or it has exited"));
     }
     let mut all = load(data_dir);
-    all.push(serde_json::json!({ "id": a.id, "exe": now_exe, "pids": held, "since": tyrosd_core::now_ns() / 1_000_000_000 }));
+    let since = tyrosd_core::now_ns() / 1_000_000_000;
+    let minutes = hold_minutes(&p);
+    all.push(serde_json::json!({ "id": a.id, "exe": now_exe, "pids": held, "since": since, "until": since + minutes as i64 * 60 }));
     save(data_dir, &all);
     let missed = t.len() - held.len();
     Ok(format!(
-        "Process held: {now_exe} (PID {pid}) and {} child process(es) frozen{} – continue, kill or quarantine in the control center",
+        "Process held: {now_exe} (PID {pid}) and {} child process(es) frozen{} – continue, kill or quarantine in the control center; continued automatically after {minutes} min",
         held.len().saturating_sub(1),
         if missed > 0 { format!(" ({missed} could not be frozen)") } else { String::new() }
     ))
@@ -200,6 +286,81 @@ mod tests {
         assert!(is_master("nginx", "nginx: master process /usr/sbin/nginx"));
         assert!(!is_master("php-fpm8.3", "php-fpm: pool www"));
         assert!(is_master("mysqld", ""));
+    }
+
+    #[test]
+    fn more_protected_processes() {
+        let none = |comm: &str, cmd: &str, exe: &str, ppid: i32| protected(comm, cmd, Some(exe), ppid);
+        // kernel threads: child of kthreadd, or neither program file nor command line
+        assert!(protected("kworker/0:1", "", None, 2).is_some());
+        assert!(protected("ksoftirqd/0", "", None, 2).is_some());
+        assert!(protected("weird", "", None, 1234).is_some());
+        assert!(protected_pid(2).is_some());
+        for (comm, cmd, exe) in [
+            ("containerd-shim", "/usr/bin/containerd-shim-runc-v2 -namespace moby", "/usr/bin/containerd-shim-runc-v2"),
+            ("runc", "runc init", "/usr/bin/runc"),
+            ("qemu-system-x86", "qemu-system-x86_64 -m 2048", "/usr/bin/qemu-system-x86_64"),
+            ("qemu-kvm", "/usr/libexec/qemu-kvm -name vm1", "/usr/libexec/qemu-kvm"),
+            ("master", "/usr/lib/postfix/sbin/master -w", "/usr/lib/postfix/sbin/master"),
+            ("master", "/usr/libexec/postfix/master -w", "/usr/libexec/postfix/master"),
+            ("exim4", "/usr/sbin/exim4 -bd -q30m", "/usr/sbin/exim4"),
+            ("dovecot", "/usr/sbin/dovecot -F", "/usr/sbin/dovecot"),
+            ("fail2ban-server", "/usr/bin/python3 /usr/bin/fail2ban-server -xf start", "/usr/bin/python3.12"),
+            ("python3", "/usr/bin/python3 /usr/bin/fail2ban-server -xf start", "/usr/bin/python3.12"),
+        ] {
+            assert!(none(comm, cmd, exe, 1).is_some(), "{comm}");
+        }
+        // still holdable: ordinary programs, an unrelated "master", a shell started by the web server
+        assert!(none("master", "./master --port 9000", "/opt/game/master", 1234).is_none());
+        assert!(none("python3", "python3 /tmp/x.py", "/usr/bin/python3.12", 1234).is_none());
+        assert!(none("sh", "sh -c id", "/usr/bin/dash", 4321).is_none());
+        assert!(none("xmrig", "", "/tmp/.x/xmrig (deleted)", 4321).is_none(), "a program file but empty command line is no kernel thread");
+    }
+
+    #[test]
+    fn hold_time_from_the_action() {
+        assert_eq!(hold_minutes(&serde_json::json!({})), 30);
+        assert_eq!(hold_minutes(&serde_json::json!({ "hold_minutes": 0 })), 30);
+        assert_eq!(hold_minutes(&serde_json::json!({ "hold_minutes": 90 })), 90);
+        assert_eq!(hold_minutes(&serde_json::json!({ "hold_minutes": 999999 })), HOLD_MAX_MIN);
+        assert_eq!(hold_minutes(&serde_json::json!({ "hold_minutes": "x" })), 30);
+    }
+
+    #[test]
+    fn held_processes_continue_after_their_hold_time() {
+        let dir = std::env::temp_dir().join(format!("tyrosd-procs-exp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dd = dir.to_string_lossy().into_owned();
+        let mut c = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let pid = c.id() as i32;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap().to_string_lossy().into_owned();
+        let a = pb::Action { id: 41, kind: "proc_hold".into(), params: serde_json::json!({ "pid": pid, "exe": exe, "hold_minutes": 5 }).to_string(), ..Default::default() };
+        let m = hold(&a, &dd).unwrap();
+        assert!(m.contains("after 5 min"), "{m}");
+        let stopped = || std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().contains(") T ");
+        assert!(stopped());
+        let h = &load(&dd)[0];
+        let (since, until) = (h["since"].as_i64().unwrap(), h["until"].as_i64().unwrap());
+        assert_eq!(until - since, 300);
+        // before the end nothing happens
+        assert!(expire(&dd, until - 1).is_empty());
+        assert!(stopped());
+        // at the end: continued and removed
+        let msgs = expire(&dd, until);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].starts_with("Hold #41 ended"), "{}", msgs[0]);
+        assert!(!stopped(), "continued");
+        assert!(load(&dd).is_empty());
+        // hold written by an older version (no "until"): 30 min after "since"
+        save(&dd, &[serde_json::json!({ "id": 1, "exe": "/x", "pids": [], "since": 1000 })]);
+        assert!(expire(&dd, 1000 + 30 * 60 - 1).is_empty());
+        assert_eq!(expire(&dd, 1000 + 30 * 60).len(), 1);
+        // atomic write: no temp file left behind
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        let _ = c.kill();
+        let _ = c.wait();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

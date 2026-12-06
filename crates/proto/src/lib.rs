@@ -462,6 +462,23 @@ pub struct Heartbeat {
     pub proc_lost: u64,
     #[prost(uint64, tag = "15")]
     pub proc_recalled: u64,
+    /// agent health (since 0.9.12): process starts seen / without readable command line / not evaluated (queue full),
+    /// peak memory (VmHWM), panics isolated in parsers, sensor restarts after errors, sensors currently stalled
+    /// (comma-separated names)
+    #[prost(uint64, tag = "16")]
+    pub exec_total: u64,
+    #[prost(uint64, tag = "17")]
+    pub exec_no_cmdline: u64,
+    #[prost(uint64, tag = "18")]
+    pub exec_queue_full: u64,
+    #[prost(uint64, tag = "19")]
+    pub rss_peak_kb: u64,
+    #[prost(uint64, tag = "20")]
+    pub panics: u64,
+    #[prost(uint64, tag = "21")]
+    pub sensor_restarts: u64,
+    #[prost(string, tag = "22")]
+    pub sensors_stalled: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

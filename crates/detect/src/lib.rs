@@ -874,8 +874,9 @@ fn push(out: &mut Vec<Detection>, seen: &mut HashSet<String>, d: Detection) {
     }
 }
 
-/// Process starts not evaluated because the detection thread was behind (queue full)
-pub static EXEC_QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Process starts not evaluated because the detection thread was behind (queue full; kept in the process memory module
+/// since 0.9.12 so the heartbeat can send it)
+pub use tyrosd_core::proctable::EXEC_QUEUE_FULL;
 
 /// Start detection: process starts (if the proc connector is available) + periodic check.
 pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + 'static) {
@@ -929,22 +930,28 @@ pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + '
         std::thread::Builder::new()
             .name("detect-exec-recv".into())
             .spawn(move || {
-                let r = procconn::listen(
-                    stop,
-                    |pid| {
-                        if tx.try_send(Work::Exec(pid)).is_err() {
-                            EXEC_QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
-                        }
-                    },
-                    |pid, prev, euid| {
-                        if let Some(p) = prev {
-                            if tx.try_send(Work::Uid(pid, p, euid)).is_err() {
+                // 0.9.12: a receive error no longer ends process-start detection for good – the supervisor starts the
+                // listener again (1 s … 60 s pause) and counts it; a listener without progress is reported as stalled
+                let beat = tyrosd_core::supervise::register("proc_connector", true);
+                let r = tyrosd_core::supervise::supervise(&beat, stop, |beat| {
+                    procconn::listen(
+                        stop,
+                        beat,
+                        |pid| {
+                            if tx.try_send(Work::Exec(pid)).is_err() {
                                 EXEC_QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
                             }
-                        }
-                    },
-                );
-                if let Err(e) = r {
+                        },
+                        |pid, prev, euid| {
+                            if let Some(p) = prev {
+                                if tx.try_send(Work::Uid(pid, p, euid)).is_err() {
+                                    EXEC_QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        },
+                    )
+                });
+                if let Some(e) = r {
                     tyrosd_core::elog!("[tyrosecd] process starts not available ({e}) – periodic check only");
                 }
             })

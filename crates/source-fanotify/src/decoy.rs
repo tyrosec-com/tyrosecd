@@ -76,11 +76,16 @@ impl DecoyWatch {
     }
 
     /// Event loop (blocking): `emit(path, pid)` per open by a foreign process. For permission
-    /// events `emit` is called **before** the access is released (process is still alive).
-    pub fn run(&self, emit: impl Fn(String, i32)) -> Result<()> {
+    /// events `emit` is called **before** the access is released (process is still alive). `tick` is called at least
+    /// once a second, also when idle (progress watchdog).
+    pub fn run(&self, emit: impl Fn(String, i32), tick: impl Fn()) -> Result<()> {
         let mut buf = vec![0u8; 16 * 1024];
         let mut seen: std::collections::HashMap<(String, i32), Instant> = std::collections::HashMap::new();
         loop {
+            tick();
+            if !super::readable(self.fd.as_raw_fd(), 1000)? {
+                continue;
+            }
             // SAFETY: buf is valid
             let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 {

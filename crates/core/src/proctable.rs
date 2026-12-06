@@ -124,6 +124,9 @@ pub fn euid(pid: i32) -> Option<u32> {
 /// Program starts seen and those whose command line could not be read in time (0.9.7: measured instead of estimated)
 pub static EXEC_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static EXEC_NO_CMDLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Program starts not evaluated because the detection thread was behind (queue full); here since 0.9.12 so the
+/// heartbeat can send it
+pub static EXEC_QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn on_exec(pid: i32) -> Entry {
     EXEC_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

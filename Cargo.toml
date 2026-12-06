@@ -55,4 +55,7 @@ tyrosd-detect = { path = "crates/detect" }
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
+# 0.9.12: unwind instead of abort, so that parsers of untrusted data (YARA, web-shell check, access-log lines) can be
+# isolated with catch_unwind (tyrosd_core::guard). Every panic outside such an isolated call still ends the process
+# (panic hook → last words → abort), exactly as with "abort" before.
+panic = "unwind"

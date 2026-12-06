@@ -152,6 +152,20 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Wait at most `ms` milliseconds until the group descriptor has events (0.9.12). The event loops wait here instead of
+/// blocking in `read` forever, so they can tick the progress watchdog while the system is idle; a loop that stops
+/// ticking hangs somewhere else and is reported as stalled.
+pub(crate) fn readable(fd: i32, ms: i32) -> std::io::Result<bool> {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd
+    let r = unsafe { libc::poll(&mut p, 1, ms) };
+    if r < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.kind() == std::io::ErrorKind::Interrupted { Ok(false) } else { Err(e) };
+    }
+    Ok(r > 0)
+}
+
 fn fanotify_init(flags: u32) -> std::io::Result<OwnedFd> {
     // SAFETY: syscall without pointers.
     let fd = unsafe {
@@ -416,12 +430,16 @@ impl FanotifySource {
         self.roots.iter().any(|r| r == "/" || p == r || p.starts_with(&format!("{}/", r.trim_end_matches('/'))))
     }
 
-    /// Event loop (blocking).
-    pub fn run(mut self, deb: Arc<Debouncer>, on_overflow: impl Fn()) -> Result<()> {
+    /// Event loop (blocking). `tick` is called at least once a second, also when idle (progress watchdog).
+    pub fn run(mut self, deb: Arc<Debouncer>, on_overflow: impl Fn(), tick: impl Fn()) -> Result<()> {
         let mut buf = vec![0u8; 256 * 1024];
         let mut moved_from: Option<String> = None;
         let mut last_unresolved = Instant::now() - std::time::Duration::from_secs(5);
         loop {
+            tick();
+            if !readable(self.fd.as_raw_fd(), 1000)? {
+                continue;
+            }
             // SAFETY: buf is valid
             let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 {

@@ -14,6 +14,7 @@ mod procs;
 mod sshapproval;
 mod harden;
 mod monitor;
+mod unitlimits;
 mod yara_rules;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -847,7 +848,8 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                     }
                     yara_seen.insert(path.clone(), std::time::Instant::now());
                     let limit = if web_code(&path) { yara_rules::MAX_WEB } else { yara_rules::MAX_OTHER };
-                    let yh = yara_rules::scan_path(&path, limit);
+                    // 0.9.12: the YARA engine parses foreign files (pe/elf modules) – a panic there skips only this file
+                    let yh = tyrosd_core::guard::isolated("YARA scan of a file", || yara_rules::scan_path(&path, limit)).unwrap_or_default();
                     if !yh.is_empty() {
                         let key = format!("yara|{path}|{}", yh.iter().map(|h| h.rule.as_str()).collect::<Vec<_>>().join(","));
                         if !recent.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
@@ -878,7 +880,7 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                 if !web && ["/node_modules/", "/vendor/", "/.next/", "/dist/", "/build/"].iter().any(|d| l.contains(d)) {
                     return;
                 }
-                let hits = tyrosd_check::web::scan_file(&path);
+                let hits = tyrosd_core::guard::isolated("web-shell check of a file", || tyrosd_check::web::scan_file(&path)).unwrap_or_default();
                 if hits.is_empty() {
                     return;
                 }
@@ -984,6 +986,10 @@ fn run_agent(config: &str) -> Result<()> {
     if !cfg.enrolled() {
         bail!("not enrolled – first run: tyrosecd enroll --server … --token …");
     }
+    // 0.9.12: panics in parsers of untrusted data drop only that item; any other panic ends the agent as before, after
+    // writing its last words (reported at the next start)
+    let last_words = format!("{}/last_words", cfg.data_dir);
+    tyrosd_core::guard::install_hook(Some(last_words.clone()));
     cleanup_stale_update_files();
     // former default address (app.tyrosec.com:8443) → ingest.tyrosec.com (port 443): only if the new address
     // is reachable; otherwise everything stays as before and a background attempt switches the configuration later
@@ -1245,6 +1251,11 @@ fn run_agent(config: &str) -> Result<()> {
     let backend = mon.backend.to_string();
     *backend_shared.write().unwrap() = backend.clone();
     log(format!("Agent running · Host {} · Backend {} · central server {}", cfg.host_id, backend, cfg.server));
+    // the previous run ended with a panic (0.9.12): report its last words before the start
+    if let Some(words) = tyrosd_core::guard::take_last_words(&last_words) {
+        log(format!("previous run ended with an internal error: {words}"));
+        let _ = spool.push(tyrosd_core::now_ns(), pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "crash".into(), host: None, detail: words }));
+    }
     spool.push(
         tyrosd_core::now_ns(),
         pb::envelope::Body::Lifecycle(pb::Lifecycle {
@@ -1259,7 +1270,21 @@ fn run_agent(config: &str) -> Result<()> {
     {
         let (sp, dd, st) = (spool.clone(), cfg.data_dir.clone(), stop.clone());
         std::thread::Builder::new().name("blocks-lifted".into()).spawn(move || {
+            let mut round = 0u64;
             while !st.load(Ordering::Relaxed) {
+                // 0.9.12: held processes continue after their hold time (default 30 min) unless released/killed before;
+                // quarantine entries older than 30 days are removed (hourly)
+                for m in procs::expire(&dd, tyrosd_core::now_ns() / 1_000_000_000) {
+                    log(&m);
+                    let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "hold_expired".into(), host: None, detail: m }));
+                }
+                if round.is_multiple_of(240) {
+                    let n = actions::prune_quarantine(&dd, tyrosd_core::now_ns() / 1_000_000_000);
+                    if n > 0 {
+                        log(format!("Quarantine: {n} entries older than 30 days removed"));
+                    }
+                }
+                round += 1;
                 let lifted = actions::take_lifted(&dd);
                 if !lifted.is_empty() {
                     log(format!("{} lifted IP block(s) reported to the central server", lifted.len()));
@@ -1474,6 +1499,18 @@ fn run_agent(config: &str) -> Result<()> {
             }
         });
     }
+    // Service limits of older installations (0.9.12): once, 60 s after the start – only the exact old defaults of
+    // install.sh are raised to the current ones (no restart); outdated settings are reported
+    {
+        let sp = spool.clone();
+        std::thread::Builder::new().name("unit-limits".into()).spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            if let Some(m) = unitlimits::refresh() {
+                log(&m);
+                let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "unit_limits".into(), host: None, detail: m }));
+            }
+        })?;
+    }
     // Confirm the update once the agent has been running stably for 2 min
     {
         let (sp, dd) = (spool.clone(), cfg.data_dir.clone());
@@ -1511,11 +1548,18 @@ fn run_agent(config: &str) -> Result<()> {
                     // state of the package/theme hashes (sent only when changed, otherwise every 7 days) in the data folder
                     // same webroots as the inventory (web server configuration incl. non-standard docroots),
                     // otherwise applications outside /var/www are never checked
-                    let report = tyrosd_check::run(tyrosd_check::CheckConfig { webroots: decoy::webroots(), state_dir: Some(dd.clone()), ..Default::default() });
-                    log(format!("Compromise check done: {} findings", report.findings.len()));
-                    if let Ok(js) = serde_json::to_vec(&report) {
-                        let z = zstd::encode_all(&js[..], 3).unwrap_or_default();
-                        let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Check(pb::CheckReport { json_zstd: z }));
+                    // 0.9.12: the check parses many foreign files (git index, composer, WordPress) – a panic there costs
+                    // this report, not the agent
+                    let cc = tyrosd_check::CheckConfig { webroots: decoy::webroots(), state_dir: Some(dd.clone()), ..Default::default() };
+                    match tyrosd_core::guard::isolated("compromise check", || tyrosd_check::run(cc)) {
+                        Some(report) => {
+                            log(format!("Compromise check done: {} findings", report.findings.len()));
+                            if let Ok(js) = serde_json::to_vec(&report) {
+                                let z = zstd::encode_all(&js[..], 3).unwrap_or_default();
+                                let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Check(pb::CheckReport { json_zstd: z }));
+                            }
+                        }
+                        None => log("Compromise check aborted by an internal error – next attempt at the next interval"),
                     }
                     let now = std::time::SystemTime::now();
                     last = Some(now);

@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tyrosd_core::proctable;
+use tyrosd_core::supervise::{Beat, Exit};
 
 const NETLINK_CONNECTOR: i32 = 11;
 const CN_IDX_PROC: u32 = 1;
@@ -23,13 +24,21 @@ const RCVBUF: i32 = 4 << 20;
 
 /// Listens for process events, keeps the process memory up to date and calls `on_exec(pid)` for every process
 /// start and `on_uid(pid, previous (real, effective) uid, new effective uid)` for every change of the user
-/// (setuid & co.) until `stop` is set.
-pub fn listen(stop: &AtomicBool, mut on_exec: impl FnMut(u32), mut on_uid: impl FnMut(u32, Option<(Option<u32>, Option<u32>)>, u32)) -> std::io::Result<()> {
+/// (setuid & co.) until `stop` is set. `beat` is ticked at least once a second (receive time limit), also when idle.
+/// Errors while setting up the socket are `Exit::Unavailable`, a receive error later is `Exit::Failed` (0.9.12: the
+/// supervisor starts it again instead of ending process-start detection for good).
+pub fn listen(
+    stop: &AtomicBool,
+    beat: &Beat,
+    mut on_exec: impl FnMut(u32),
+    mut on_uid: impl FnMut(u32, Option<(Option<u32>, Option<u32>)>, u32),
+) -> Result<(), Exit> {
+    let unavailable = || Exit::Unavailable(std::io::Error::last_os_error().to_string());
     // SAFETY: simple system calls with checked return values
     unsafe {
         let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, NETLINK_CONNECTOR);
         if fd < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(unavailable());
         }
         let guard = Fd(fd);
         let mut sa: libc::sockaddr_nl = std::mem::zeroed();
@@ -37,7 +46,7 @@ pub fn listen(stop: &AtomicBool, mut on_exec: impl FnMut(u32), mut on_uid: impl 
         sa.nl_pid = 0; // assigned by the kernel
         sa.nl_groups = CN_IDX_PROC;
         if libc::bind(fd, &sa as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_nl>() as u32) < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(unavailable());
         }
         // subscription: nlmsghdr (16) + cn_msg (20) + op (4)
         let mut msg = [0u8; 40];
@@ -49,7 +58,7 @@ pub fn listen(stop: &AtomicBool, mut on_exec: impl FnMut(u32), mut on_uid: impl 
         msg[32..34].copy_from_slice(&4u16.to_ne_bytes());
         msg[36..40].copy_from_slice(&PROC_CN_MCAST_LISTEN.to_ne_bytes());
         if libc::send(fd, msg.as_ptr() as *const _, msg.len(), 0) < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(unavailable());
         }
         // receive timeout so that `stop` is checked
         let tv = libc::timeval { tv_sec: 1, tv_usec: 0 };
@@ -62,6 +71,7 @@ pub fn listen(stop: &AtomicBool, mut on_exec: impl FnMut(u32), mut on_uid: impl 
         let mut buf = vec![0u8; 65536];
         let mut seqs = Seqs::default();
         while !stop.load(Ordering::Relaxed) {
+            beat.tick();
             let n = libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0);
             if n < 0 {
                 let e = std::io::Error::last_os_error();
@@ -76,7 +86,7 @@ pub fn listen(stop: &AtomicBool, mut on_exec: impl FnMut(u32), mut on_uid: impl 
                     }
                     _ => {
                         proctable::set_active(false);
-                        return Err(e);
+                        return Err(Exit::Failed(format!("receive: {e}")));
                     }
                 }
             }

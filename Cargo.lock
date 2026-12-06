@@ -1615,6 +1615,7 @@ dependencies = [
  "libc",
  "regex",
  "serde_json",
+ "tyrosd-core",
  "tyrosd-proto",
  "tyrosd-source-auth",
 ]

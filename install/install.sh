@@ -386,6 +386,12 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS
 [Install]
 WantedBy=multi-user.target
 UNIT
+    # Small servers: memory cap = 20 % of RAM, at least 128M, at most 384M (same rule as the agent's unitlimits)
+    ram_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
+    if [ -n "$ram_kb" ]; then
+        memcap=$((ram_kb / 1024 / 5)); [ "$memcap" -lt 128 ] && memcap=128; [ "$memcap" -gt 384 ] && memcap=384
+        sed -i "s/^MemoryMax=384M$/MemoryMax=${memcap}M/" "$u"
+    fi
     # The system call group @system-service exists only since systemd 239. Older versions (e.g. openSUSE Leap 15.0
     # with 234) silently skip it – leaving a list of only a few calls with which the agent cannot
     # run. There, no system call filter; the remaining hardening settings stay (systemd ignores unknown ones).
@@ -401,6 +407,13 @@ UNIT
         chmod 0644 /etc/systemd/system/tyrosecd.service
         info "systemd unit updated"
     fi
+    # Agents since 0.9.12 raise the limits of old units themselves with "systemctl set-property" (drop-ins in
+    # /etc/systemd/system.control, which take precedence over this unit). The unit written here is current, so these
+    # drop-ins are removed – otherwise they would override future limits of this file.
+    for p in MemoryHigh MemoryMax CPUQuota TasksMax; do
+        rm -f "/etc/systemd/system.control/tyrosecd.service.d/50-$p.conf"
+    done
+    rmdir /etc/systemd/system.control/tyrosecd.service.d 2>/dev/null || true
 }
 
 # Take over an installation under the old name "tyrosd" (before 2026-11-15):
@@ -427,6 +440,8 @@ uninstall() {
         systemctl disable --now tyrosecd >/dev/null 2>&1 || true   # sends a stop event to the central server
         rm -f /etc/systemd/system/tyrosecd.service /etc/systemd/system/tyrosecd.service.d/actions.conf
         rmdir /etc/systemd/system/tyrosecd.service.d 2>/dev/null || true
+        rm -f /etc/systemd/system.control/tyrosecd.service.d/50-*.conf
+        rmdir /etc/systemd/system.control/tyrosecd.service.d 2>/dev/null || true
         systemctl daemon-reload || true
     fi
     rm -f /usr/local/bin/tyrosecd

@@ -115,10 +115,21 @@ pub fn start_watch(data_dir: &str, emit: impl Fn(u64, String, i32) + Send + 'sta
     std::thread::Builder::new()
         .name("decoy-watch".into())
         .spawn(move || {
-            let _ = w.run(|path, pid| {
-                let id = load(&dd).iter().find(|e| e.path == path).map(|e| e.id).unwrap_or(0);
-                emit(id, path, pid);
+            // 0.9.12: restarted after a read error (before, the decoy watch ended for good); same group and marks
+            let beat = tyrosd_core::supervise::register("decoy_watch", true);
+            let r = tyrosd_core::supervise::supervise(&beat, &crate::monitor::STOP, |beat| {
+                w.run(
+                    |path, pid| {
+                        let id = load(&dd).iter().find(|e| e.path == path).map(|e| e.id).unwrap_or(0);
+                        emit(id, path, pid);
+                    },
+                    || beat.tick(),
+                )
+                .map_err(|e| tyrosd_core::supervise::Exit::Failed(format!("{e:#}")))
             });
+            if let Some(e) = r {
+                crate::monitor::log(format!("Decoy watch ended: {e}"));
+            }
         })
         .map_err(|e| e.to_string())?;
     Ok(())

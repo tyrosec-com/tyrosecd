@@ -3,6 +3,44 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.12
+Stability release: nothing new is detected or blocked, but the agent keeps working in more failure situations and its
+interventions have firm limits. Interventions stay off unless enabled locally (`tyrosecd actions enable`) and switched
+on in the control center.
+- Internal errors in parsers of untrusted data no longer stop the agent. A panic while scanning a file with YARA,
+  checking a file for web-shell code, reading one access-log line or running the compromise check now skips only that
+  file, line or report; it is counted and logged. Any other panic still ends the agent as before (systemd starts it
+  again) – now with "last words" (thread, location, message) that are reported to the control center at the next
+  start (lifecycle `crash`). The release build unwinds on panic instead of aborting; that is what makes the isolation
+  possible.
+- Sensors restart after errors: the process-start listener (proc connector), the fanotify file watcher, the program-start
+  watch, inotify, the decoy watch and the credential-file watch used to end for good on a read error. They now start
+  again after 1 s, 2 s, 4 s … at most 60 s, and file monitoring re-checks what changed in the meantime. A sensor that
+  makes no progress for 5 minutes is reported as stalled (never killed).
+- New heartbeat values for the control center: process starts seen, without readable command line and not evaluated
+  because the queue was full, peak memory, isolated panics, sensor restarts and stalled sensors.
+- Quarantine limits: at most 500 MB in total, entries are removed after 30 days, and a file is not moved when less
+  than 5 % of the disk would stay free. The refusal reason is reported to the control center.
+- IP block limits: at most 5000 blocked addresses with nftables (200 with the iptables fallback); further blocks are
+  refused with a clear reason, renewing an existing block is always possible. A block is now one `nft` call instead of
+  up to nine, and blocks restored after a restart are applied in batches of 500.
+- No IP block for addresses that look like a proxy: an address that sent more than 20 % (and at least 200) of the web
+  requests of the last hour, with many different paths and user agents and mostly ordinary answers, is not blocked
+  (reason "proxy-like source"). Blocking a load balancer, reverse proxy or CDN would take the whole website offline. A
+  scanner or brute-force source on a small website stays blockable.
+- Held processes are continued automatically after their hold time (default 30 minutes, set per hold by the control
+  center, at most 24 hours) unless they were released or killed before – a false alarm never freezes a service for
+  good. `held.json` is written atomically. Never held in addition: container runtimes (containerd-shim, runc, crun,
+  conmon), virtual machines (qemu), mail servers (Postfix master, Exim, Dovecot), fail2ban and kernel threads.
+- Older installations get the current service limits: if the unit still has the exact old defaults of the installer
+  (MemoryHigh 128M, MemoryMax 256M, CPUQuota 50 %, TasksMax 64), the agent raises them once to the current values
+  (no memory throttle, MemoryMax 384M, CPUQuota 100 %, TasksMax 256) with `systemctl set-property` – no restart. Values
+  set by an administrator are kept. Re-running the installer replaces these drop-ins with the full current unit. The
+  outdated example unit `packaging/systemd/tyrosecd.service` was removed; `install/install.sh` is the only source.
+- Small servers: the memory cap follows the installed RAM – 20 % of RAM, at least 128M, at most 384M (1 GB → 204M,
+  2 GB and more → 384M) – both in the installer and when older installations are updated; an existing cap is only
+  ever raised, never lowered.
+
 ## 0.9.11
 - Commands run as the web server account (www-data, apache, nginx, wwwrun, http, lighttpd, caddy) but started outside the
   web server now count like commands started by the web server. Before, the web-shell rules only applied when the web

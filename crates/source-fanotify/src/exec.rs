@@ -130,10 +130,14 @@ impl ExecWatch {
         Some(p)
     }
 
-    /// Event loop (blocking)
-    pub fn run(mut self, deb: Arc<Debouncer>) -> Result<()> {
+    /// Event loop (blocking). `tick` is called at least once a second, also when idle (progress watchdog).
+    pub fn run(mut self, deb: Arc<Debouncer>, tick: impl Fn()) -> Result<()> {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            tick();
+            if !readable(self.fd.as_raw_fd(), 1000)? {
+                continue;
+            }
             // SAFETY: buf is valid
             let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 {
