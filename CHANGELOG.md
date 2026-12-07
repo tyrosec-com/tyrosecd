@@ -3,6 +3,32 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.13
+Detection release: better web-attack patterns from the access log, fewer false alarms from rules that are still in
+trial mode, and no detection that 0.9.12 had is lost (every 0.9.12 web pattern still runs as a lower bound).
+- Web patterns are checked per query value. A parameter separator `&` no longer counts as command chaining, so ordinary
+  URLs such as `…&view=article&id=5` or `…&ids[]=…` are no longer reported as command injection. `&` inside a value
+  (`%26`) and a raw `&` followed by a command on CGI paths are still detected.
+- `+` in query values is decoded as a space before matching (form encoding).
+- New narrow patterns, only in query values: path traversal with repeated multi-dot segments or targets such as
+  `win.ini`/`system.ini`; sensitive home files with path context (`.ssh/id_*`, `authorized_keys`, shell history,
+  `.aws/credentials`); database system catalogs (e.g. PostgreSQL `pg_catalog`) as SQL injection, with an exception for
+  database admin tools that answer with 2xx/3xx; `${IFS}` in values.
+- New example `weblog_replay` (crate `tyrosd-source-weblog`): replays access logs (plain or gzip) read-only through the
+  0.9.12 and the current patterns and prints every difference – used to check real logs before a release.
+- Web-user activity reports (`web_user_recon`, `web_user_tamper`) include the program in the de-duplication key, so two
+  different programs touching the same file within 10 minutes are both reported.
+- Fewer false alarms in trial rules: readers without a recorded program are not learned for `credential_access`, and
+  text tools started by cron/run-parts are learned silently (decided by the program file, not the process name);
+  `systemctl is-active|status …` is not counted as a search for security software when it is run by a scheduler or a
+  monitoring agent or names no security service (interactive or web-started checks are still detected); fusermount is
+  treated as a regular SUID helper; `php -l` (lint only) is not script execution (decided by the program path);
+  archives written to `/var/backups` outside a web context are not reported as packing secrets; ad-hoc web servers that
+  listen on loopback only are not reported; mass deletes inside folders whose name is exactly a cache, session, lock or
+  temp folder (or known build output such as `public/bundles`) do not count towards the ransomware signal.
+- The agent's own self-update (`tyrosecd.new`, `tyrosecd.prev`) no longer triggers `agent_tampered`; after a restart
+  these files only count as the agent's own if they were not changed after the update window opened.
+
 ## 0.9.12
 Stability release: nothing new is detected or blocked, but the agent keeps working in more failure situations and its
 interventions have firm limits. Interventions stay off unless enabled locally (`tyrosecd actions enable`) and switched

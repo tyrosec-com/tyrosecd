@@ -29,6 +29,44 @@ pub fn routine(comm: &str, exe: &str) -> bool {
     AUTH.iter().any(|a| *a == comm || *a == base) || crate::decoy::routine_reader(comm)
 }
 
+/// Text tools that cron.daily scripts use on the password database (Debian/Ubuntu `passwd` job: `cmp` against the backup
+/// in /var/backups; audit scripts with `awk` …)
+const TEXT_TOOLS: &[&str] = &["cmp", "diff", "awk", "gawk", "mawk", "nawk", "md5sum", "sha1sum", "sha256sum", "sha512sum", "cp"];
+
+/// What to do with a reader that is not routine (0.9.13)
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    /// learn the program (and report it once after the learning phase of its file class)
+    Note,
+    /// learn the program without ever reporting it
+    LearnSilently,
+    /// neither learn nor report
+    Ignore,
+}
+
+/// 0.9.13 (live: `cmp ← passwd ← run-parts ← sh ← cron` reading /etc/gshadow, and a reader named "9"):
+/// - no program path (process gone and not in the process memory, kernel thread): the name alone is no stable identity –
+///   a changing name would be "new" again and again – so neither learn nor report;
+/// - a text tool started by cron/anacron/run-parts without a web server in the chain is a maintenance job: learn silently.
+///   A web chain is never silent.
+pub fn verdict(comm: &str, exe: &str, chain: &[String]) -> Verdict {
+    if exe.is_empty() {
+        return Verdict::Ignore;
+    }
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    let web = chain.iter().skip(1).any(|c| c.starts_with("php") || matches!(c.as_str(), "apache2" | "httpd" | "nginx" | "lsphp" | "frankenphp" | "uwsgi" | "gunicorn" | "node"));
+    let cron = chain.iter().skip(1).any(|c| matches!(c.as_str(), "cron" | "crond" | "anacron" | "run-parts"));
+    // by the program only: a link named `cp` to /usr/bin/python3 has a system path and the name of a tool, and silent
+    // learning would keep python quiet for this file class for good (review 07.12.2026)
+    let _ = comm;
+    let tool = TEXT_TOOLS.contains(&base);
+    let system = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"].iter().any(|d| exe.starts_with(d));
+    if tool && system && cron && !web {
+        return Verdict::LearnSilently;
+    }
+    Verdict::Note
+}
+
 /// Token and credential files of developer tools (N5, plan 2026-11-30): npm worms (Shai-Hulud) and malicious packages
 /// steal exactly these. Relative to a home folder.
 pub const TOKEN_FILES: &[&str] = &[".npmrc", ".aws/credentials", ".git-credentials", ".docker/config.json", ".config/gh/hosts.yml"];
@@ -120,6 +158,14 @@ impl Profile {
         now - self.since < LEARN_S
     }
 
+    /// Remember a reader without reporting it (0.9.13: cron maintenance jobs, see `verdict`)
+    pub fn learn(&mut self, key: &str) {
+        if !self.seen.iter().any(|s| s == key) && self.seen.len() < MAX_SEEN {
+            self.seen.push(key.to_string());
+            self.save();
+        }
+    }
+
     /// Record a reader; true = report it (unknown program after the learning phase of its file class)
     pub fn note(&mut self, key: &str, now: i64) -> bool {
         if self.seen.iter().any(|s| s == key) {
@@ -182,10 +228,17 @@ pub fn start(data_dir: &str, emit: impl Fn(String, tyrosd_core::procinfo::ProcIn
                 if p.pkg || routine(&comm, &exe) {
                     return;
                 }
-                let prog = if exe.is_empty() { comm.clone() } else { exe.clone() };
-                let key = format!("{}|{prog}", class(&path));
-                if profile.lock().unwrap_or_else(|e| e.into_inner()).note(&key, now_s()) {
-                    emit(path, p);
+                let key = format!("{}|{exe}", class(&path));
+                let mut prof = profile.lock().unwrap_or_else(|e| e.into_inner());
+                match verdict(&comm, &exe, &p.chain) {
+                    Verdict::Ignore => {}
+                    Verdict::LearnSilently => prof.learn(&key),
+                    Verdict::Note => {
+                        if prof.note(&key, now_s()) {
+                            drop(prof);
+                            emit(path, p);
+                        }
+                    }
                 }
             };
             // 0.9.12: restarted after a read error (before, the watch ended for good); same group and marks
@@ -241,6 +294,34 @@ mod tests {
         assert!(!p2.note("shadow|/usr/bin/cat", later), "only once");
         drop(p);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn readers_without_program_or_from_cron_jobs() {
+        let ch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // live 07.12.2026: Debian/Ubuntu cron.daily `passwd` job compares the password database with its backup
+        assert_eq!(verdict("cmp", "/usr/bin/cmp", &ch(&["cmp", "passwd", "run-parts", "sh", "cron"])), Verdict::LearnSilently);
+        assert_eq!(verdict("awk", "/usr/bin/mawk", &ch(&["awk", "sh", "anacron"])), Verdict::LearnSilently);
+        // live: reader named "9" without a program path
+        assert_eq!(verdict("9", "", &ch(&["9", "bash"])), Verdict::Ignore);
+        // still reported: interactive or unknown readers, web chains, tools outside system folders, no cron
+        assert_eq!(verdict("cat", "/usr/bin/cat", &ch(&["cat", "bash", "sshd"])), Verdict::Note);
+        assert_eq!(verdict("cat", "/usr/bin/cat", &ch(&["cat", "sh", "php-fpm8.3", "cron"])), Verdict::Note, "web chain");
+        assert_eq!(verdict("awk", "/tmp/.x/awk", &ch(&["awk", "sh", "cron"])), Verdict::Note, "not a system tool");
+        assert_eq!(verdict("python3", "/usr/bin/python3.12", &ch(&["python3", "sh", "cron"])), Verdict::Note, "not a text tool");
+        assert_eq!(verdict("cmp", "/usr/bin/cmp", &ch(&["cmp"])), Verdict::Note, "no cron ancestor");
+        assert_eq!(verdict("cp", "/usr/bin/python3.12", &ch(&["cp", "sh", "cron"])), Verdict::Note, "link named cp to python");
+        // silent learning stores the program without a report, also after the learning phase
+        let dir = std::env::temp_dir().join(format!("tyrosd-cred-cron-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.json").to_string_lossy().into_owned();
+        let t0 = 1_800_000_000;
+        let mut p = Profile::load(&f, t0);
+        let later = t0 + LEARN_S + 1;
+        p.learn("shadow|/usr/bin/cmp");
+        assert!(!p.note("shadow|/usr/bin/cmp", later), "learned silently");
+        assert!(p.note("shadow|/usr/bin/cat", later), "others still reported");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

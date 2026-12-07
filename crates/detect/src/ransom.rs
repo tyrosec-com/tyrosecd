@@ -142,6 +142,43 @@ pub fn disposable(path: &str) -> bool {
         .any(|d| l.contains(d))
         || l.starts_with("/tmp/")
         || l.starts_with("/dev/shm/")
+        || regenerated(&l)
+}
+
+/// 0.9.13 (live: 14 false mass_delete reports in the trial phase): a folder of the path holds cache, lock, temp or session
+/// data by its name, or is known regenerated output: Shopware asset build (`public/bundles`), Dovecot full-text index
+/// (flatcurve plugin, folder named after the plugin), Collabora/coolwsd jails (`systemplate`, `child-roots`). Deleted lock
+/// files (`*.lock`, `*.lck`) count as well. `l` is lower case.
+///
+/// Folder names are compared by whole name parts (split at every non-alphanumeric character), never by substring
+/// (review 07.12.2026: `cachet`, `Sessions 2025`, `my-temp-site` hold content):
+/// - the whole name is one of the words (`cache`, `locks`, `tmp` …), or
+/// - a name without blanks has `cache`/`caches` as any part (`page-cache`, `cache-enabler`, `w3tc-cache`), or one of the
+///   other words as its first or last part (`tmp_upload`, `php_sessions`, `app-locks`; not `my-temp-site`).
+///
+/// Names with blanks are user folders; `tmpl` (Joomla templates) or `blocks` are no temp/lock folders.
+fn regenerated(l: &str) -> bool {
+    const CACHE: &[&str] = &["cache", "caches"];
+    const OTHER: &[&str] = &["session", "sessions", "tmp", "temp", "lock", "locks", "lck"];
+    let (dirs, name) = l.rsplit_once('/').unwrap_or(("", l));
+    let disposable_dir = dirs.split('/').filter(|s| !s.is_empty()).any(|seg| {
+        if CACHE.contains(&seg) || OTHER.contains(&seg) || matches!(seg, "systemplate" | "child-roots") || seg.ends_with("-flatcurve") {
+            return true;
+        }
+        if seg.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let mut parts = seg.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty());
+        let first = parts.next();
+        let mut last = first;
+        let mut cache = first.is_some_and(|p| CACHE.contains(&p));
+        for p in parts {
+            cache |= CACHE.contains(&p);
+            last = Some(p);
+        }
+        cache || first.is_some_and(|p| OTHER.contains(&p)) || last.is_some_and(|p| OTHER.contains(&p))
+    });
+    disposable_dir || l.contains("/public/bundles/") || name.ends_with(".lock") || name.ends_with(".lck") || name.split(['.', '-', '_']).any(|t| t == "lock")
 }
 
 pub fn textlike(path: &str) -> bool {
@@ -361,6 +398,67 @@ mod tests {
             assert!(d.delete("pid:4", 5000, &format!("/var/www/shop/var/cache/prod/x{i}.php")).is_none());
             assert!(d.delete("pid:4", 5000, &format!("/srv/app/node_modules/p/{i}.js")).is_none());
         }
+    }
+
+    /// 0.9.13: the live false positives of the trial phase (cache/lock/temp/session folders, Shopware build output,
+    /// Dovecot index locks, Collabora jails) do not count; real wiping of content still does
+    #[test]
+    fn regenerated_folders_do_not_count() {
+        for p in [
+            "/var/www/shop/var/cache/prod_7f3a/twig/ab/cd.php",
+            "/var/www/shopware/var/cache/prod_h1a2b3c4/pools/x",
+            "/var/www/shopware/public/bundles/administration/static/js/app.js",
+            "/var/www/shopware/public/bundles/storefront/assets/icon.svg",
+            "/var/vmail/example.org/anna/dovecot-flatcurve/index.12/postlist.glass",
+            "/var/vmail/example.org/anna/mail/x-flatcurve/index.lock",
+            "/opt/cool/systemplate/etc/passwd",
+            "/opt/cool/child-roots/5-ab12/tmp/user/x.odt",
+            "/var/lib/coolwsd/systemplate/usr/lib/x.so",
+            "/var/www/site/wp-content/cache-enabler/example.org/index.html",
+            "/var/www/site/wp-content/w3tc-cache/x.html",
+            "/var/www/site/wp-content/page-cache/x.html",
+            "/var/www/app/var/locks/flock_42",
+            "/var/www/app/storage/lock/abc",
+            "/var/lib/php/php_sessions/sess_abc",
+            "/srv/app/tmp_upload/part1",
+            "/var/www/nextcloud/data/anna/uploads/x.lck",
+            "/srv/app/data/import.lock",
+        ] {
+            assert!(disposable(p), "{p}");
+        }
+        // content folders, also with similar-looking names
+        for p in [
+            "/var/www/site/uploads/2026/img1.jpg",
+            "/var/www/joomla/components/com_content/tmpl/article/default.php",
+            "/var/www/magento/app/code/Acme/Shop/Block/Index.php",
+            "/var/www/site/wp-content/plugins/blocks/x.js",
+            "/home/anna/documents/clock.txt",
+            "/srv/data/locksmith/report.pdf",
+            "/var/www/site/public/index.php",
+            // review 07.12.2026: whole name parts only, no substrings; names with blanks are user folders
+            "/var/www/cachet/app/Models/Incident.php",
+            "/var/www/nextcloud/data/anna/files/Sessions 2025/take1.wav",
+            "/var/www/nextcloud/data/anna/files/Cache Valley trip/img1.jpg",
+            "/var/www/my-temp-site/index.php",
+            "/home/anna/sessionlab/report.odt",
+            "/srv/data/lockhart/x.pdf",
+        ] {
+            assert!(!disposable(p), "{p}");
+        }
+        for p in ["/var/www/site/wp-content/et-cache/1/x.css", "/var/www/app/var/app-locks/a", "/var/www/app/sessions-2025/sess_1", "/srv/app/Temp/x"] {
+            assert!(disposable(p), "{p}");
+        }
+        // mass deletion: cache-like folders stay quiet, the same amount of content files is reported
+        let mut d = Detector::default();
+        for i in 0..1000 {
+            assert!(d.delete("pid:8", 5000, &format!("/var/www/shopware/public/bundles/storefront/x{i}.js")).is_none());
+            assert!(d.delete("pid:8", 5000, &format!("/var/vmail/x/y/dovecot-flatcurve/index.1/f{i}")).is_none());
+        }
+        let mut hit = None;
+        for i in 0..250 {
+            hit = hit.or(d.delete("pid:8", 5001, &format!("/var/www/shopware/files/media/img{i}.jpg")));
+        }
+        assert_eq!(hit.unwrap().signal, "mass_delete");
     }
 
     #[test]

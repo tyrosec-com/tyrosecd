@@ -941,6 +941,14 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
     WebshellSink(tx, drops)
 }
 
+/// Open the self-update window for the folder of the running program (see `tyrosd_core::procinfo::note_self_update`)
+fn note_self_update(applying: bool) {
+    let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_string()).unwrap_or_default();
+    if let Some((dir, _)) = exe.rsplit_once('/').filter(|(d, _)| !d.is_empty()) {
+        tyrosd_core::procinfo::note_self_update(dir, applying);
+    }
+}
+
 /// Remove leftovers of the self-update of early versions (`/tmp/tyrosd-new`, reported by the check as
 /// "ELF program in /tmp") – only exactly these names, only regular root-owned ELF files, older than
 /// one day (an update currently in progress is never affected).
@@ -1013,6 +1021,11 @@ fn run_agent(config: &str) -> Result<()> {
             log(msg);
             std::process::exit(75);
         }
+    }
+    // 0.9.13: started after an own update (marker not yet confirmed) – the scan reports the agent's new program files;
+    // they are the agent's own (see tyrosd_core::procinfo::own_update_writer)
+    if std::path::Path::new(&format!("{}/update.json", cfg.data_dir)).is_file() {
+        note_self_update(false);
     }
     let state = State::open(&cfg.state_path(), 16, cfg.cache_mb * 1024 * 1024).context("state file")?;
     let first_run = !state.is_complete();
@@ -1205,7 +1218,15 @@ fn run_agent(config: &str) -> Result<()> {
                     let dd = data_dir.clone();
                     std::thread::spawn(move || {
                         let r = update::check(&base, &dd).and_then(|m| match m {
-                            Some(m) => update::apply(&base, &m, &dd).map(|_| Some(m.version)),
+                            Some(m) => {
+                                // 0.9.13: own writes of the update are attributed to the agent (inotify hosts)
+                                note_self_update(true);
+                                let r = update::apply(&base, &m, &dd).map(|_| Some(m.version));
+                                if r.is_err() {
+                                    tyrosd_core::procinfo::end_self_update();
+                                }
+                                r
+                            }
                             None => Ok(None),
                         });
                         match r {

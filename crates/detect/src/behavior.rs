@@ -46,10 +46,18 @@ pub fn tmp_script(p: &Info, cwd: Option<&str>) -> Option<String> {
     if !interpreter(exe) && !interpreter(&p.comm) {
         return None;
     }
+    // by the program, not the name: a link named `php` to perl (`perl -l` runs the script) must not pass (review
+    // 07.12.2026); the name only if no program was recorded
+    let php = if exe.is_empty() { p.comm.starts_with("php") } else { exe.starts_with("php") };
     let mut args = p.cmdline.split_whitespace().skip(1).peekable();
     // skip interpreter options (`-e`/`-c` run inline code – no script file)
     while let Some(a) = args.peek() {
         if *a == "-c" || *a == "-e" || *a == "-m" || *a == "-r" {
+            return None;
+        }
+        // 0.9.13: `php -l file` only checks the syntax, nothing of the file runs (live: deploy checks of uploaded files);
+        // perl/ruby/bash also know `-l`, but there it does not stop the script from running
+        if php && (*a == "-l" || *a == "--syntax-check") {
             return None;
         }
         if a.starts_with('-') {
@@ -215,16 +223,66 @@ pub fn download_exec(cmd: &str) -> bool {
         && re(&RUN, r"os\.system|subprocess|os\.popen|\bexec\(|\bsystem\(|popen\(|chmod|shell_exec|passthru|`").is_match(&c)
 }
 
-/// Security software discovery: grep/ps/pgrep for at least two security products in one command
+const SECURITY_PRODUCTS: &[&str] = &["falcon", "crowdstrike", "sentinel", "cbagent", "carbonblack", "cylance", "sophos", "eset", "kaspersky", "mdatp", "defender",
+    "wazuh", "ossec", "osquery", "auditd", "sysmon", "tyrosec", "clamav", "clamd", "falco", "aide", "tripwire", "rkhunter", "chkrootkit", "elastic-agent",
+    "filebeat", "auditbeat", "crowdsec", "fail2ban", "lynis", "qualys", "tanium", "trend", "bitdefender", "avast", "avg", "comodo", "imunify"];
+
+/// Security software discovery without process context (strict: see `security_discovery_in`)
 pub fn security_discovery(cmd: &str) -> bool {
-    const PRODUCTS: &[&str] = &["falcon", "crowdstrike", "sentinel", "cbagent", "carbonblack", "cylance", "sophos", "eset", "kaspersky", "mdatp", "defender",
-        "wazuh", "ossec", "osquery", "auditd", "sysmon", "tyrosec", "clamav", "clamd", "falco", "aide", "tripwire", "rkhunter", "chkrootkit", "elastic-agent",
-        "filebeat", "auditbeat", "crowdsec", "fail2ban", "lynis", "qualys", "tanium", "trend", "bitdefender", "avast", "avg", "comodo", "imunify"];
+    security_discovery_in(cmd, &[], false)
+}
+
+/// Security software discovery: grep/ps/pgrep/systemctl … for at least two security products in one command.
+/// 0.9.13: `systemctl is-active|is-enabled|is-failed|status|show <units>` asks for the state of services the caller already
+/// knows by name and is exempt only if (a) none of the named units is a security/logging product, or (b) a scheduled or
+/// monitoring job runs it (cron/anacron/run-parts, a monitoring agent, or a systemd service/timer without a login in the
+/// chain) and no web server is involved. Interactive, SSH and web chains are judged like 0.9.12. A pipe into grep after an
+/// exempt query is judged on its own.
+pub fn security_discovery_in(cmd: &str, chain: &[String], web: bool) -> bool {
     let c = cmd.to_ascii_lowercase();
     let first = base(c.split_whitespace().next().unwrap_or(""));
-    let lister = matches!(first, "grep" | "egrep" | "pgrep" | "ps" | "pidof" | "systemctl" | "ls" | "find" | "dpkg" | "rpm")
+    let exempt = first == "systemctl"
+        && systemctl_state_units(&c).is_some_and(|units| {
+            !units.iter().any(|u| SECURITY_PRODUCTS.iter().any(|p| u.contains(p))) || (!web && scheduled_or_monitoring(chain))
+        });
+    let (c, first) = if exempt {
+        match c.split_once('|') {
+            Some((_, rest)) => (rest.trim().to_string(), base(rest.split_whitespace().next().unwrap_or("")).to_string()),
+            None => return false,
+        }
+    } else {
+        (c.clone(), first.to_string())
+    };
+    let lister = matches!(first.as_str(), "grep" | "egrep" | "pgrep" | "ps" | "pidof" | "systemctl" | "ls" | "find" | "dpkg" | "rpm")
         || c.contains("| grep") || c.contains("|grep") || c.contains("| egrep");
-    lister && PRODUCTS.iter().filter(|p| c.contains(*p)).count() >= 2
+    lister && SECURITY_PRODUCTS.iter().filter(|p| c.contains(*p)).count() >= 2
+}
+
+/// Units of `systemctl [options] is-active|is-enabled|is-failed|status|show <unit> …` (at least one), else None
+fn systemctl_state_units(c: &str) -> Option<Vec<&str>> {
+    let head = c.split('|').next().unwrap_or("");
+    let mut words = head.split_whitespace().skip(1).filter(|w| !w.starts_with('-'));
+    if !matches!(words.next(), Some("is-active" | "is-enabled" | "is-failed" | "status" | "show")) {
+        return None;
+    }
+    let units: Vec<&str> = words.collect();
+    (!units.is_empty()).then_some(units)
+}
+
+/// Started by a scheduler or a monitoring agent, or by a systemd service/timer – never with a login (SSH, console, su,
+/// sudo, terminal multiplexer or emulator) in the chain. `chain[0]` is the process itself.
+fn scheduled_or_monitoring(chain: &[String]) -> bool {
+    const SCHED: &[&str] = &["cron", "crond", "anacron", "run-parts"];
+    const MON: &[&str] = &["check_mk_agent", "zabbix_agentd", "zabbix_agent2", "nagios", "nrpe", "icinga2", "netdata", "telegraf", "munin-node", "node_exporter"];
+    let rest = chain.get(1..).unwrap_or(&[]);
+    let login = |c: &str| {
+        matches!(c, "sshd" | "sshd-session" | "login" | "su" | "sudo" | "dropbear" | "mosh-server" | "agetty" | "xterm" | "konsole")
+            || c.starts_with("tmux") || c.starts_with("screen") || c.contains("terminal")
+    };
+    if rest.iter().any(|c| login(c)) {
+        return false;
+    }
+    rest.iter().any(|c| SCHED.contains(&c.as_str()) || MON.contains(&c.as_str())) || rest.last().is_some_and(|c| c == "systemd")
 }
 
 /// Data leaving via upload services/webhooks, ad-hoc web servers, browser credential databases: (rule, severity, what)
@@ -242,6 +300,7 @@ pub fn exfil(cmd: &str) -> Option<(&'static str, &'static str, &'static str)> {
     }
     if re(&SRV, r"python[0-9.]*\s+(-\S+\s+)*-m\s+(http\.server|simplehttpserver|uploadserver)\b|\bphp[0-9.]*\s+-s\s+(0\.0\.0\.0|\[::\]|[a-z0-9.-]+):\d+|\bbusybox\s+httpd\b|\bruby\s+-run\s+-e\s*httpd")
         .is_match(&c)
+        && !loopback_only(&c)
     {
         return Some(("adhoc_webserver", "medium", "ad-hoc web server started (file sharing out of a folder)"));
     }
@@ -251,6 +310,26 @@ pub fn exfil(cmd: &str) -> Option<(&'static str, &'static str, &'static str)> {
         return Some(("browser_data", "medium", "browser profile/credential database accessed"));
     }
     None
+}
+
+/// 0.9.13: the ad-hoc web server only listens on the loopback interface (`php -S 127.0.0.1:8100 …`, `python3 -m
+/// http.server --bind 127.0.0.1`) – unreachable from outside, nothing can be taken away through it (live: local
+/// development/build server). `c` is lower case.
+fn loopback_only(c: &str) -> bool {
+    static PHP: OnceLock<Regex> = OnceLock::new();
+    static BIND: OnceLock<Regex> = OnceLock::new();
+    let lo = |h: &str| {
+        h == "localhost" || h == "[::1]" || h == "::1" || (h.starts_with("127.") && h[4..].chars().all(|x| x.is_ascii_digit() || x == '.'))
+    };
+    if let Some(m) = re(&PHP, r"\bphp[0-9.]*\s+-s\s+(\S+):\d+").captures(c) {
+        return lo(&m[1]);
+    }
+    // python http.server/uploadserver (--bind/-b), busybox httpd (-p ip:port), ruby -run httpd (--bind-address)
+    let hosts: Vec<String> = re(&BIND, r"(?:\s--bind(?:-address)?[= ]|\s-b\s*)(\S+)|\s-p\s+(\S+):\d+")
+        .captures_iter(c)
+        .map(|m| m.get(1).or(m.get(2)).map(|x| x.as_str().to_string()).unwrap_or_default())
+        .collect();
+    !hosts.is_empty() && hosts.iter().all(|h| lo(h))
 }
 
 /// Timestomping: `touch` with an absolute date long ago or a reference file in a system folder (builds and installers
@@ -282,6 +361,64 @@ pub fn sensitive_archive(cmd: &str) -> bool {
     packer
         && re(&SECRET, r"(/etc/(passwd|shadow|sudoers|gshadow)\b|/\.ssh/(id_|authorized_keys)|\.bash_history|/\.aws/credentials|wp-config\.php|/\.env\b|\.git-credentials|\.pgpass|\.my\.cnf|/var/log/(wtmp|btmp|lastlog|auth\.log|secure|messages)\b|/var/(spool/)?mail/)")
             .is_match(&c)
+}
+
+/// Output file of a tar/zip/7z call (`tar -czf X …`, `tar czf X …`, `tar --file=X`, `zip [-opts] X …`, `7z a X …`)
+pub fn archive_target(cmd: &str) -> Option<String> {
+    let mut it = cmd.split_whitespace();
+    let prog = base(it.next()?);
+    let args: Vec<&str> = it.collect();
+    match prog {
+        "tar" => {
+            for (i, a) in args.iter().enumerate() {
+                if let Some(v) = a.strip_prefix("--file=") {
+                    return Some(v.to_string());
+                }
+                if *a == "--file" {
+                    return args.get(i + 1).map(|v| v.to_string());
+                }
+                // short options with f as the last letter (-czf X, -f X) or old style as the first word (czf X)
+                let short = match a.strip_prefix('-') {
+                    Some(o) if !o.starts_with('-') => Some(o),
+                    None if i == 0 => Some(*a),
+                    _ => None,
+                };
+                if short.is_some_and(|o| !o.is_empty() && o.chars().all(|c| c.is_ascii_alphabetic()) && o.ends_with('f')) {
+                    return args.get(i + 1).map(|v| v.to_string());
+                }
+            }
+            None
+        }
+        "zip" => args.iter().find(|a| !a.starts_with('-')).map(|v| v.to_string()),
+        "7z" | "7za" | "7zz" => {
+            let mut w = args.iter().filter(|a| !a.starts_with('-'));
+            if w.next() == Some(&"a") {
+                w.next().map(|v| v.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 0.9.13: a backup job, not packing for exfiltration – the archive goes to a backup folder (`/var/backups/…` always,
+/// any folder with "backup" in its path when cron/anacron/run-parts started it), never to a temporary, home or web
+/// folder. Trial phase: `tar -czf /var/backups/<app>/<date>/config.tar.gz … .env …` from cron. Web context stays reported
+/// (decided by the caller).
+pub fn backup_archive(cmd: &str, chain: &[String]) -> bool {
+    let Some(t) = archive_target(cmd.trim()) else { return false };
+    let t = t.trim_matches(['\'', '"']).to_ascii_lowercase();
+    if !t.starts_with('/') || t.contains("/../") || t.contains("/./") || t.contains('$') || t.contains('`') {
+        return false;
+    }
+    const NO: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/run/", "/var/www/", "/srv/www/", "/home/", "/usr/share/nginx/"];
+    if NO.iter().any(|d| t.starts_with(d)) || ["/public_html/", "/htdocs/", "/httpdocs/", "/public/", "/wp-content/"].iter().any(|d| t.contains(d)) {
+        return false;
+    }
+    let dir = t.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let cron = chain.iter().skip(1).any(|c| matches!(c.as_str(), "cron" | "crond" | "anacron" | "run-parts"));
+    t.starts_with("/var/backups/") || (cron && dir.contains("backup"))
 }
 
 /// `trap` definitions in a command line: (action, signals). The action is the quoted string or the single word after
@@ -816,6 +953,85 @@ mod tests {
         assert!(systemd_run_timer("systemd-run --user --unit=abc --on-unit-inactive=30s --timer-property=AccuracySec=1s /usr/bin/podman healthcheck run abc", &none).is_none());
         assert!(systemd_run_timer("systemd-run --on-active=5 /bin/true", &["systemd-run".into(), "conmon".into()]).is_none());
         assert!(systemd_run_timer("echo systemd-runner --on-active=5", &none).is_none());
+    }
+
+    /// 0.9.13: live false positives of the trial phase – and the attack forms that must stay recognised
+    #[test]
+    fn trial_phase_false_positives_0913() {
+        let ch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // security_discovery: state queries of named services (monitoring and deploy scripts in the trial phase)
+        for c in ["systemctl is-active auditd fail2ban crowdsec", "systemctl is-active --quiet auditd clamav-daemon", "/usr/bin/systemctl status fail2ban crowdsec --no-pager",
+            "systemctl is-enabled clamav-freshclam fail2ban", "systemctl show -p ActiveState auditd fail2ban", "systemctl status fail2ban crowdsec | grep Active"] {
+            // monitoring script from cron, a systemd timer/service, or a monitoring agent
+            for chain in [ch(&["systemctl", "bash", "sh", "cron", "cron", "systemd"]), ch(&["systemctl", "bash", "systemd"]), ch(&["systemctl", "sh", "run-parts"]),
+                ch(&["systemctl", "sh", "check_mk_agent", "xinetd", "systemd"]), ch(&["systemctl", "sh", "zabbix_agent2", "systemd"])] {
+                assert!(!security_discovery_in(c, &chain, false), "{c} {chain:?}");
+            }
+            // review 07.12.2026: interactive, SSH, web or without context – like 0.9.12 (an intruder checking for EDR)
+            for chain in [ch(&["systemctl", "bash", "sshd", "sshd", "systemd"]), ch(&["systemctl", "bash", "login", "systemd"]), ch(&["systemctl", "bash", "sudo", "bash", "sshd"]),
+                ch(&["systemctl", "bash", "cron", "systemd"]).into_iter().chain(["sshd".to_string()]).collect(), ch(&["systemctl", "bash", "tmux: server", "systemd"]), ch(&[])] {
+                assert!(security_discovery_in(c, &chain, false), "{c} {chain:?}");
+            }
+            assert!(security_discovery_in(c, &ch(&["systemctl", "sh", "php-fpm8.3", "systemd"]), true), "web chain: {c}");
+            assert!(security_discovery(c), "no context: {c}");
+        }
+        let ssh = ch(&["systemctl", "bash", "sshd", "systemd"]);
+        assert!(security_discovery_in("systemctl is-active falcon-sensor wazuh-agent crowdsec", &ssh, false));
+        assert!(security_discovery_in("systemctl status falcon-sensor wazuh-agent crowdsec", &ch(&["systemctl", "sh", "apache2", "systemd"]), true));
+        // (a) no security unit named: exempt everywhere (deploy: restart + is-active of the app)
+        for c in ["systemctl is-active tyrosec-app", "systemctl is-active nginx php8.3-fpm mariadb", "systemctl status nginx | grep Active"] {
+            assert!(!security_discovery_in(c, &ssh, false), "{c}");
+            assert!(!security_discovery_in(c, &ch(&["systemctl", "sh", "php-fpm8.3"]), true), "{c}");
+        }
+        // an exempt query does not hide a search piped after it
+        assert!(security_discovery_in("systemctl is-active nginx | grep -E wazuh|falcon", &ssh, false));
+        for c in ["ps aux | grep -E falcon|sentinel|wazuh", "pgrep -f auditd|osquery", "systemctl list-units | grep -E wazuh|falco", "systemctl --type=service | grep -i -E crowdsec|wazuh",
+            "systemctl is-active auditd | grep -E wazuh|falcon", "dpkg -l | grep -E clamav|rkhunter", "ls /etc/wazuh /etc/falco", "systemctl status"] {
+            assert_eq!(security_discovery(c), c != "systemctl status", "{c}");
+        }
+        // tmp_script: `php -l` only checks the syntax; running the file is still reported
+        assert!(tmp_script(&info("php", "/usr/bin/php8.3", "php -l /tmp/ff_up_1a2b.php"), None).is_none());
+        assert!(tmp_script(&info("php8.4", "/usr/bin/php8.4", "php8.4 --syntax-check /tmp/x.php"), None).is_none());
+        assert_eq!(tmp_script(&info("php8.4", "/usr/bin/php8.4", "php8.4 /tmp/mk7live.php"), None).as_deref(), Some("/tmp/mk7live.php"));
+        assert_eq!(tmp_script(&info("php", "/usr/bin/php8.3", "php -d display_errors=1 -f /tmp/x.php"), None).as_deref(), None, "unchanged: option value taken as script");
+        assert_eq!(tmp_script(&info("perl", "/usr/bin/perl", "perl -l /tmp/x.pl"), None).as_deref(), Some("/tmp/x.pl"), "perl -l still runs the script");
+        assert_eq!(tmp_script(&info("bash", "/usr/bin/bash", "bash -l /tmp/x.sh"), None).as_deref(), Some("/tmp/x.sh"));
+        assert_eq!(tmp_script(&info("php", "/usr/bin/perl", "php -l /tmp/x.pl"), None).as_deref(), Some("/tmp/x.pl"), "link named php to perl");
+        assert!(tmp_script(&info("php", "", "php -l /tmp/x.php"), None).is_none(), "no program recorded: the name");
+        // sensitive_archive: backup jobs (live: tar into /var/backups from cron) vs. packing for exfiltration
+        let cron = ch(&["tar", "sh", "cron"]);
+        let ssh = ch(&["tar", "bash", "sshd"]);
+        let tar = "tar -czf /var/backups/shop/2026-12-07/config.tar.gz /srv/shop/.env /srv/shop/config";
+        assert!(sensitive_archive(tar), "still a secret file in the archive");
+        assert!(backup_archive(tar, &cron) && backup_archive(tar, &ssh), "/var/backups is a backup folder");
+        assert!(backup_archive("tar czf /srv/backup/etc-2026.tgz /etc/passwd /etc/shadow", &cron));
+        assert!(!backup_archive("tar czf /srv/backup/etc-2026.tgz /etc/passwd /etc/shadow", &ssh), "backup-like folder only from cron");
+        for c in ["tar czf /tmp/a.tgz /etc/passwd /etc/shadow", "tar -czf /var/www/html/backup/x.tgz /etc/shadow", "zip /tmp/x.zip /var/log/wtmp /var/log/btmp",
+            "tar -czf /home/anna/backup/k.tgz /root/.ssh/id_rsa", "tar -cf /var/backups/../../tmp/x.tar /etc/shadow", "tar -czf $OUT/backup.tgz /etc/shadow",
+            "zip -r /srv/site/public/backup/a.zip wp-config.php", "python3 -c import tarfile; tarfile.open('/var/backups/x.tgz','w:gz').add('/etc/shadow')"] {
+            assert!(!backup_archive(c, &cron), "{c}");
+        }
+        assert_eq!(archive_target("tar --file=/var/backups/a.tar /etc").as_deref(), Some("/var/backups/a.tar"));
+        assert_eq!(archive_target("tar -C / -czf /var/backups/b.tgz etc").as_deref(), Some("/var/backups/b.tgz"));
+        assert_eq!(archive_target("zip -r -q /var/backups/c.zip /etc").as_deref(), Some("/var/backups/c.zip"));
+        assert_eq!(archive_target("7z a -pX /var/backups/d.7z /etc").as_deref(), Some("/var/backups/d.7z"));
+        // adhoc_webserver: loopback only is not reachable from outside (trial phase: php8.3 -S 127.0.0.1:8100 …)
+        for c in ["php8.3 -S 127.0.0.1:8100 /srv/app/server.php", "php -S localhost:8000 -t public", "php -S [::1]:8080", "python3 -m http.server 8000 --bind 127.0.0.1",
+            "python3 -m http.server -b 127.0.0.1 9000", "busybox httpd -f -p 127.0.0.1:8080 -h /srv/x"] {
+            assert!(exfil(c).is_none(), "{c}");
+        }
+        for c in ["php -S 0.0.0.0:8080", "php8.3 -S 203.0.113.9:80", "python3 -m http.server 9090", "python3 -m http.server --bind 0.0.0.0 80",
+            "python3 -m http.server -b 127.0.0.1 -b 0.0.0.0", "busybox httpd -f -p 8080", "php -S 127.0.0.1.evil.example:80"] {
+            assert_eq!(exfil(c).map(|x| x.0), Some("adhoc_webserver"), "{c}");
+        }
+        // defense_impairment: reload/reopen signals of logrotate (rsyslog-rotate) are no stop – variants of the same call
+        for c in ["systemctl kill -s HUP rsyslog.service", "/usr/bin/systemctl kill -s HUP --kill-whom=main rsyslog.service", "systemctl kill --kill-who=main -s HUP rsyslog.service",
+            "systemctl kill -sHUP rsyslog", "systemctl kill --signal=SIGHUP rsyslog.service", "sh -c systemctl kill -s HUP rsyslog.service", "/bin/sh /usr/lib/rsyslog/rsyslog-rotate"] {
+            assert!(impairment(c).is_none(), "{c}");
+        }
+        for c in ["systemctl kill rsyslog.service", "systemctl kill -s KILL rsyslog.service", "systemctl stop rsyslog", "systemctl kill -s TERM auditd"] {
+            assert!(impairment(c).is_some(), "{c}");
+        }
     }
 
     #[test]

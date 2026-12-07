@@ -266,6 +266,23 @@ fn fuse_portal(chain: &[String], exe: &str, gone: bool) -> bool {
         && std::fs::metadata(exe).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
+/// 0.9.13: fusermount/fusermount3 – the FUSE mount helper is a regular SUID program (desktop portals, AppImages,
+/// sshfs/rclone mounts of a user run it). Live: 113 hits `fusermount3 ← xdg-document-po ← systemd`, uid 1000 → root, where
+/// the program path did not prove the SUID helper (process gone without a recorded path, the portal's image recorded
+/// before the exec, or the helper replaced by an update). Counts like `suid_root` when the process is named like the
+/// helper, its recorded program (if any) is the helper or the portal in a system folder, and a root-owned SUID helper
+/// is installed in a system folder (`installed` = `suid_root`). A program of that name elsewhere (/tmp …) still counts.
+fn fuse_helper(comm: &str, exe: &str, installed: impl Fn(&str) -> bool) -> bool {
+    let helper = |n: &str| n == "fusermount" || n == "fusermount3";
+    let e = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+    if !helper(comm) {
+        return false;
+    }
+    const SYS: &[&str] = &["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/usr/libexec/", "/usr/lib/", "/usr/lib64/"];
+    let known = e.is_empty() || (SYS.iter().any(|d| e.starts_with(d)) && !e.contains("/../") && (helper(base(e)) || base(e) == "xdg-document-portal"));
+    known && ["/usr/bin/fusermount3", "/bin/fusermount3", "/usr/bin/fusermount", "/bin/fusermount"].iter().any(|h| installed(h))
+}
+
 /// D-Bus service activation seen without its parent (data check 01.12.2026: snapperd on openSUSE, parent dbus-daemon
 /// already gone → `dbus_activation` did not match): the launch helper runs as the D-Bus user and execs the service as
 /// root. Exempt if the previous user is the D-Bus system user and the program is a root-owned system program.
@@ -301,7 +318,7 @@ pub fn escalation(pid: u32, prev: (Option<u32>, Option<u32>), euid: u32) -> Opti
     }
     let prev_euid = prev.1;
     let p = proc::info(pid)?;
-    if suid_root(&p.exe) {
+    if suid_root(&p.exe) || fuse_helper(&p.comm, &p.exe, suid_root) {
         return None;
     }
     let anc = anchor(pid, p.gone);
@@ -486,7 +503,7 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
         if let Some(what) = behavior::wipe_or_encrypt(&p.cmdline) {
             return Some(det("web_user_tamper", "high", format!("Web server account wipes or encrypts files: {}", p.comm),
                 format!("{}\nUser: {acc}\n{what} – web applications do not use these tools; typical of covering tracks or encrypting data by hand", p.cmdline),
-                &p, chain, format!("{acc}|{what}")));
+                &p, chain, web_user_key(acc, what, &p.comm)));
         }
     }
     // 3) Program from /tmp, hidden or deleted; known miners
@@ -522,7 +539,7 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
             if let Some(v) = verb.filter(|v| behavior::strong_recon(v)).filter(|_| !behavior::routine_recon(&chain)) {
                 return Some(det("web_user_recon", "high", format!("Web server account runs a discovery command: {v}"),
                     format!("{}\nUser: {acc} (web server account, started outside the web server)\nWeb applications do not look up users, addresses or routes with such commands – typical of an intruder with a shell as the web user", p.cmdline),
-                    &p, chain, format!("{acc}|{v}")));
+                    &p, chain, web_user_key(acc, &v, &p.comm)));
             }
         }
     }
@@ -616,7 +633,7 @@ Program: {}
     if let Some(what) = b::history_tamper(c) {
         return Some(d("history_tampered", sev("medium"), format!("Command history cleared or switched off: {}", short(80)), what, what.to_string()));
     }
-    if b::security_discovery(c) {
+    if b::security_discovery_in(c, chain, web) {
         return Some(d("security_discovery", sev("medium"), "Search for installed security software".into(), "Attackers check which protection runs before they act", short(80)));
     }
     if let Some((rule, s, what)) = b::exfil(c) {
@@ -635,7 +652,8 @@ Program: {}
         return Some(d("download_exec", sev("high"), format!("Script downloads and runs code: {}", p.comm),
             "A script interpreter fetches something from the network and executes it in the same command – typical of droppers", short(80)));
     }
-    if b::sensitive_archive(c) {
+    // 0.9.13: backup jobs (archive into a backup folder, see behavior::backup_archive) – never in web context
+    if b::sensitive_archive(c) && (web || !b::backup_archive(c, chain)) {
         return Some(d("sensitive_archive", sev("high"), format!("Secret files packed into an archive: {}", p.comm),
             "User database, keys, shell history or app passwords are packed – typical preparation for taking data away", short(80)));
     }
@@ -874,6 +892,38 @@ fn push(out: &mut Vec<Detection>, seen: &mut HashSet<String>, d: Detection) {
     }
 }
 
+/// Key of the single web-account reports (web_user_recon/-tamper): account, what was done and the program (0.9.13) –
+/// a second program doing the same within the 10-minute dedupe window is reported as well (purple run 07.12.2026:
+/// `grep … /etc/passwd` 129 s after `cat /etc/passwd` was swallowed); the same program again stays one report
+fn web_user_key(acc: &str, what: &str, comm: &str) -> String {
+    format!("{acc}|{what}|{comm}")
+}
+
+/// The same detection (rule + key) at most every 10 min; bounded so that endless new keys cannot grow it forever
+#[derive(Default)]
+struct Dedupe {
+    recent: HashMap<String, Instant>,
+}
+
+impl Dedupe {
+    const WINDOW: Duration = Duration::from_secs(600);
+
+    fn admit(&mut self, d: &Detection, now: Instant) -> bool {
+        let k = format!("{}|{}", d.rule, d.key);
+        if self.recent.len() > 5_000 {
+            self.recent.retain(|_, t| now.duration_since(*t) < Self::WINDOW);
+            if self.recent.len() > 5_000 {
+                self.recent.clear();
+            }
+        }
+        if self.recent.get(&k).map(|t| now.duration_since(*t) > Self::WINDOW).unwrap_or(true) {
+            self.recent.insert(k, now);
+            return true;
+        }
+        false
+    }
+}
+
 /// Process starts not evaluated because the detection thread was behind (queue full; kept in the process memory module
 /// since 0.9.12 so the heartbeat can send it)
 pub use tyrosd_core::proctable::EXEC_QUEUE_FULL;
@@ -895,18 +945,9 @@ pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + '
             .name("detect-exec".into())
             .spawn(move || {
                 // the same detection at most every 10 min (shared by process starts and user changes)
-                let mut recent: HashMap<String, Instant> = HashMap::new();
+                let mut recent = Dedupe::default();
                 let mut once = |d: Detection| {
-                    let k = format!("{}|{}", d.rule, d.key);
-                    // bounded: an attacker starting endless new programs with random names must not grow it forever
-                    if recent.len() > 5_000 {
-                        recent.retain(|_, t| t.elapsed() < Duration::from_secs(600));
-                        if recent.len() > 5_000 {
-                            recent.clear();
-                        }
-                    }
-                    if recent.get(&k).map(|t| t.elapsed() > Duration::from_secs(600)).unwrap_or(true) {
-                        recent.insert(k, Instant::now());
+                    if recent.admit(&d, Instant::now()) {
                         emit(d);
                     }
                 };
@@ -1037,6 +1078,25 @@ mod dbus_tests {
     }
 
     #[test]
+    fn fusermount_counts_as_suid_helper() {
+        let yes = |_: &str| true;
+        let no = |_: &str| false;
+        // live 07.12.2026: fusermount3 ← xdg-document-po ← systemd
+        assert!(super::fuse_helper("fusermount3", "/usr/bin/fusermount3", yes));
+        assert!(super::fuse_helper("fusermount3", "", yes), "gone, no recorded program");
+        assert!(super::fuse_helper("fusermount", "/bin/fusermount (deleted)", yes), "replaced by an update");
+        assert!(super::fuse_helper("fusermount3", "/usr/libexec/xdg-document-portal", yes), "portal image recorded before the exec");
+        // still an escalation: the name alone, a program elsewhere, no SUID helper installed, other names
+        assert!(!super::fuse_helper("fusermount3", "/tmp/fusermount3", yes));
+        assert!(!super::fuse_helper("fusermount3", "/home/a/.local/bin/fusermount3", yes));
+        assert!(!super::fuse_helper("fusermount3", "/usr/bin/../../tmp/x", yes));
+        assert!(!super::fuse_helper("fusermount3", "/usr/bin/bash", yes));
+        assert!(!super::fuse_helper("fusermount3", "/usr/bin/fusermount3", no));
+        assert!(!super::fuse_helper("bash", "/usr/bin/fusermount3", yes));
+        assert!(!super::fuse_helper("exploit", "", yes));
+    }
+
+    #[test]
     fn fuse_portal_only_narrow() {
         let c = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let chain = c(&["xdg-document-po", "xdg-document-po", "systemd"]);
@@ -1088,6 +1148,26 @@ mod tests {
         assert!(is_web("php8.2"));
         assert!(is_web("apache2"));
         assert!(!is_web("sshd"));
+    }
+
+    /// 0.9.13 (purple run 07.12.2026, art-T1087.001-3): a second program with the same discovery verb is reported, the
+    /// same program again stays one report per 10 minutes
+    #[test]
+    fn dedupe_includes_the_program_for_web_user_reports() {
+        let mut d = Dedupe::default();
+        let t = Instant::now();
+        let det = |rule: &str, key: String| Detection { rule: rule.into(), key, ..Default::default() };
+        assert!(d.admit(&det("web_user_recon", web_user_key("www-data", "read:/etc/passwd", "cat")), t));
+        assert!(d.admit(&det("web_user_recon", web_user_key("www-data", "read:/etc/passwd", "grep")), t + Duration::from_secs(129)), "other program");
+        assert!(!d.admit(&det("web_user_recon", web_user_key("www-data", "read:/etc/passwd", "cat")), t + Duration::from_secs(200)), "same program");
+        assert!(!d.admit(&det("web_user_recon", web_user_key("www-data", "read:/etc/passwd", "grep")), t + Duration::from_secs(300)));
+        assert!(d.admit(&det("web_user_recon", web_user_key("www-data", "read:/etc/passwd", "cat")), t + Duration::from_secs(601)), "after 10 min");
+        assert!(d.admit(&det("web_user_tamper", web_user_key("www-data", "files securely deleted (shred/srm/wipe)", "shred")), t));
+        assert!(d.admit(&det("web_user_tamper", web_user_key("www-data", "files securely deleted (shred/srm/wipe)", "srm")), t));
+        // other rules keep their keys: same key → one report
+        assert!(d.admit(&det("security_discovery", "ps aux | grep wazuh".into()), t));
+        assert!(!d.admit(&det("security_discovery", "ps aux | grep wazuh".into()), t + Duration::from_secs(10)));
+        assert_ne!(web_user_key("www-data", "id", "id"), web_user_key("www-data", "id", "busybox"));
     }
 
     #[test]

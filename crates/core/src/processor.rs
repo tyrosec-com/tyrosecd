@@ -486,6 +486,10 @@ impl Processor {
                 }
             }
         }
+        // 0.9.13: the agent's own self-update seen without a process (inotify, scan after the restart)
+        if inp.proc.is_none() {
+            inp.proc = procinfo::own_update_writer(&inp.path);
+        }
         if inp.op == Op::Exec {
             return self.exec(inp);
         }
