@@ -51,6 +51,39 @@ pub struct Inventory {
     pub beacons: Option<tyrosd_detect::beacon::BeaconHour>,
     /// Detected web applications (since 0.5.10): CMS, shops, frameworks with version, media/cache folders and plugins
     pub apps: Vec<app::App>,
+    /// Web servers seen and access logs read (since 0.9.14) – a running web server without any access log read means
+    /// web attacks go unseen; the control center shows a hint with the local fix (`tyrosecd weblog add`)
+    pub web: WebInfo,
+}
+
+#[derive(Serialize, Debug, Default, Clone, PartialEq)]
+pub struct WebInfo {
+    pub servers: Vec<WebServer>,
+    /// access logs read (standard locations, found at running servers, added by hand)
+    pub logs: usize,
+    /// logs added by hand with `tyrosecd weblog add`
+    pub manual: usize,
+}
+
+#[derive(Serialize, Debug, Default, Clone, PartialEq)]
+pub struct WebServer {
+    /// apache | nginx | lighttpd | caddy | litespeed | h2o
+    pub name: String,
+    pub exe: String,
+    /// access logs of this server that are read
+    pub logs: usize,
+    /// (some) access logs go to a program or syslog instead of a file
+    pub piped: bool,
+}
+
+/// What the access-log analysis reads (from the running agent, otherwise a fresh look)
+pub fn web() -> WebInfo {
+    let s = tyrosd_source_weblog::web_status();
+    WebInfo {
+        servers: s.servers.into_iter().map(|x| WebServer { name: x.name, exe: x.exe, logs: x.logs, piped: x.piped }).collect(),
+        logs: s.logs,
+        manual: s.manual,
+    }
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -451,6 +484,7 @@ pub fn collect_in(webroots: Vec<String>) -> Inventory {
         mysql_conf: dbconf::mysql(),
         beacons: tyrosd_detect::beacon::last_hour(),
         apps,
+        web: web(),
     }
 }
 
@@ -506,6 +540,11 @@ pub fn fingerprint(inv: &Inventory) -> String {
         s.push_str(&format!("
 app:{}:{}:{}:{}", a.kind, a.root, a.version, a.plugins.iter().map(|p| format!("{}={}", p.name, p.version)).collect::<Vec<_>>().join(",")));
     }
+    // web servers and whether access logs are read (a change in the number of logs alone does not resend)
+    for w in &inv.web.servers {
+        s.push_str(&format!("\nweb:{}:{}:{}:{}", w.name, w.exe, w.logs > 0, w.piped));
+    }
+    s.push_str(&format!("\nweblogs:{}", inv.web.logs > 0));
     // Egress: only process + destination port (destination IPs and counts change constantly)
     let mut eg: Vec<String> = inv.egress.iter().map(|e| format!("{}:{}", e.process, e.port)).collect();
     eg.sort();
@@ -533,6 +572,27 @@ mod tests {
         assert_eq!(app_name("java", "/usr/bin/java", "java -Dsolr.solr.home=/var/solr"), Some("Solr"));
         assert_eq!(app_name("mariadbd", "/usr/sbin/mariadbd", ""), Some("MariaDB"));
         assert_eq!(app_name("foo", "/opt/foo/bin/foo", ""), None);
+    }
+
+    /// 0.9.14: the inventory carries the web servers and the number of access logs read; the inventory goes out again
+    /// when a server appears or its logs start or stop being read (not on every change of the count)
+    #[test]
+    fn web_field_and_fingerprint() {
+        let mut inv = Inventory::default();
+        let fp0 = fingerprint(&inv);
+        inv.web = WebInfo { servers: vec![WebServer { name: "apache".into(), exe: "/opt/apache/bin/httpd".into(), logs: 0, piped: false }], logs: 0, manual: 0 };
+        let fp1 = fingerprint(&inv);
+        assert_ne!(fp0, fp1);
+        let js = serde_json::to_value(&inv).unwrap();
+        assert_eq!(js["web"]["servers"][0]["exe"], "/opt/apache/bin/httpd");
+        assert_eq!((js["web"]["logs"].as_u64(), js["web"]["servers"][0]["piped"].as_bool()), (Some(0), Some(false)));
+        inv.web.logs = 1;
+        inv.web.servers[0].logs = 1;
+        let fp2 = fingerprint(&inv);
+        assert_ne!(fp1, fp2);
+        inv.web.logs = 7;
+        inv.web.servers[0].logs = 3;
+        assert_eq!(fp2, fingerprint(&inv));
     }
 
     #[test]

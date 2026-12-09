@@ -216,6 +216,13 @@ enum Cmd {
     },
     /// Overview of every command an admin types on the server, each with how to undo it
     Commands,
+    /// Access logs for web attack detection: list (what is read, web servers seen) | add PATH… | remove PATH…
+    Weblog {
+        #[command(subcommand)]
+        action: WeblogCmd,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: String,
+    },
     /// SSH approval by phone: enable | disable | status | allow-user/remove-user <name> | allow-net/remove-net <net>
     SshApproval {
         action: String,
@@ -258,6 +265,16 @@ enum ActionsCmd {
     Status,
     /// rewrite the systemd drop-in (write permission for the webroots), e.g. after new webroots or updates
     Refresh,
+}
+
+#[derive(Subcommand)]
+enum WeblogCmd {
+    /// show the access logs the agent reads and the web servers it sees
+    List,
+    /// read an access log the agent does not find by itself (e.g. a web server built into its own folder)
+    Add { paths: Vec<String> },
+    /// stop reading a log added with `add`
+    Remove { paths: Vec<String> },
 }
 
 #[derive(Subcommand)]
@@ -460,6 +477,13 @@ fn main() -> Result<()> {
             for p in inv.processes.iter().take(40) {
                 println!("  {:<26} {:>3}× {:>6} MB  {:<20} {}", p.app, p.count, p.rss_mb, p.users.join(","), p.exe);
             }
+            let w = &inv.web;
+            println!(
+                "\nWeb servers: {} · access logs read: {}{}",
+                if w.servers.is_empty() { "none seen".to_string() } else { w.servers.iter().map(|s| format!("{} ({} logs)", s.exe, s.logs)).collect::<Vec<_>>().join(", ") },
+                w.logs,
+                if w.logs == 0 && !w.servers.is_empty() { " – web attacks are not detected; see tyrosecd weblog list" } else { "" }
+            );
             println!("\nRunning services: {}", inv.services.iter().map(|s| s.unit.trim_end_matches(".service")).collect::<Vec<_>>().join(", "));
             let sw = &inv.software;
             let mut by: std::collections::BTreeMap<&str, usize> = Default::default();
@@ -497,6 +521,7 @@ fn main() -> Result<()> {
             print!("{}", commands::OVERVIEW);
             Ok(())
         }
+        Cmd::Weblog { action, config } => weblog_cli(action, &config),
         Cmd::SshApproval { action, value, config } => {
             let dd = AgentConfig::load(&config).map(|c| c.data_dir).unwrap_or_else(|_| "/var/lib/tyrosecd".into());
             sshapproval::cli(&dd, &action, value.as_deref())
@@ -619,6 +644,70 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// At most this many access logs can be added by hand
+const MAX_MANUAL_LOGS: usize = 50;
+
+/// `tyrosecd weblog …` (0.9.14): access logs added by hand are stored in the agent configuration (root only, like
+/// `actions enable`); the running agent reads the list again every 30 s – no restart needed
+fn weblog_cli(action: WeblogCmd, config: &str) -> Result<()> {
+    let mut cfg = AgentConfig::load(config)?;
+    match action {
+        WeblogCmd::Add { paths } => {
+            if paths.is_empty() {
+                bail!("give the path of the access log, e.g. tyrosecd weblog add /opt/apache/logs/access_log");
+            }
+            for p in &paths {
+                let p = p.trim_end_matches('/');
+                let (parsed, seen) = tyrosd_source_weblog::probe_log(p).map_err(|e| anyhow::anyhow!("{p}: {e}"))?;
+                if seen == 0 {
+                    log(format!("{p}: empty so far – it is read from now on"));
+                } else if parsed == 0 {
+                    log(format!("Note: none of the last {seen} lines of {p} is in combined or common log format – the agent only understands these formats (with or without a leading vhost:port)"));
+                } else {
+                    log(format!("{p}: {parsed} of the last {seen} lines readable"));
+                }
+                if !cfg.weblogs.iter().any(|x| x == p) {
+                    if cfg.weblogs.len() >= MAX_MANUAL_LOGS {
+                        bail!("at most {MAX_MANUAL_LOGS} access logs can be added by hand");
+                    }
+                    cfg.weblogs.push(p.to_string());
+                }
+            }
+            cfg.save(config)?;
+            log("Saved – the running agent reads the log(s) within 30 seconds (no restart needed). Undo: tyrosecd weblog remove PATH");
+        }
+        WeblogCmd::Remove { paths } => {
+            let before = cfg.weblogs.len();
+            cfg.weblogs.retain(|x| !paths.iter().any(|p| p.trim_end_matches('/') == x));
+            if cfg.weblogs.len() == before {
+                log("None of these paths was added by hand (logs found automatically cannot be removed here)");
+            } else {
+                cfg.save(config)?;
+                log(format!("{} log(s) removed – the agent stops reading them within 30 seconds", before - cfg.weblogs.len()));
+            }
+        }
+        WeblogCmd::List => {}
+    }
+    let found = tyrosd_source_weblog::servers::scan("/proc");
+    let (logs, servers) = tyrosd_source_weblog::discover_all(&cfg.weblogs, &found);
+    println!("Added by hand ({}):", cfg.weblogs.len());
+    for p in &cfg.weblogs {
+        println!("  {p}{}", if logs.contains(p) { "" } else { "  (does not exist or not readable – read as soon as it exists)" });
+    }
+    println!("Web servers seen ({}):", servers.len());
+    for s in &servers {
+        println!("  {} {} – {} access log(s){}", s.name, s.exe, s.logs.len(), if s.piped { ", some logs go to a program or syslog (not readable as a file)" } else { "" });
+    }
+    println!("Access logs read ({}):", logs.len());
+    for p in &logs {
+        println!("  {p}");
+    }
+    if logs.is_empty() && !servers.is_empty() {
+        println!("\nNo access log found – web attacks are not detected on this server. Add the log file of the web server:\n  sudo /usr/local/bin/tyrosecd weblog add /path/to/access_log");
+    }
+    Ok(())
 }
 
 /// Remembers newly created PHP files in web directories (not during deploys/package updates).
@@ -1437,6 +1526,7 @@ fn run_agent(config: &str) -> Result<()> {
     {
         let (sp, st, recent) = (spool.clone(), stop.clone(), recent_php.clone());
         let rp = recent_path.clone();
+        let (weblog_config, weblog_initial) = (config.to_string(), cfg.weblogs.clone());
         std::thread::Builder::new().name("weblog".into()).spawn(move || {
             let saver = {
                 let (recent, st) = (recent.clone(), st.clone());
@@ -1452,7 +1542,18 @@ fn run_agent(config: &str) -> Result<()> {
                     recent.save(&rp);
                 })
             };
-            tyrosd_source_weblog::run(st, recent, move |o| {
+            // logs added by hand (`tyrosecd weblog add`): read from the configuration; on a read error the last list stays
+            let manual = {
+                let (path, last) = (weblog_config.clone(), std::sync::Mutex::new(weblog_initial));
+                move || {
+                    let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(c) = AgentConfig::load(&path) {
+                        *l = c.weblogs;
+                    }
+                    l.clone()
+                }
+            };
+            tyrosd_source_weblog::run(st, recent, manual, move |o| {
                 let body = match o {
                     tyrosd_source_weblog::Out::Detect(d) => pb::envelope::Body::Detection(d),
                     tyrosd_source_weblog::Out::Login(l) => pb::envelope::Body::Login(l),

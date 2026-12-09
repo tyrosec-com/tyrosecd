@@ -91,20 +91,20 @@ fn main() {
         }
     }
     println!("lines: {lines}, unparsed: {unparsed}");
-    println!("\n[attack:*] per kind (0.9.13, 0.9.12 in brackets):");
+    println!("\n[attack:*] per kind (current, 0.9.12 in brackets):");
     let kinds: std::collections::BTreeSet<&String> = now.keys().chain(before.keys()).collect();
     for k in kinds {
         let n = now.get(k).map(|b| b.n).unwrap_or(0);
         println!("  {k:<10} {n:>8}  ({})", before.get(k).copied().unwrap_or(0));
     }
-    println!("\nsamples per kind (0.9.13):");
+    println!("\nsamples per kind (current):");
     for (k, b) in &now {
         println!("  [{k}]");
         for s in &b.samples {
             println!("    {s}");
         }
     }
-    println!("\ndifferences 0.9.12 → 0.9.13 (\"-\" = no hit):");
+    println!("\ndifferences 0.9.12 → current (\"-\" = no hit):");
     if diff.is_empty() {
         println!("  none");
     }

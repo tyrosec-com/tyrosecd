@@ -70,6 +70,10 @@ pub struct AgentConfig {
     /// systemd drop-in (`ReadWritePaths=`). Can only be changed locally via `tyrosecd actions enable --path …`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub action_paths: Vec<String>,
+    /// additional access logs the agent reads (web servers whose logs it does not find by itself) – changed only
+    /// locally via `tyrosecd weblog add|remove` (0.9.14); read again by the running agent every 30 s
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weblogs: Vec<String>,
 }
 
 fn default_update_sources() -> Vec<String> {
@@ -184,5 +188,17 @@ mod server_tests {
             assert!(!legacy_server(s), "{s}");
         }
         assert!(!legacy_server(SERVER_DEFAULT));
+    }
+
+    /// 0.9.14: configurations without `weblogs` keep loading; the list survives saving, an empty list is not written
+    #[test]
+    fn weblogs_default_and_round_trip() {
+        let mut c: AgentConfig = toml::from_str("server = \"https://ingest.example.org\"\nactions = [\"block_ip\"]\n").unwrap();
+        assert!(c.weblogs.is_empty());
+        assert!(!toml::to_string_pretty(&c).unwrap().contains("weblogs"));
+        c.weblogs = vec!["/opt/web/logs/access_log".into()];
+        let back: AgentConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(back.weblogs, vec!["/opt/web/logs/access_log".to_string()]);
+        assert_eq!(back.actions, vec!["block_ip".to_string()]);
     }
 }

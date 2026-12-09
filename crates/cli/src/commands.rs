@@ -16,6 +16,11 @@ DIAGNOSTICS (read only)
   tyrosecd ssh-approval status               SSH approval, confirmed phones, exceptions
   tyrosecd devices list                      phones confirmed here / registered in the app
   tyrosecd safe-mode status                  is safe mode on?
+  tyrosecd weblog list                       access logs read for web attack detection, web servers seen
+
+ACCESS LOGS – only needed when the agent does not find a web server's log by itself
+  tyrosecd weblog add PATH…                  also read this access log (combined/common format)
+    undo: tyrosecd weblog remove PATH
 
 DEPLOY WINDOW (changes are marked as deploy, no alerts for them)
   tyrosecd deploy start [--minutes N] [--path P]     undo: tyrosecd deploy end

@@ -3,6 +3,33 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.14
+- The iptables fallback keeps up to 500 IP blocks instead of 200 (nftables stays at 5000), so preventive blocklist
+  blocks no longer fill the list and crowd out blocks of real attackers.
+- Access logs of web servers outside the standard paths are found. A web server built into its own folder (e.g.
+  `<prefix>/bin/httpd` with `<prefix>/conf/httpd.conf` and `<prefix>/logs/`, nginx under `/opt`) used to log to files
+  the agent never read, so web attacks on it went unseen without any notice. The agent now looks at running web server
+  processes (httpd/apache2, nginx/openresty, lighttpd, caddy, LiteSpeed, h2o): the access logs they hold open (regular
+  files only; no deleted files, pipes or sockets; also the dated files of `rotatelogs`/`cronolog`) and their
+  configuration (`-f`/`-d`, `-c`/`-p` from the command line, otherwise derived from the program path; `Include`,
+  `CustomLog`, `access_log`, `DocumentRoot`/`root`, `ServerName`/`server_name`), so webroots and domains of such servers
+  appear in the inventory as for standard installations. Only server main processes started by root count (a process
+  any user starts under a server name cannot feed forged log lines); busybox httpd is ignored. The server program is
+  never executed. Bounded: at most 16
+  servers with 2 workers each, 200 configuration files and 200 logs in total; looked at every 5 minutes, earlier (at
+  most every 30 s) when a log disappears.
+- New command `tyrosecd weblog add PATH…` / `remove PATH…` / `list` for access logs the agent cannot find by itself
+  (stored in the agent configuration as `weblogs`, same safe-open rules as every log, read by the running agent within
+  30 seconds). `list` shows the logs read and the web servers seen.
+- The inventory reports the web servers seen and the number of access logs read (`web`); the control center shows a
+  hint when a web server runs but no access log is read.
+- New narrow SQL injection patterns in the path and in query values: column counting `ORDER BY 3-- -` and boolean
+  probing `1 AND 1=1--`, both only with an SQL comment (`--`, `#`, `/*`) right after the number; blanks also as `+` or
+  `/**/`. A bare `--` never counts. Every 0.9.12/0.9.13 pattern is unchanged.
+- No privilege escalation report for the desktop file portal's FUSE helper when the helper had already ended and
+  neither its name nor its program was recorded: only when its direct parent is `xdg-document-portal` (root-owned
+  program in a system folder) and a root-owned SUID `fusermount`/`fusermount3` is installed.
+
 ## 0.9.13
 Detection release: better web-attack patterns from the access log, fewer false alarms from rules that are still in
 trial mode, and no detection that 0.9.12 had is lost (every 0.9.12 web pattern still runs as a lower bound).

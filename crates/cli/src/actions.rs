@@ -37,9 +37,10 @@ const QUARANTINE_TOTAL: u64 = 500 << 20;
 const QUARANTINE_KEEP_S: i64 = 30 * 86400;
 const QUARANTINE_MIN_FREE_PCT: u64 = 5;
 /// most IP blocks the agent keeps (0.9.12): nft sets stay small and fast; the iptables fallback is one rule per address
-/// and gets slow far earlier
+/// and gets slow far earlier (0.9.14: 500 instead of 200 – 200 filled up with preventive list blocks on real servers,
+/// 500 linear rules are still cheap)
 pub const MAX_BLOCKS_NFT: usize = 5000;
-pub const MAX_BLOCKS_IPTABLES: usize = 200;
+pub const MAX_BLOCKS_IPTABLES: usize = 500;
 
 /// Folders (including their contents) in which nothing is restored or moved into quarantine.
 /// Additionally all locations from which root executes files or reads commands as
@@ -1302,7 +1303,7 @@ mod tests {
         assert!(block_room(&list, "203.0.113.3", now, 5).is_ok(), "renewing an existing block is allowed");
         assert!(block_room(&list, "198.51.100.1", now + 120, 5).is_ok(), "expired blocks do not count");
         assert_eq!(MAX_BLOCKS_NFT, 5000);
-        assert_eq!(MAX_BLOCKS_IPTABLES, 200);
+        assert_eq!(MAX_BLOCKS_IPTABLES, 500);
         // one block: one transaction that also renews the duration
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
         assert_eq!(

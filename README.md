@@ -56,7 +56,8 @@ can be undone. `sudo tyrosecd commands` prints this overview on the server.
 |---|---|---|
 | Setup | `tyrosecd enroll --token-file FILE` | `install.sh --uninstall [--purge]` |
 | Update | `tyrosecd update [--check]` | – (a failed update rolls back by itself) |
-| Diagnostics (read only) | `tyrosecd check`, `inventory`, `probe`, `actions status`, `ssh-approval status`, `devices list`, `safe-mode status` | – |
+| Diagnostics (read only) | `tyrosecd check`, `inventory`, `probe`, `actions status`, `ssh-approval status`, `devices list`, `safe-mode status`, `weblog list` | – |
+| Extra access log (web server the agent does not find by itself) | `tyrosecd weblog add PATH` | `tyrosecd weblog remove PATH` |
 | Deploy window | `tyrosecd deploy start [--minutes N] [--path P]` | `tyrosecd deploy end` (or after N minutes, default 30) |
 | Actions: restore, quarantine, IP blocks, decoys | `tyrosecd actions enable` | `tyrosecd actions disable KIND` (without KIND: all) |
 | Actions: hardening | `tyrosecd actions enable harden` | `tyrosecd actions disable harden` |

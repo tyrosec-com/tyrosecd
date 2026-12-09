@@ -283,6 +283,45 @@ fn fuse_helper(comm: &str, exe: &str, installed: impl Fn(&str) -> bool) -> bool 
     known && ["/usr/bin/fusermount3", "/bin/fusermount3", "/usr/bin/fusermount", "/bin/fusermount"].iter().any(|h| installed(h))
 }
 
+/// Root-owned program that nobody else can write to
+fn system_program(exe: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(exe).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+/// 0.9.14: the desktop file portal's FUSE helper seen even later than in `fuse_portal`/`fuse_helper` – the short-lived
+/// child had already ended and the process memory holds neither its name nor its program (fork seen, exec not).
+/// Exempt only when its direct parent is xdg-document-portal as a root-owned program in a system folder (`sys_prog`),
+/// started by the user's systemd or D-Bus (`grand`) without a preloaded library (`parent_env`: the parent's
+/// /proc/<pid>/environ, None = unreadable → no exception), and a root-owned SUID FUSE helper is installed
+/// (`installed`). Review 0.9.14: a user could run the real portal program with LD_PRELOAD and fork a child that drops
+/// its name (prctl) before a kernel exploit – such a parent, a name of digits or any other parent keep the normal check.
+fn unnamed_portal_child(
+    p: &proc::Info,
+    parent: Option<&proc::Info>,
+    grand: Option<&proc::Info>,
+    parent_env: Option<&[u8]>,
+    installed: impl Fn(&str) -> bool,
+    sys_prog: impl Fn(&str) -> bool,
+) -> bool {
+    let (Some(pp), Some(gp), Some(env)) = (parent, grand, parent_env) else { return false };
+    let preload = env.split(|b| *b == 0).any(|v| v.starts_with(b"LD_PRELOAD=") || v.starts_with(b"LD_LIBRARY_PATH=") || v.starts_with(b"LD_AUDIT="));
+    let launcher = gp.comm == "systemd" || gp.comm.starts_with("dbus-");
+    let nameless = p.comm.trim().is_empty();
+    let pexe = pp.exe.as_str();
+    !preload
+        && launcher
+        && p.gone
+        && nameless
+        && p.exe.trim().is_empty()
+        && pp.comm == "xdg-document-po"
+        && base(pexe) == "xdg-document-portal"
+        && !pexe.contains("/../")
+        && ["/usr/libexec/", "/usr/lib/", "/usr/lib64/", "/usr/bin/", "/bin/"].iter().any(|d| pexe.starts_with(d))
+        && sys_prog(pexe)
+        && ["/usr/bin/fusermount3", "/bin/fusermount3", "/usr/bin/fusermount", "/bin/fusermount"].iter().any(|h| installed(h))
+}
+
 /// D-Bus service activation seen without its parent (data check 01.12.2026: snapperd on openSUSE, parent dbus-daemon
 /// already gone → `dbus_activation` did not match): the launch helper runs as the D-Bus user and execs the service as
 /// root. Exempt if the previous user is the D-Bus system user and the program is a root-owned system program.
@@ -329,6 +368,15 @@ pub fn escalation(pid: u32, prev: (Option<u32>, Option<u32>), euid: u32) -> Opti
     let was = prev_euid.unwrap_or_default();
     if dbus_activation(&chain, &p.exe) || fuse_portal(&chain, &p.exe, p.gone) || from_messagebus(was, &p.exe) || sudo_pipeline(&p) {
         return None;
+    }
+    if p.gone && p.exe.is_empty() && p.ppid > 1 {
+        let parent = proc::info(p.ppid);
+        let grand = parent.as_ref().filter(|pp| pp.ppid > 0).and_then(|pp| proc::info(pp.ppid));
+        // environ only of the live parent (an ended parent gives no environment → no exception)
+        let env = parent.as_ref().filter(|pp| !pp.gone).and_then(|_| std::fs::read(format!("/proc/{}/environ", p.ppid)).ok());
+        if unnamed_portal_child(&p, parent.as_ref(), grand.as_ref(), env.as_deref(), suid_root, system_program) {
+            return None;
+        }
     }
     let web = chain.iter().skip(1).any(|c| is_web(c));
     let odd = odd_exe(&p.exe, (!p.gone).then_some(pid as i32));
@@ -1105,6 +1153,46 @@ mod dbus_tests {
         assert!(!super::fuse_portal(&chain, "/tmp/xdg-document-portal", true), "not a system folder");
         assert!(!super::fuse_portal(&c(&["xdg-document-po", "bash"]), "/usr/libexec/xdg-document-portal", true), "other parent");
         assert!(!super::fuse_portal(&chain, "/usr/libexec/xdg-document-portal", false), "still running → normal check");
+    }
+
+    /// 0.9.14: uid → root of an ended child of xdg-document-portal with neither name nor program recorded
+    #[test]
+    fn unnamed_portal_child_only_narrow() {
+        use super::proc::Info;
+        let i = |comm: &str, exe: &str, gone: bool| Info { pid: 4242, ppid: 4200, comm: comm.into(), exe: exe.into(), cmdline: String::new(), gone };
+        let portal = |comm: &str, exe: &str| Some(Info { pid: 4200, ppid: 1500, comm: comm.into(), exe: exe.into(), cmdline: String::new(), gone: false });
+        let gp = |comm: &str| Some(Info { pid: 1500, ppid: 1, comm: comm.into(), exe: String::new(), cmdline: String::new(), gone: false });
+        let (yes, no) = (|_: &str| true, |_: &str| false);
+        let ok = portal("xdg-document-po", "/usr/libexec/xdg-document-portal");
+        let sd = gp("systemd");
+        let env: &[u8] = b"HOME=/home/u\0XDG_RUNTIME_DIR=/run/user/1000\0PATH=/usr/bin\0";
+        let e = Some(env);
+        let f = |c: &Info, pp: Option<&Info>, g: Option<&Info>, en: Option<&[u8]>| super::unnamed_portal_child(c, pp, g, en, yes, yes);
+        // the real desktop case: fusermount3 child of xdg-document-portal (started by systemd --user), ended, nothing recorded
+        assert!(f(&i("", "", true), ok.as_ref(), sd.as_ref(), e));
+        assert!(f(&i(" ", "", true), ok.as_ref(), gp("dbus-daemon").as_ref(), e));
+        assert!(f(&i("", "", true), portal("xdg-document-po", "/usr/lib/xdg-desktop-portal/xdg-document-portal").as_ref(), gp("dbus-broker-lau").as_ref(), e));
+        // everything else stays an escalation
+        assert!(!f(&i("9", "", true), ok.as_ref(), sd.as_ref(), e), "a name of digits is a name");
+        assert!(!f(&i("", "", false), ok.as_ref(), sd.as_ref(), e), "still running");
+        assert!(!f(&i("bash", "", true), ok.as_ref(), sd.as_ref(), e), "has a name");
+        assert!(!f(&i("", "/tmp/x", true), ok.as_ref(), sd.as_ref(), e), "has a program");
+        assert!(!f(&i("", "", true), None, sd.as_ref(), e), "parent unknown");
+        assert!(!f(&i("", "", true), portal("bash", "/usr/bin/bash").as_ref(), sd.as_ref(), e), "other parent");
+        assert!(!f(&i("", "", true), portal("xdg-document-po", "/tmp/xdg-document-portal").as_ref(), sd.as_ref(), e), "parent not in a system folder");
+        assert!(!f(&i("", "", true), portal("xdg-document-po", "/usr/bin/../../tmp/xdg-document-portal").as_ref(), sd.as_ref(), e));
+        assert!(!f(&i("", "", true), portal("xdg-document-po", "/usr/libexec/other").as_ref(), sd.as_ref(), e), "other program");
+        assert!(!super::unnamed_portal_child(&i("", "", true), ok.as_ref(), sd.as_ref(), e, yes, no), "portal program writable by others");
+        assert!(!super::unnamed_portal_child(&i("", "", true), ok.as_ref(), sd.as_ref(), e, no, yes), "no SUID FUSE helper installed");
+        // review 0.9.14: portal started by the user with a preloaded library, or not by systemd/D-Bus
+        for bad in [&b"HOME=/h\0LD_PRELOAD=/tmp/x.so\0"[..], b"LD_LIBRARY_PATH=/tmp\0", b"A=1\0LD_AUDIT=/tmp/a.so\0"] {
+            assert!(!f(&i("", "", true), ok.as_ref(), sd.as_ref(), Some(bad)), "{}", String::from_utf8_lossy(bad));
+        }
+        assert!(!f(&i("", "", true), ok.as_ref(), sd.as_ref(), None), "environment unreadable");
+        for g in ["bash", "sh", "gdb", "python3", "xdg-document-po"] {
+            assert!(!f(&i("", "", true), ok.as_ref(), gp(g).as_ref(), e), "grandparent {g}");
+        }
+        assert!(!f(&i("", "", true), ok.as_ref(), None, e), "grandparent unknown");
     }
 }
 

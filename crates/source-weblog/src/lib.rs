@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 use tyrosd_proto::{Detection, LoginEvent};
 
+pub mod servers;
 pub mod share;
 
 fn now_s() -> i64 {
@@ -355,6 +356,9 @@ pub fn attack_pattern(r: &Req) -> Option<&'static str> {
     ua_tool().is_match(&r.ua).then_some("tool")
 }
 
+/// Blank between SQL words: white space, `+` (form encoding in a path) or an inline comment `/**/`
+const SQL_SEP: &str = r"(?:\s|\+|/\*[^*]{0,20}\*/)+";
+
 /// Command verbs after a shell operator (shared by the command patterns)
 const VERBS: &str = "id|uname|whoami|cat|ls|wget|curl|nc|ncat|bash|sh|python3?|perl|ping|nslookup|echo";
 
@@ -366,7 +370,9 @@ fn base_rules() -> &'static [(&'static str, Regex)] {
     static R: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     R.get_or_init(|| {
         compile(vec![
-            ("sqli", r"\bunion\b[\s(+/*]+(?:all[\s(+/*]+)?select\b|\binformation_schema\b|\b(?:sleep|benchmark|pg_sleep|extractvalue|updatexml)\s*\(|'\s*(?:or|and)\s+'?\w+'?\s*=\s*'?\w|\bwaitfor\s+delay\b|;\s*(?:drop|shutdown)\s".into()),
+            // 0.9.14: column counting `ORDER BY 3-- -` and boolean probing `1 AND 1=1--` only together with an SQL comment
+            // right after the number (a bare `--` occurs in ordinary data and never counts); blanks also as `+` or `/**/`
+            ("sqli", format!(r"\bunion\b[\s(+/*]+(?:all[\s(+/*]+)?select\b|\binformation_schema\b|\b(?:sleep|benchmark|pg_sleep|extractvalue|updatexml)\s*\(|'\s*(?:or|and)\s+'?\w+'?\s*=\s*'?\w|\bwaitfor\s+delay\b|;\s*(?:drop|shutdown)\s|\border{SQL_SEP}by{SQL_SEP}\d+(?:{SQL_SEP})?(?:--|#|/\*)|\b\d+{SQL_SEP}(?:and|or){SQL_SEP}\d+(?:{SQL_SEP})?=(?:{SQL_SEP})?\d+(?:{SQL_SEP})?(?:--|#|/\*)")),
             ("xss", r"<\s*/?\s*script|<[^>]*\bon[a-z]{3,}\s*=|javascript\s*:|document\s*\.\s*(?:cookie|domain|write)|\balert\s*\(|<\s*(?:iframe|object|embed)\b".into()),
             // "(^|[^.]).." : shortened links ".../" that crawlers request are not traversal (live logs 05.12.2026)
             ("traversal", r"(?:^|[^.])\.\.[/\\]|/etc/(?:passwd|shadow|group|hosts)\b|/proc/self/|\b(?:php|file|expect|phar|zip|data|glob)://|\\windows\\|boot\.ini".into()),
@@ -921,6 +927,9 @@ pub fn docroots() -> Vec<(String, String)> {
         let Ok(s) = std::fs::read_to_string(f) else { continue };
         out.extend(parse_sites(&s));
     }
+    // 0.9.14: web servers installed outside the standard paths (own build under /opt, /usr/local …): webroots and
+    // domains from the configuration of the running server
+    out.extend(servers::cached().sites);
     // Plesk: /var/www/vhosts/<domain>/httpdocs
     if let Ok(rd) = std::fs::read_dir("/var/www/vhosts") {
         for d in rd.flatten() {
@@ -1015,12 +1024,118 @@ pub fn discover() -> Vec<String> {
     out
 }
 
+/// At most this many access logs are read (manual, standard locations and running web servers together)
+pub const MAX_LOGS: usize = 200;
+
+/// Keep a log file once (the same file under two paths – symlinked panel folders, the path a server holds open – is
+/// read only once); returns the path kept for this file
+fn keep(p: &str, out: &mut Vec<String>, ids: &mut HashMap<(u64, u64), String>) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok().filter(|m| m.is_file())?;
+    let id = (m.dev(), m.ino());
+    if let Some(k) = ids.get(&id) {
+        return Some(k.clone());
+    }
+    if out.len() >= MAX_LOGS {
+        return None;
+    }
+    ids.insert(id, p.to_string());
+    out.push(p.to_string());
+    Some(p.to_string())
+}
+
+/// All access logs to read (0.9.14): logs added by the admin (`tyrosecd weblog add`) first, then the standard
+/// locations, then the access logs of running web servers (open files and configuration, `servers::scan`). Only
+/// existing regular files, each file once, at most `MAX_LOGS`. Returns the logs and the servers with their logs
+/// renamed to the path kept.
+pub fn discover_all(manual: &[String], found: &servers::Found) -> (Vec<String>, Vec<servers::Server>) {
+    discover_from(manual, &discover(), found)
+}
+
+fn discover_from(manual: &[String], standard: &[String], found: &servers::Found) -> (Vec<String>, Vec<servers::Server>) {
+    let (mut out, mut ids) = (Vec::new(), HashMap::new());
+    for p in manual.iter().chain(standard.iter()) {
+        keep(p, &mut out, &mut ids);
+    }
+    let mut srv = found.servers.clone();
+    for s in srv.iter_mut() {
+        let mut logs: Vec<String> = s.logs.iter().filter_map(|l| keep(l, &mut out, &mut ids)).collect();
+        logs.dedup();
+        s.logs = logs;
+    }
+    (out, srv)
+}
+
+/// What the agent reads (inventory `web`, 0.9.14): web servers seen, number of access logs read, manually added logs
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WebStatus {
+    pub servers: Vec<ServerStatus>,
+    /// access logs read (all sources)
+    pub logs: usize,
+    /// logs added with `tyrosecd weblog add` (also those that do not exist yet)
+    pub manual: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ServerStatus {
+    pub name: String,
+    pub exe: String,
+    /// access logs of this server that are read
+    pub logs: usize,
+    /// the server hands (some) access logs to a program or syslog
+    pub piped: bool,
+}
+
+static STATUS: Mutex<Option<WebStatus>> = Mutex::new(None);
+
+fn status_of(srv: &[servers::Server], read: impl Fn(&str) -> bool, logs: usize, manual: usize) -> WebStatus {
+    WebStatus {
+        servers: srv.iter().map(|s| ServerStatus { name: s.name.clone(), exe: s.exe.clone(), logs: s.logs.iter().filter(|l| read(l)).count(), piped: s.piped }).collect(),
+        logs,
+        manual,
+    }
+}
+
+/// Current state for the inventory: from the running log analysis, otherwise (`tyrosecd inventory` without the agent)
+/// what a discovery finds now
+pub fn web_status() -> WebStatus {
+    if let Some(s) = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return s;
+    }
+    let (logs, srv) = discover_all(&[], &servers::cached());
+    let ok: Vec<&String> = logs.iter().filter(|p| open_log(p).is_some()).collect();
+    status_of(&srv, |l| ok.iter().any(|p| *p == l), ok.len(), 0)
+}
+
+/// Check a log path given by the admin (`tyrosecd weblog add`): absolute, an existing regular file that opens under
+/// the same rules as every log (no FIFO/device, no symlink in a folder others can write). Returns how many of its
+/// last lines are in a format the agent reads (combined/common) and how many lines were looked at.
+pub fn probe_log(path: &str) -> Result<(usize, usize), String> {
+    if !path.starts_with('/') || path.chars().any(|c| c.is_control()) {
+        return Err("give the absolute path of the access log file".into());
+    }
+    if ["/proc/", "/sys/", "/dev/"].iter().any(|p| path.starts_with(p)) {
+        return Err("not a log file".into());
+    }
+    let mut f = open_log(path).ok_or("not an existing regular file that can be opened safely (FIFOs, devices and symlinks in folders writable by others are refused)")?;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    f.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    f.take(64 * 1024).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf);
+    // the last 20 complete lines (the first one read may be cut off)
+    let last: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).rev().take(20).collect();
+    Ok((last.iter().filter(|l| parse_line(l).is_some()).count(), last.len()))
+}
+
 /// A monitored log file (follows log rotation via inode change and truncation).
 struct Tail {
     path: String,
     file: std::fs::File,
     ino: u64,
     pending: Vec<u8>,
+    /// the path did not exist on the last read without new data – look for logs again
+    gone: bool,
 }
 
 /// Open a log file safely: regular files only (no FIFOs/devices – a FIFO would make the analysis hang), non-
@@ -1048,7 +1163,7 @@ impl Tail {
         let mut file = open_log(path)?;
         file.seek(SeekFrom::End(0)).ok()?;
         let ino = file.metadata().ok()?.ino();
-        Some(Tail { path: path.to_string(), file, ino, pending: Vec::new() })
+        Some(Tail { path: path.to_string(), file, ino, pending: Vec::new(), gone: false })
     }
 
     /// New complete lines (at most 4 MB per call, so that one file does not block everything)
@@ -1066,14 +1181,18 @@ impl Tail {
             }
         }
         if total == 0 {
-            if let Ok(m) = std::fs::metadata(&self.path) {
-                if m.ino() != self.ino || m.len() < self.file.stream_position().unwrap_or(0) {
-                    if let Some(nf) = open_log(&self.path) {
-                        self.file = nf; // rotated: new file from the start
-                        self.ino = m.ino();
-                        self.pending.clear();
+            match std::fs::metadata(&self.path) {
+                Ok(m) => {
+                    self.gone = false;
+                    if m.ino() != self.ino || m.len() < self.file.stream_position().unwrap_or(0) {
+                        if let Some(nf) = open_log(&self.path) {
+                            self.file = nf; // rotated: new file from the start
+                            self.ino = m.ino();
+                            self.pending.clear();
+                        }
                     }
                 }
+                Err(_) => self.gone = true,
             }
         }
         let mut out = Vec::new();
@@ -1090,23 +1209,43 @@ impl Tail {
     }
 }
 
-/// Analyze logs until `stop`; `emit` receives findings and login events.
-pub fn run(stop: Arc<AtomicBool>, recent: Arc<RecentPhp>, emit: impl Fn(Out)) {
+/// Look for logs again at the latest after this time (new websites, servers started or moved)
+const REDISCOVER: Duration = Duration::from_secs(300);
+/// … and earlier (at most this often) when a log disappeared or the manually added logs changed
+const REDISCOVER_MIN: Duration = Duration::from_secs(30);
+
+/// Analyze logs until `stop`; `manual` returns the logs added by the admin (agent configuration, asked again every
+/// 30 s); `emit` receives findings and login events.
+pub fn run(stop: Arc<AtomicBool>, recent: Arc<RecentPhp>, manual: impl Fn() -> Vec<String>, emit: impl Fn(Out)) {
     let mut az = Analyzer::new(recent);
     let mut tails: HashMap<String, Tail> = HashMap::new();
     let mut last_discover = Instant::now() - Duration::from_secs(3600);
+    let mut last_check = Instant::now();
+    let mut extra = manual();
     while !stop.load(Ordering::Relaxed) {
-        if last_discover.elapsed() >= Duration::from_secs(300) {
+        let mut due = last_discover.elapsed() >= REDISCOVER;
+        if last_check.elapsed() >= REDISCOVER_MIN {
+            last_check = Instant::now();
+            let m = manual();
+            if m != extra {
+                extra = m;
+                due = true;
+            }
+            due |= last_discover.elapsed() >= REDISCOVER_MIN && tails.values().any(|t| t.gone);
+        }
+        if due {
             az.set_sites(docroots());
-            let found = discover();
+            let (found, srv) = discover_all(&extra, &servers::cached());
             tails.retain(|p, _| found.contains(p));
-            for p in found {
-                if !tails.contains_key(&p) {
-                    if let Some(t) = Tail::open(&p) {
-                        tails.insert(p, t);
+            for p in &found {
+                if !tails.contains_key(p) {
+                    if let Some(t) = Tail::open(p) {
+                        tails.insert(p.clone(), t);
                     }
                 }
             }
+            let st = status_of(&srv, |l| tails.contains_key(l), tails.len(), extra.len());
+            *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(st);
             last_discover = Instant::now();
         }
         let mut busy = false;
@@ -1720,5 +1859,118 @@ mod tests {
         assert_eq!(t1, "WordPress: new user created on shop.example");
         assert_eq!(sev(an.feed(&other, "a.log")).unwrap().0, "high");
         assert!(sev(an.feed(&other, "a.log")).is_none(), "once per hour");
+    }
+
+    /// 0.9.14: an automated SQL injection through a numeric id in the path (column counting, UNION, error-based with
+    /// EXTRACTVALUE/UPDATEXML) – spaces as %20 and as `+`; column counting and boolean probing are new, the rest was
+    /// already recognised by 0.9.12 and stays so
+    #[test]
+    fn sqli_column_counting_and_probing() {
+        for t in [
+            "/mobile_item/4132%20ORDER%20BY%201--%20-",
+            "/mobile_item/4132+ORDER+BY+1--+-",
+            "/mobile_item/4132%20ORDER%20BY%2012%23",
+            "/items/4132/4133%20order%20by%205--",
+            "/mobile_item/4132/**/ORDER/**/BY/**/3--+-",
+            "/item?id=4132%20ORDER%20BY%2010--%20-",
+            "/item?id=4132+ORDER+BY+3%23",
+            "/item?cat=2&id=4132%2BORDER%2BBY%2B7%2F*",
+            "/mobile_item/4132%20AND%201%3D1--%20-",
+            "/mobile_item/4132+OR+2=2--+-",
+            "/item?id=1%20AND%201=1--",
+            "/item?id=1+or+2%3D2%23",
+            "/item?id=5%20AND%203=3/*",
+        ] {
+            let r = line(t, 200);
+            assert_eq!(attack_pattern(&r), Some("sqli"), "{t}");
+            assert_eq!(attack_pattern(&line(t, 500)), Some("sqli"), "{t} (any status)");
+        }
+        // what 0.9.12 missed
+        assert_eq!(attack_pattern_0912(&line("/mobile_item/4132%20ORDER%20BY%201--%20-", 200)), None);
+        // UNION and error-based: recognised by 0.9.12 already, unchanged
+        for t in [
+            "/mobile_item/-11%20UNION%20ALL%20SELECT%20NULL,NULL,CONCAT(0x7176,0x71)--%20-",
+            "/mobile_item/-11+UNION+ALL+SELECT+NULL,NULL,NULL--+-",
+            "/mobile_item/4132%20AND%20EXTRACTVALUE(5361,CONCAT(0x7e,(SELECT%20database()),0x7e))--%20-",
+            "/mobile_item/4132+AND+EXTRACTVALUE(5361,CONCAT(0x7e,(SELECT+version()),0x7e))--+-",
+            "/item?id=1%20AND%20UPDATEXML(1,CONCAT(0x7e,(SELECT%20user()),0x7e),1)",
+            "/item?id=1+AND+updatexml(1,concat(0x7e,(select+user())),1)",
+        ] {
+            assert_eq!(attack_pattern_0912(&line(t, 200)), Some("sqli"), "0.9.12 reference: {t}");
+            assert_eq!(attack_pattern(&line(t, 200)), Some("sqli"), "{t}");
+        }
+        // ordinary URLs and free text with `--`, `order`, numbers: no hit (no bare `--` rule)
+        for t in [
+            "/blog/2020--2021",
+            "/?sort=name&order=asc",
+            "/?q=M%C3%BCller%20--%20Schreinerei",
+            "/?q=M%C3%BCller+--+Schreinerei",
+            "/?order_by=3",
+            "/?order_by=2--",
+            "/shop?orderby=date&order=desc",
+            "/docs/sql/order-by-clause",
+            "/?q=sorted+by+1+--+best",
+            "/?q=order+by+phone+--+call+us",
+            "/?q=top+10+and+more",
+            "/?q=1+and+2",
+            "/?q=3+or+4=5",
+            "/?id=10--20",
+            "/?page=2&per_page=10",
+            "/events/2026-12-08--2026-12-09",
+            "/?q=Order+by+12+pm",
+        ] {
+            assert_eq!(attack_pattern(&line(t, 200)), None, "{t}");
+        }
+        assert_eq!(attack_pattern(&line(&format!("/?q=M{}ller+--+Schreinerei", '\u{fc}'), 200)), None);
+    }
+
+    #[test]
+    fn discover_merges_sources_once() {
+        let dir = std::env::temp_dir().join(format!("weblog-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        for n in ["a.log", "b.log", "c_access_log"] {
+            std::fs::write(p(n), "").unwrap();
+        }
+        std::os::unix::fs::symlink(p("a.log"), p("link.log")).unwrap();
+        let found = servers::Found {
+            servers: vec![servers::Server { name: "apache".into(), logs: vec![p("link.log"), p("c_access_log"), p("missing.log")], ..Default::default() }],
+            sites: vec![],
+        };
+        let (logs, srv) = discover_from(&[p("a.log"), p("not-yet.log")], &[p("b.log")], &found);
+        assert_eq!(logs, vec![p("a.log"), p("b.log"), p("c_access_log")], "manual first, the same file once, only existing files");
+        assert_eq!(srv[0].logs, vec![p("a.log"), p("c_access_log")], "server logs renamed to the path kept");
+        let st = status_of(&srv, |l| logs.iter().any(|x| x == l), logs.len(), 2);
+        assert_eq!((st.logs, st.manual, st.servers[0].logs), (3, 2, 2));
+        // cap
+        let many: Vec<String> = (0..MAX_LOGS + 5).map(|i| {
+            let f = p(&format!("m{i}.log"));
+            std::fs::write(&f, "").unwrap();
+            f
+        }).collect();
+        let (logs, srv) = discover_from(&many, &[], &found);
+        assert_eq!(logs.len(), MAX_LOGS);
+        assert!(srv[0].logs.is_empty(), "no room left");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn probe_manual_log_and_gone_tail() {
+        let dir = std::env::temp_dir().join(format!("weblog-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("access_log");
+        std::fs::write(&f, format!("{COMBINED}\nnot a log line\n{COMBINED}\n")).unwrap();
+        assert_eq!(probe_log(f.to_str().unwrap()), Ok((2, 3)));
+        assert!(probe_log("logs/access_log").is_err(), "relative");
+        assert!(probe_log("/proc/self/status").is_err());
+        assert!(probe_log(dir.join("nope").to_str().unwrap()).is_err());
+        assert!(probe_log(dir.to_str().unwrap()).is_err(), "folder");
+        let mut t = Tail::open(f.to_str().unwrap()).unwrap();
+        assert!(t.lines().is_empty() && !t.gone);
+        std::fs::remove_file(&f).unwrap();
+        assert!(t.lines().is_empty() && t.gone, "log removed → look again");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
