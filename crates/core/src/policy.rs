@@ -224,6 +224,15 @@ pub fn default_rules() -> Vec<(&'static str, ContentMode)> {
     ]
 }
 
+/// 0.9.15 (V4-01): PHP code in an application cache folder (`**/var/cache/**`, `**/wp-content/cache/**`). These folders
+/// stay ignored for transmission (Symfony, Shopware, Laravel, PrestaShop and page caches write PHP there all the time),
+/// but the processor hands such writes to a local check (`Processor::cache_code`): content patterns and foreign writers,
+/// reported only on a finding – a self-healing backdoor in a cache folder is no longer invisible.
+pub fn cache_code(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    (l.contains("/var/cache/") || l.contains("/wp-content/cache/")) && [".php", ".phtml", ".phar", ".php5", ".php7", ".pht"].iter().any(|e| l.ends_with(e))
+}
+
 /// Fixed upper limits. Cannot be relaxed by policy.
 pub fn hard_caps() -> Vec<(&'static str, ContentMode)> {
     use ContentMode::*;

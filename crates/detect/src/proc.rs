@@ -30,6 +30,64 @@ fn live(pid: u32) -> Option<Info> {
     Some(Info { pid, ppid, comm, exe, cmdline: cmdline.chars().take(2000).collect(), gone: false })
 }
 
+/// One link of the process chain with program and command line (from /proc or the process memory)
+#[derive(Clone, Debug, Default)]
+pub struct Link {
+    pub comm: String,
+    pub exe: String,
+    pub cmdline: String,
+}
+
+/// [process, parent, grandparent, …] with program and command line – exited links from the process memory, where the
+/// command line is the one read right at the start (a running program may rewrite its own later)
+pub fn links(pid: u32, depth: usize) -> Vec<Link> {
+    let mut out = Vec::new();
+    let mut cur = pid;
+    while out.len() < depth {
+        let (link, ppid) = match live(cur) {
+            Some(i) => {
+                // command line of the start if known (process memory, same program), else the current one
+                let cmd = tyrosd_core::proctable::get(cur as i32, None)
+                    .filter(|e| e.exe == i.exe && !e.cmdline.is_empty())
+                    .map(|e| e.cmdline)
+                    .unwrap_or(i.cmdline);
+                (Link { comm: i.comm, exe: i.exe, cmdline: cmd }, i.ppid as i32)
+            }
+            None => match tyrosd_core::proctable::get(cur as i32, None) {
+                Some(e) if !e.comm.is_empty() => (Link { comm: e.comm, exe: e.exe, cmdline: e.cmdline }, e.ppid),
+                _ => break,
+            },
+        };
+        out.push(link);
+        if ppid <= 1 || ppid as u32 == cur {
+            break;
+        }
+        cur = ppid as u32;
+    }
+    out
+}
+
+/// 0.9.15 (RB-1): the chain names for **exceptions** – each parent keeps its name only if its program (or script) is a
+/// system program of that name (`trust::trusted_name`); others become `?<name>` and match no list. The process itself
+/// (`[0]`) keeps its name. Never use this chain to *raise* suspicion (web server in the chain) – only to grant
+/// exceptions (monitoring agents, cron, firewall managers).
+pub fn trusted_chain(pid: u32, depth: usize) -> Vec<String> {
+    trusted_names(&links(pid, depth), &tyrosd_core::trust::system_program_file)
+}
+
+pub fn trusted_names(links: &[Link], file_ok: &dyn Fn(&str) -> bool) -> Vec<String> {
+    links
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if i == 0 {
+                return l.comm.clone();
+            }
+            tyrosd_core::trust::trusted_name(&l.comm, &l.exe, &l.cmdline, file_ok).unwrap_or_else(|| format!("?{}", l.comm))
+        })
+        .collect()
+}
+
 /// Names of the process chain: [process, parent, grandparent, …] – exited links from the process memory
 pub fn chain(pid: u32, depth: usize) -> Vec<String> {
     let mut out = Vec::new();

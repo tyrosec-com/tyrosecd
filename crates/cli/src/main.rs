@@ -14,6 +14,7 @@ mod procs;
 mod sshapproval;
 mod harden;
 mod monitor;
+mod selfguard;
 mod unitlimits;
 mod yara_rules;
 
@@ -371,6 +372,7 @@ fn scan_cfg(c: &Common, roots: Vec<String>, full_hash: bool) -> ScanConfig {
         unknown_since: None,
         max_depth: None,
         note: None,
+        pace: Default::default(),
     }
 }
 
@@ -623,6 +625,13 @@ fn main() -> Result<()> {
                 ActionsCmd::Status => {}
                 ActionsCmd::Refresh => dropin(&cfg, false)?,
             }
+            // 0.9.15: classic iptables needs its kernel table module, which the service may not load itself
+            // (real-world case 08.12.2026: every block failed) – load it here, locally as root, only for block_ip
+            if cfg.actions.iter().any(|a| a == "block_ip") {
+                if let Some(m) = actions::load_block_modules() {
+                    log(m);
+                }
+            }
             log(format!(
                 "Actions from the central server: {}",
                 if cfg.actions.is_empty() { "none (off)".to_string() } else { cfg.actions.join(", ") }
@@ -748,7 +757,39 @@ struct RansomSink {
     /// cheap pre-filter for signal 3: text-like files modified per process key in the current minute – the file head
     /// is only read once a process modified many of them
     mods: std::sync::Mutex<std::collections::HashMap<String, (u64, usize, usize)>>,
+    /// 0.9.15 (RB-1): exemption decided by program file per (pid, program) – a file check per process, not per event
+    exempt: std::sync::Mutex<std::collections::HashMap<(i32, String), bool>>,
     spool: Arc<Spool>,
+}
+
+impl RansomSink {
+    fn new(spool: Arc<Spool>) -> RansomSink {
+        RansomSink { det: Default::default(), mods: Default::default(), exempt: Default::default(), spool }
+    }
+
+    /// The writing program is exempt (`ransom::exempt`): program file, for interpreters the script from the command line
+    /// recorded at the start
+    fn exempt(&self, pid: i32, exe: &str) -> bool {
+        if exe.is_empty() {
+            return false;
+        }
+        let key = (pid, exe.to_string());
+        if let Some(v) = self.exempt.lock().unwrap().get(&key) {
+            return *v;
+        }
+        let cmdline = tyrosd_core::proctable::get(pid, None)
+            .filter(|e| e.exe == exe)
+            .map(|e| e.cmdline)
+            .or_else(|| std::fs::read(format!("/proc/{pid}/cmdline")).ok().map(|c| String::from_utf8_lossy(&c).replace('\0', " ")))
+            .unwrap_or_default();
+        let v = tyrosd_detect::ransom::exempt(exe, &cmdline);
+        let mut m = self.exempt.lock().unwrap();
+        if m.len() >= 4096 {
+            m.clear();
+        }
+        m.insert(key, v);
+        v
+    }
 }
 
 impl Sink for RansomSink {
@@ -760,11 +801,41 @@ impl Sink for RansomSink {
         let note = e.note.as_deref().unwrap_or("");
         let comm = e.comm.as_deref().unwrap_or("");
         let exe = e.exe.as_deref().unwrap_or("");
-        if note.split(',').any(|n| n == "pkg") || ransom::exempt(comm, exe) {
+        if note.split(',').any(|n| n == "pkg") {
             return;
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let key = ransom::proc_key(e.pid.unwrap_or(0), comm, &e.proc_chain);
+        // 0.9.15 (V4-06, T1490): backups deleted – also by the exempt programs (rsync --delete, restic, borg): only a
+        // scheduled job (cron, systemd timer) rotates backups; checked once the threshold is reached
+        if e.op == tyrosd_core::Op::Delete {
+            let found = self.det.lock().unwrap().backup_delete(&key, now, &e.path);
+            if let Some(f) = found {
+                let pid = e.pid.unwrap_or(0).max(0) as u32;
+                if !tyrosd_detect::behavior::scheduled_job(pid, &tyrosd_detect::proc::trusted_chain(pid, 12)) {
+                    let who = if comm.is_empty() { "unknown process".to_string() } else { comm.to_string() };
+                    let _ = self.spool.push(
+                        tyrosd_core::now_ns(),
+                        pb::envelope::Body::Detection(pb::Detection {
+                            rule: "backup_deleted".into(),
+                            severity: "high".into(),
+                            title: format!("Backups deleted: {who} ({})", f.detail),
+                            detail: format!(
+                                "Not started by cron or a systemd timer – attackers delete backups before encrypting or wiping (T1490).\nExamples:\n{}",
+                                f.examples.join("\n")
+                            ),
+                            pid,
+                            exe: exe.to_string(),
+                            proc_chain: e.proc_chain.clone(),
+                            key: format!("backup_deleted|{key}"),
+                        }),
+                    );
+                }
+            }
+        }
+        if self.exempt(e.pid.unwrap_or(0), exe) {
+            return;
+        }
         let found = match e.op {
             tyrosd_core::Op::Rename => e.old_path.as_deref().and_then(|old| self.det.lock().unwrap().rename(&key, now, old, &e.path)),
             tyrosd_core::Op::Create => self.det.lock().unwrap().create(&key, now, &e.path),
@@ -826,7 +897,8 @@ Examples:
 /// large deploys do not slow down monitoring. If the queue is full, nothing is silently dropped
 /// (security review: "webshell scan drops under load"): losses are counted, their folders queued and
 /// re-checked as soon as the queue is empty.
-type WebshellJob = (String, String, Vec<String>, bool, i32, String);
+/// (path, writer comm, chain, deploy window, pid, writer exe, cache folder – V4-01: strong patterns only, no folder re-scan)
+type WebshellJob = (String, String, Vec<String>, bool, i32, String, bool);
 
 #[derive(Default)]
 struct WebshellDrops {
@@ -882,7 +954,7 @@ impl Sink for WebshellSink {
             return;
         }
         let deploy = note.split(',').any(|n| n.starts_with("deploy:"));
-        let job = (e.path.clone(), e.comm.clone().unwrap_or_default(), e.proc_chain.clone(), deploy, e.pid.unwrap_or(0), e.exe.clone().unwrap_or_default());
+        let job = (e.path.clone(), e.comm.clone().unwrap_or_default(), e.proc_chain.clone(), deploy, e.pid.unwrap_or(0), e.exe.clone().unwrap_or_default(), false);
         if let Err(std::sync::mpsc::TrySendError::Full(job)) = self.0.try_send(job) {
             self.1.count.fetch_add(1, Ordering::Relaxed);
             if let Some((dir, _)) = job.0.rsplit_once('/') {
@@ -891,6 +963,91 @@ impl Sink for WebshellSink {
                     d.insert(dir.to_string());
                 }
             }
+        }
+    }
+}
+
+/// V4-01 (0.9.15): PHP written into an ignored application cache folder (`Processor::cache_code`, never transmitted).
+/// Two checks, reported only on a finding:
+/// 1. a foreign program in web context wrote it (`tyrosd_detect::foreign_cache_writer`: a shell or download tool as the
+///    web server account or under the web server – the application itself writes its cache through PHP);
+/// 2. the content: web-shell patterns (strong ones only) and YARA (high/critical only) in the webshell worker.
+///
+/// Caches are rebuilt in bursts (Symfony/Shopware warm-up: thousands of files): at most `CACHE_SCAN_PER_MIN` files a
+/// minute go to the content check, the rest is counted, never queued for a folder re-scan.
+struct CacheCodeSink {
+    tx: std::sync::mpsc::SyncSender<WebshellJob>,
+    spool: Arc<Spool>,
+    /// (minute, files queued in it, skipped in total)
+    budget: std::sync::Mutex<(u64, u32, u64)>,
+    /// writer report per (program, folder) at most once an hour
+    reported: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+const CACHE_SCAN_PER_MIN: u32 = 300;
+
+impl Sink for CacheCodeSink {
+    fn emit(&self, e: &tyrosd_core::Event) {
+        if e.note.as_deref().unwrap_or("").split(',').any(|n| n == "pkg") {
+            return;
+        }
+        let exe = e.exe.clone().unwrap_or_default();
+        let pid = e.pid.unwrap_or(0);
+        let web_account = if pid > 0 { tyrosd_detect::web_account_of(pid) } else { None };
+        if let Some(sev) = tyrosd_detect::foreign_cache_writer(&exe, &e.proc_chain, web_account.is_some()) {
+            let dir = e.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let key = format!("cache_code_written|{exe}|{dir}");
+            let fresh = {
+                let mut r = self.reported.lock().unwrap();
+                if r.len() > 2000 {
+                    r.retain(|_, t| t.elapsed() < Duration::from_secs(3600));
+                }
+                let fresh = !r.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(3600));
+                if fresh {
+                    r.insert(key.clone(), std::time::Instant::now());
+                }
+                fresh
+            };
+            if fresh {
+                let comm = e.comm.clone().unwrap_or_default();
+                let who = web_account.map(|a| format!(" as {a}")).unwrap_or_default();
+                let _ = self.spool.push(
+                    tyrosd_core::now_ns(),
+                    pb::envelope::Body::Detection(pb::Detection {
+                        rule: "cache_code_written".into(),
+                        severity: sev.into(),
+                        title: format!("PHP code placed in a cache folder by {comm}: {}", e.path.rsplit('/').next().unwrap_or(&e.path)),
+                        detail: format!(
+                            "{}\nWritten by: {comm} ({exe}){who}\nApplications write their cache through PHP itself; another program in web context placing PHP code in a cache folder is how web shells hide a backdoor that is loaded on every request",
+                            e.path
+                        ),
+                        pid: pid.max(0) as u32,
+                        exe: exe.clone(),
+                        proc_chain: e.proc_chain.clone(),
+                        key,
+                    }),
+                );
+            }
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0);
+        {
+            let mut b = self.budget.lock().unwrap();
+            if b.0 != now {
+                if b.2 > 0 {
+                    log(format!("Cache folders: {} PHP writes not content-checked (more than {CACHE_SCAN_PER_MIN} a minute or queue full)", b.2));
+                    b.2 = 0;
+                }
+                *b = (now, 0, b.2);
+            }
+            if b.1 >= CACHE_SCAN_PER_MIN {
+                b.2 += 1;
+                return;
+            }
+            b.1 += 1;
+        }
+        let job = (e.path.clone(), e.comm.clone().unwrap_or_default(), e.proc_chain.clone(), false, pid, exe, true);
+        if self.tx.try_send(job).is_err() {
+            self.budget.lock().unwrap().2 += 1;
         }
     }
 }
@@ -905,7 +1062,7 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
             let mut recent: std::collections::HashMap<String, std::time::Instant> = Default::default();
             // YARA: scan the same file at most once per minute (temp files are often written in many steps)
             let mut yara_seen: std::collections::HashMap<String, std::time::Instant> = Default::default();
-            let mut check = |(path, comm, chain, deploy, pid, exe): WebshellJob| {
+            let mut check = |(path, comm, chain, deploy, pid, exe, cache): WebshellJob| {
                 if eicar_file(&path) {
                     let key = format!("yara|{path}|EICAR_Test_File");
                     if !recent.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
@@ -928,7 +1085,7 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                     return;
                 }
                 // small non-code files of the webroots were only queued for the EICAR check
-                if !web_code(&path) && !yara_rules::tmp_file(&path) {
+                if !web_code(&path) && !yara_rules::tmp_file(&path) && !cache {
                     return;
                 }
                 if !yara_seen.get(&path).is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
@@ -936,10 +1093,11 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                         yara_seen.retain(|_, t| t.elapsed() < Duration::from_secs(60));
                     }
                     yara_seen.insert(path.clone(), std::time::Instant::now());
-                    let limit = if web_code(&path) { yara_rules::MAX_WEB } else { yara_rules::MAX_OTHER };
+                    let limit = if web_code(&path) || cache { yara_rules::MAX_WEB } else { yara_rules::MAX_OTHER };
                     // 0.9.12: the YARA engine parses foreign files (pe/elf modules) – a panic there skips only this file
                     let yh = tyrosd_core::guard::isolated("YARA scan of a file", || yara_rules::scan_path(&path, limit)).unwrap_or_default();
-                    if !yh.is_empty() {
+                    // cache folders (V4-01): only high/critical signatures (generated code, no weak hints)
+                    if !yh.is_empty() && !(cache && tyrosd_yara::severity(&yh) == "medium") {
                         let key = format!("yara|{path}|{}", yh.iter().map(|h| h.rule.as_str()).collect::<Vec<_>>().join(","));
                         if !recent.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
                             recent.insert(key.clone(), std::time::Instant::now());
@@ -964,13 +1122,14 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                 // outside the webroots (temp folders): dependency trees and build output of projects copied to /tmp are no
                 // dropped web shells (data check 29.11.2026: 13 of 13 hits were Next.js files in /tmp/…/node_modules and
                 // own scripts); YARA above still checks them
-                let web = web_code(&path);
+                let web = web_code(&path) || cache;
                 let l = path.to_ascii_lowercase();
                 if !web && ["/node_modules/", "/vendor/", "/.next/", "/dist/", "/build/"].iter().any(|d| l.contains(d)) {
                     return;
                 }
                 let hits = tyrosd_core::guard::isolated("web-shell check of a file", || tyrosd_check::web::scan_file(&path)).unwrap_or_default();
-                if hits.is_empty() {
+                // cache folders (V4-01): generated code – only strong patterns count, weak pairs are noise there
+                if hits.is_empty() || (cache && !tyrosd_check::web::any_strong(&hits)) {
                     return;
                 }
                 let key = format!("{path}|{}", hits.join(","));
@@ -993,7 +1152,12 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                             path.rsplit('/').next().unwrap_or(&path),
                             tyrosd_core::container::container_path(&path).map(|c| format!(" [Container {}]", c.label)).unwrap_or_default()
                         ),
-                        detail: format!("{path}\nPattern: {}{by}{}", hits.join(", "), if deploy { "\n(written during a deploy window)" } else { "" }),
+                        detail: format!(
+                            "{path}\nPattern: {}{by}{}{}",
+                            hits.join(", "),
+                            if deploy { "\n(written during a deploy window)" } else { "" },
+                            if cache { "\nIn an application cache folder: the application loads this code on every request; a backdoor there survives a cleanup of the code folders" } else { "" }
+                        ),
                         pid: pid.max(0) as u32,
                         exe,
                         proc_chain: chain,
@@ -1017,7 +1181,7 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                             for e in rd.flatten().take(WEBSHELL_RESCAN_FILES) {
                                 let p = e.path().to_string_lossy().into_owned();
                                 if e.file_type().is_ok_and(|t| t.is_file()) && web_code(&p) {
-                                    check((p, String::new(), Vec::new(), false, 0, String::new()));
+                                    check((p, String::new(), Vec::new(), false, 0, String::new(), false));
                                 }
                             }
                         }
@@ -1126,10 +1290,12 @@ fn run_agent(config: &str) -> Result<()> {
     let recent_php = Arc::new(tyrosd_source_weblog::RecentPhp::default());
     let recent_path = format!("{}/recent_php.json", cfg.data_dir);
     recent_php.load(&recent_path);
+    let webshell = webshell_worker(spool.clone());
+    let cache_code = CacheCodeSink { tx: webshell.0.clone(), spool: spool.clone(), budget: Default::default(), reported: Default::default() };
     let mut sinks: Vec<Box<dyn Sink>> = vec![
         Box::new(SpoolSink { spool: spool.clone() }),
         Box::new(RecentPhpSink(recent_php.clone())),
-        Box::new(webshell_worker(spool.clone())),
+        Box::new(webshell),
         Box::new(FileRuleSink { rules: Default::default(), spool: spool.clone() }),
     ];
     if let Some(j) = &cfg.events_jsonl {
@@ -1137,7 +1303,8 @@ fn run_agent(config: &str) -> Result<()> {
     }
     let mut p = Processor::new(Arc::new(Policy::default_policy()), state.clone(), Box::new(MultiSink(sinks)), Algo::Sha256);
     // ransomware patterns see every event before the hot-directory throttle (lab run 30.11.2026)
-    p.watch = Some(Box::new(RansomSink { det: Default::default(), mods: Default::default(), spool: spool.clone() }));
+    p.watch = Some(Box::new(RansomSink::new(spool.clone())));
+    p.cache_code = Some(Box::new(cache_code));
     p.deploy = Some(tyrosd_core::deploy::DeployWindow::new(format!("{}/deploy.json", cfg.data_dir)));
     let proc = Arc::new(p);
     install_signal_handler();
@@ -1351,6 +1518,7 @@ fn run_agent(config: &str) -> Result<()> {
                 unknown_since: None,
                 max_depth: None,
                 note: None,
+                pace: Default::default(),
             },
             scan_interval: Duration::from_secs(cfg.scan_interval_s.max(300)),
             start_scan: true,
@@ -1590,6 +1758,12 @@ fn run_agent(config: &str) -> Result<()> {
                 let inv = tyrosd_inventory::collect_in(decoy::webroots());
                 // app roots for the deploy detection (process starts)
                 tyrosd_detect::set_app_roots(inv.apps.iter().map(|a| a.root.clone()).collect());
+                // 0.9.15: health of the agent itself – IP blocks (set/failed, last error) and the service unit (limits,
+                // enabled, foreign drop-ins, freezes); a change of state resends at once, counters alone do not
+                let mut inv = inv;
+                let (block, unit) = (actions::block_health(), selfguard::view());
+                inv.agent_state = format!("{}|{}|{:?}", block.broken(), block.last_error, unit.findings());
+                inv.agent = serde_json::to_value(serde_json::json!({ "block": block, "unit": unit })).ok();
                 let fp = tyrosd_inventory::fingerprint(&inv);
                 if fp != last || last_sent.elapsed() > Duration::from_secs(6 * 3600) {
                     if let Ok(js) = serde_json::to_vec(&inv) {
@@ -1619,6 +1793,13 @@ fn run_agent(config: &str) -> Result<()> {
                 Ok(seq) => log(format!("{line} – queued (seq {seq})")),
                 Err(e) => log(format!("{line} – not queued: {e:#}")),
             }
+        });
+    }
+    // Self-protection (0.9.15, RB-3): throttled limits, disabled/masked service, foreign drop-ins, freezes
+    {
+        let sp = spool.clone();
+        selfguard::start(&cfg.data_dir, stop.clone(), move |d| {
+            let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Detection(d));
         });
     }
     // Service limits of older installations (0.9.12): once, 60 s after the start – only the exact old defaults of

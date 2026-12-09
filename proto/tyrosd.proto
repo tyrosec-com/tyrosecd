@@ -71,6 +71,8 @@ message CheckReport { bytes json_zstd = 1; }
 message LoginEvent {
   string service = 1; bool success = 2; string user = 3; string ip = 4; uint32 port = 5;
   string method = 6; string key_type = 7; string key_fp = 8; uint32 count = 9; bool invalid_user = 10; int64 first_ts_ns = 11;
+  // since 0.9.15: the user typed a password (method password, or keyboard-interactive via PAM without a one-time-code module)
+  bool password = 12;
 }
 
 message Heartbeat { uint64 last_seq = 1; uint64 spool_bytes = 2; uint64 spool_items = 3; string backend = 4; string agent_version = 5; uint64 uptime_s = 6; uint64 rss_kb = 7; repeated string actions = 8;

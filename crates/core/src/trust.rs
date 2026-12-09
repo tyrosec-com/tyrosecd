@@ -355,6 +355,97 @@ pub fn strip_appimages_with(cmdline: &str, mounts: &str, proc_uid: Option<u32>) 
     out
 }
 
+/// 0.9.15 (RB-1): folders a program may come from for a **name-based exception** (routine discovery, ransomware
+/// exemptions, mail servers …). Wider than `TRUSTED_DIRS` (programs of monitoring agents, panels and the agent itself
+/// live under /usr/local, /opt or /snap), but every file must also pass `system_program_file` (root-owned, not writable
+/// by group/others, in a folder of the same kind) – a normal user can place nothing there.
+const PROGRAM_DIRS: &[&str] = &["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/usr/lib64/", "/usr/lib32/", "/usr/libexec/", "/usr/share/",
+    "/lib/", "/lib64/", "/usr/local/", "/opt/", "/snap/", "/etc/update-motd.d/", "/etc/cron.hourly/", "/etc/cron.daily/", "/etc/cron.weekly/",
+    "/etc/cron.monthly/"];
+
+/// Path inside `PROGRAM_DIRS`, absolute, without `..`/`.` parts
+pub fn program_dir(path: &str) -> bool {
+    path.starts_with('/') && !path.split('/').any(|c| c == ".." || c == ".") && PROGRAM_DIRS.iter().any(|d| path.starts_with(d))
+}
+
+/// A program file a name-based exception may rely on: in `PROGRAM_DIRS`, regular file owned by root and not writable by
+/// group/others, and its folder likewise. A symlink (`/usr/bin/npm` → `../lib/node_modules/…`) counts if both the link
+/// path and the resolved file qualify. A replaced (deleted) program counts if the file now at the path qualifies.
+pub fn system_program_file(path: &str) -> bool {
+    let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+    if !program_dir(path) {
+        return false;
+    }
+    let Ok(real) = std::fs::canonicalize(path) else { return false };
+    let real = real.to_string_lossy();
+    let ok = |p: &str| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
+    program_dir(&real)
+        && std::fs::symlink_metadata(&*real).is_ok_and(|m| m.is_file())
+        && ok(&real)
+        && std::path::Path::new(&*real).parent().is_some_and(|d| ok(&d.to_string_lossy()))
+        && std::path::Path::new(path).parent().is_some_and(|d| ok(&d.to_string_lossy()))
+}
+
+/// Script interpreters: for them the program is the script, not the interpreter (`exe` is /usr/bin/python3 for certbot)
+pub fn interpreter(exe: &str) -> bool {
+    let b = base(exe.strip_suffix(" (deleted)").unwrap_or(exe));
+    matches!(b, "sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "ash" | "node" | "nodejs")
+        || ["python", "perl", "php", "ruby", "lua"].iter().any(|i| b.starts_with(i) && b[i.len()..].chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Script of an interpreter's command line in shebang form (`/usr/bin/python3 /usr/bin/certbot renew`,
+/// `/usr/bin/perl -w /usr/sbin/csf -l`, `/bin/sh -e /etc/cron.daily/x`): the first argument that is no option, and only
+/// if it is an absolute path. Inline code or a module (`sh -c`, `perl -e`, `python -c/-m`, `php -r`, `node -e/-p` …)
+/// or a relative path → None.
+pub fn script_arg<'a>(exe: &str, cmdline: &'a str) -> Option<&'a str> {
+    let b = base(exe.strip_suffix(" (deleted)").unwrap_or(exe));
+    let shell = matches!(b, "sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "ash");
+    let inline: &[char] = if shell { &['c'] } else { &['c', 'e', 'E', 'r', 'm', 'p'] };
+    for a in cmdline.split_whitespace().skip(1) {
+        if let Some(opt) = a.strip_prefix('-') {
+            if opt.starts_with('-') && ["-eval", "-command", "-print", "-run"].iter().any(|o| opt.starts_with(o))
+                || (!opt.starts_with('-') && opt.contains(inline))
+            {
+                return None;
+            }
+            continue;
+        }
+        return a.starts_with('/').then_some(a);
+    }
+    None
+}
+
+/// The program file that identifies a process for name-based exceptions (RB-1): the program itself, or for an
+/// interpreter the script from the command line. `None` if that file is not a system program (`file_ok`, normally
+/// `system_program_file`). The caller compares the **file name** of the result with its list – never the process name
+/// alone (`comm` is chosen by whoever starts the program: `ln -s /bin/bash /tmp/csf`).
+pub fn program_identity(exe: &str, cmdline: &str, file_ok: &dyn Fn(&str) -> bool) -> Option<String> {
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+    if exe.is_empty() || exe.starts_with("/memfd:") {
+        return None;
+    }
+    let file = if interpreter(exe) { script_arg(exe, cmdline)? } else { exe };
+    file_ok(file).then(|| file.to_string())
+}
+
+/// `comm` is the (possibly cut) file name of `path` – the kernel names a process after the program or script it executed
+pub fn name_matches(comm: &str, path: &str) -> bool {
+    comm_matches(comm, path)
+}
+
+/// Name a process may be trusted with (RB-1): `comm` if its program (or script) is a system program of that name,
+/// else None. For interpreter-run tools started through `/usr/bin/env` the process is named after the interpreter
+/// (`php` for wp-cli) – then the script's name counts.
+pub fn trusted_name(comm: &str, exe: &str, cmdline: &str, file_ok: &dyn Fn(&str) -> bool) -> Option<String> {
+    let file = program_identity(exe, cmdline, file_ok)?;
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+    if comm_matches(comm, &file) {
+        return Some(comm.to_string());
+    }
+    // process named after the interpreter (`php /usr/local/bin/wp`): the script's name
+    (file != exe && (comm_matches(comm, exe) || interpreter(comm))).then(|| base(&file).to_string())
+}
+
 /// Reason why a process counts as known benign – or None. Only package management (verified via the program);
 /// deliberately not AppImages – there is no AppImage exception for network/mining rules.
 pub fn benign(pid: i32) -> Option<&'static str> {
@@ -588,6 +679,66 @@ mod tests {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+
+    /// 0.9.15 (RB-1): name-based exceptions rely on the program file, not on the process name
+    #[test]
+    fn program_identity_needs_system_file() {
+        let sys = |p: &str| program_dir(p) && !p.contains("evil");
+        // binaries: the program itself
+        assert_eq!(program_identity("/usr/bin/rsync", "rsync -a x y", &sys).as_deref(), Some("/usr/bin/rsync"));
+        assert_eq!(program_identity("/usr/local/bin/restic", "restic backup", &sys).as_deref(), Some("/usr/local/bin/restic"));
+        assert_eq!(program_identity("/opt/tyrosecd/bin/tyrosecd", "tyrosecd run", &sys).as_deref(), Some("/opt/tyrosecd/bin/tyrosecd"));
+        // renamed copy or symlink target outside the system folders
+        for exe in ["/tmp/rsync", "/home/a/bin/rsync", "/var/www/.x/csf", "/dev/shm/nrpe", "/memfd:x", "", "/usr/bin/../../tmp/x"] {
+            assert!(program_identity(exe, "x", &sys).is_none(), "{exe}");
+        }
+        // scripts: the script from the command line (shebang form), not the interpreter
+        assert_eq!(program_identity("/usr/bin/python3.12", "/usr/bin/python3 /usr/bin/certbot renew", &sys).as_deref(), Some("/usr/bin/certbot"));
+        assert_eq!(program_identity("/usr/bin/perl", "/usr/bin/perl -w /usr/sbin/csf -l", &sys).as_deref(), Some("/usr/sbin/csf"));
+        assert_eq!(program_identity("/usr/bin/dash", "/bin/sh -e /etc/update-motd.d/50-landscape-sysinfo", &sys).as_deref(),
+            Some("/etc/update-motd.d/50-landscape-sysinfo"));
+        assert_eq!(program_identity("/usr/bin/php8.2", "php /usr/local/bin/wp cron event run", &sys).as_deref(), Some("/usr/local/bin/wp"));
+        // a trusted interpreter running inline code, a script from /tmp or a relative path is no identity
+        for (exe, cmd) in [("/usr/bin/python3.12", "python3 -c import os"), ("/usr/bin/perl", "perl -e system('x')"), ("/usr/bin/bash", "bash -c /usr/sbin/csf"),
+            ("/usr/bin/python3.12", "python3 /tmp/certbot"), ("/usr/bin/bash", "bash run-parts"), ("/usr/bin/php8.2", "php -r eval('x');"),
+            ("/usr/bin/python3.12", "python3 -m http.server"), ("/usr/bin/node", "node -e x /usr/bin/npm"), ("/usr/bin/bash", "bash")] {
+            assert!(program_identity(exe, cmd, &sys).is_none(), "{exe} {cmd}");
+        }
+        // shells: -e is errexit, not inline code
+        assert_eq!(script_arg("/bin/sh", "/bin/sh -e /etc/cron.daily/x"), Some("/etc/cron.daily/x"));
+        assert_eq!(script_arg("/usr/bin/perl", "/usr/bin/perl -e x /usr/sbin/csf"), None);
+    }
+
+    #[test]
+    fn trusted_names() {
+        let sys = |p: &str| program_dir(p);
+        assert_eq!(trusted_name("nrpe", "/usr/sbin/nrpe", "/usr/sbin/nrpe -c x", &sys).as_deref(), Some("nrpe"));
+        assert_eq!(trusted_name("50-landscape-sy", "/usr/bin/dash", "/bin/sh /etc/update-motd.d/50-landscape-sysinfo", &sys).as_deref(), Some("50-landscape-sy"));
+        assert_eq!(trusted_name("run-parts", "/usr/bin/bash", "/bin/bash /usr/bin/run-parts /etc/cron.hourly", &sys).as_deref(), Some("run-parts"));
+        // wp-cli started through /usr/bin/env: the process is named php, the script counts
+        assert_eq!(trusted_name("php", "/usr/bin/php8.2", "php /usr/local/bin/wp plugin list", &sys).as_deref(), Some("wp"));
+        // a system program under a different name (symlink /tmp/csf → /usr/bin/env) or a renamed file: no name
+        assert!(trusted_name("csf", "/usr/bin/env", "/tmp/csf bash", &sys).is_none());
+        assert!(trusted_name("puppet", "/usr/bin/bash", "/tmp/puppet -c x", &sys).is_none());
+        assert!(trusted_name("check_load", "/tmp/check_load", "/tmp/check_load", &sys).is_none());
+        assert!(trusted_name("nrpe", "/usr/bin/python3.12", "/tmp/nrpe /tmp/evil.py", &sys).is_none());
+    }
+
+    #[test]
+    fn system_program_files() {
+        assert!(!system_program_file("/tmp/x") && !system_program_file("/usr/bin/../../tmp/x") && !system_program_file("/home/a/.local/bin/x"));
+        // /bin/sh exists on every test system; as root-owned file in a root-owned folder it qualifies
+        let sh = std::fs::canonicalize("/bin/sh").unwrap().to_string_lossy().into_owned();
+        if std::fs::metadata(&sh).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0) {
+            assert!(system_program_file(&sh), "{sh}");
+            assert!(system_program_file("/bin/sh"), "symlink with a system target");
+        }
+        // a file in a folder of the right name but outside the system folders
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("rsync");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(!system_program_file(&f.to_string_lossy()));
     }
 
     #[test]

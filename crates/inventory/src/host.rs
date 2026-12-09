@@ -135,10 +135,22 @@ pub struct UsbStorage {
 
 pub fn usb_storage(root: &str) -> UsbStorage {
     let rel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string();
-    let rd = |p: &str| std::fs::read_to_string(format!("{root}{p}")).unwrap_or_default();
-    let builtin = rd(&format!("/lib/modules/{rel}/modules.builtin")).lines().any(|l| l.ends_with("/usb-storage.ko") || l.ends_with("/uas.ko"));
-    let module = rd(&format!("/lib/modules/{rel}/modules.dep")).lines().any(|l| l.contains("/usb-storage.ko") || l.contains("/uas.ko"));
+    // live system: the module directory is inaccessible inside the service (ProtectKernelModules) – read through
+    // PID 1's root (0.9.15; before, `driver` was "none" on every server); test roots: under the prefix
+    let rd = |name: &str| {
+        if root.is_empty() || root == "/" {
+            tyrosd_core::kmod::read_for(&rel, name).unwrap_or_default()
+        } else {
+            std::fs::read_to_string(format!("{root}/lib/modules/{rel}/{name}")).unwrap_or_default()
+        }
+    };
+    let builtin = rd("modules.builtin").lines().any(|l| l.ends_with("/usb-storage.ko") || l.ends_with("/uas.ko"));
+    let module = rd("modules.dep").lines().any(|l| l.contains("/usb-storage.ko") || l.contains("/uas.ko"));
     let loaded = Path::new(&format!("{root}/sys/module/usb_storage")).exists() || Path::new(&format!("{root}/sys/module/uas")).exists();
+    // module directory not readable at all: a loaded loadable driver (`initstate` exists only for modules, not for
+    // built-in drivers) still shows that USB storage works
+    let module = module
+        || (!builtin && ["usb_storage", "uas"].iter().any(|m| Path::new(&format!("{root}/sys/module/{m}/initstate")).exists()));
     let (mut blocked, mut blacklisted) = (false, false);
     for dir in ["/etc/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d", "/run/modprobe.d"] {
         let Ok(rdir) = std::fs::read_dir(format!("{root}{dir}")) else { continue };

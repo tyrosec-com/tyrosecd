@@ -81,16 +81,83 @@ pub fn stopped_by() -> String {
         return e.map(|e| who(&e)).unwrap_or_else(|| format!("\nStopped by: PID {pid} (already ended), uid {}", SIG_UID.load(Ordering::Relaxed)));
     }
     if pid == 1 {
-        let hit = tyrosd_core::proctable::recent(Duration::from_secs(30)).into_iter().find(|e| {
-            let c = e.cmdline.to_ascii_lowercase();
-            ["systemctl", "service", "kill", "pkill", "killall", "rc-service"].iter().any(|t| e.comm == *t) && (c.contains("tyrosecd") || e.comm.starts_with("kill"))
-        });
-        return match hit {
-            Some(e) => who(&e),
+        let recent = tyrosd_core::proctable::recent(Duration::from_secs(30));
+        let own = std::process::id() as i32;
+        let hit = recent.iter().find(|e| stop_command(e, own));
+        let mut s = match hit {
+            Some(e) => who(e),
             None => "\nStopped by: systemd (no matching command found – e.g. shutdown or a timer)".into(),
         };
+        // 0.9.15: a stop that is part of a shutdown/reboot is no suspicious stop – say so, the central server rates it
+        if let Some(why) = shutdown_reason(&recent, own) {
+            s.push_str(&format!("\nSystem: shutting down ({why})"));
+        }
+        return s;
     }
     String::new()
+}
+
+/// systemctl verbs that only read – the agent's own unit check runs `systemctl show tyrosecd.service …`
+const SYSTEMCTL_READ: &[&str] = &["show", "status", "is-active", "is-enabled", "is-failed", "is-system-running", "cat", "list-units",
+    "list-unit-files", "list-jobs", "list-dependencies", "list-timers", "--version", "get-default", "help"];
+
+/// First non-option argument of a command line (`systemctl --no-pager stop x` → `stop`)
+fn verb(cmdline: &str) -> &str {
+    cmdline.split_whitespace().skip(1).find(|a| !a.starts_with('-')).unwrap_or("")
+}
+
+/// Could this process have stopped the agent? Never the agent's own helpers (children of `own`, read-only systemctl
+/// calls such as the unit check – real-world case 08.12.2026: "Stopped by: systemctl show tyrosecd.service …" on a reboot).
+pub fn stop_command(e: &tyrosd_core::proctable::Entry, own: i32) -> bool {
+    if e.ppid == own || e.pid == own {
+        return false;
+    }
+    let c = e.cmdline.to_ascii_lowercase();
+    let named = c.contains("tyrosecd");
+    match e.comm.as_str() {
+        "systemctl" => named && !SYSTEMCTL_READ.contains(&verb(&c)),
+        "service" | "rc-service" => named && !matches!(c.split_whitespace().last(), Some("status")),
+        "kill" | "pkill" | "killall" => true,
+        _ => false,
+    }
+}
+
+/// Targets whose start means the system goes down
+const SHUTDOWN_TARGETS: &[&str] = &["reboot.target", "poweroff.target", "halt.target", "kexec.target", "shutdown.target", "soft-reboot.target"];
+
+/// Shutdown/reboot command among the recent processes → description
+pub fn shutdown_command(recent: &[tyrosd_core::proctable::Entry], own: i32) -> Option<String> {
+    recent.iter().filter(|e| e.ppid != own && e.pid != own).find_map(|e| {
+        let c = e.cmdline.to_ascii_lowercase();
+        let v = verb(&c);
+        let hit = match e.comm.as_str() {
+            "reboot" | "poweroff" | "halt" | "shutdown" => true,
+            "systemctl" => matches!(v, "reboot" | "poweroff" | "halt" | "kexec" | "soft-reboot") || (v == "isolate" && SHUTDOWN_TARGETS.iter().any(|t| c.contains(t))),
+            "init" | "telinit" => matches!(v, "0" | "6"),
+            _ => false,
+        };
+        hit.then(|| e.cmdline.chars().take(120).collect())
+    })
+}
+
+/// Is the system shutting down or rebooting? Shutdown command seen, scheduled shutdown, or systemd runs a shutdown
+/// job / reports "stopping". Only called once when the agent stops (systemctl with a short time limit).
+fn shutdown_reason(recent: &[tyrosd_core::proctable::Entry], own: i32) -> Option<String> {
+    if let Some(c) = shutdown_command(recent, own) {
+        return Some(c);
+    }
+    if std::path::Path::new("/run/systemd/shutdown/scheduled").exists() {
+        return Some("scheduled shutdown".into());
+    }
+    let sc = |args: &[&str]| {
+        tyrosd_core::cmd::output(std::process::Command::new("systemctl").args(args), Duration::from_secs(3), 64 * 1024).map(|o| o.text())
+    };
+    if let Some(jobs) = sc(&["list-jobs", "--no-legend", "--no-pager"]) {
+        if let Some(t) = SHUTDOWN_TARGETS.iter().find(|t| jobs.split_whitespace().any(|w| w == **t)) {
+            return Some(format!("systemd job {t}"));
+        }
+    }
+    sc(&["is-system-running"]).filter(|s| s.trim() == "stopping").map(|_| "systemd state stopping".into())
 }
 
 pub fn log(msg: impl AsRef<str>) {
@@ -290,8 +357,18 @@ impl Monitor {
         let mut last_webroot = Instant::now() - Duration::from_secs(3600);
         let mut webroot_job: Option<WebrootRescan> = None;
         let started = Instant::now();
+        // paced background scan of the remaining roots (0.9.15): when due, what, last start, running
+        let mut rest_due: Option<Instant> = None;
+        let mut pending_rest: Option<ScanConfig> = None;
+        let mut last_rest = Instant::now() - REST_GAP;
+        let rest_running = Arc::new(AtomicBool::new(false));
         loop {
+            if self.start_rest(&mut rest_due, &mut pending_rest, &rest_running) {
+                last_rest = Instant::now();
+            }
             if STOP.load(Ordering::Relaxed) {
+                // pending summaries (package installs, browser profiles) go out with the stop
+                self.proc.flush_pkg_summary(true);
                 // Persist state incl. real-time events (the initial scan afterwards only finds real gaps)
                 match tyrosd_source_scan::save_state(&self.proc, scans_done > 0 || self.proc.state.is_complete()) {
                     Ok(n) => log(format!("State saved ({n} B)")),
@@ -369,18 +446,121 @@ impl Monitor {
             if reason == "overflow" && last_scan.elapsed() < OVERFLOW_RESCAN_GAP {
                 continue;
             }
-            log(format!("Scan ({reason}) …"));
-            // also after an overflow: no `unknown_since` here – see `rescan_cfg`
-            match tyrosd_source_scan::scan(&self.opts.scan, &self.proc) {
-                Ok(r) => {
-                    scans_done += 1;
-                    log(format!("Scan done: {}", serde_json::to_string(&r)?))
+            // First capture (baseline): everything at once as before. Afterwards (0.9.15): the security-relevant roots
+            // right away, the rest paced in the background – coalesced to at most one run per REST_GAP after overflows
+            if !self.proc.state.is_complete() {
+                log(format!("Scan ({reason}) …"));
+                // also after an overflow: no `unknown_since` here – see `rescan_cfg`
+                match tyrosd_source_scan::scan(&self.opts.scan, &self.proc) {
+                    Ok(r) => {
+                        scans_done += 1;
+                        log(format!("Scan done: {}", serde_json::to_string(&r)?))
+                    }
+                    Err(e) => log(format!("Scan error: {e:#}")),
                 }
-                Err(e) => log(format!("Scan error: {e:#}")),
+            } else {
+                let (prio, rest) = split_scan(&self.opts.scan, &home_dirs());
+                log(format!("Scan ({reason}, priority roots) …"));
+                for c in &prio {
+                    match tyrosd_source_scan::scan(c, &self.proc) {
+                        Ok(r) => log(format!("Scan done ({}): {}", c.roots.join(" "), serde_json::to_string(&r)?)),
+                        Err(e) => log(format!("Scan error ({}): {e:#}", c.roots.join(" "))),
+                    }
+                }
+                scans_done += 1;
+                if let Some(rest) = rest {
+                    let at = if reason == "overflow" { (last_rest + REST_GAP).max(Instant::now()) } else { Instant::now() };
+                    let at = rest_due.take().map_or(at, |d| d.min(at));
+                    rest_due = Some(at);
+                    pending_rest = Some(rest);
+                }
             }
             last_scan = Instant::now();
         }
     }
+
+    /// Start the paced background scan of the remaining roots when it is due and none is running
+    fn start_rest(&self, rest_due: &mut Option<Instant>, pending: &mut Option<ScanConfig>, running: &Arc<AtomicBool>) -> bool {
+        if !rest_due.is_some_and(|d| d <= Instant::now()) || running.load(Ordering::Relaxed) || STOP.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(cfg) = pending.take() else {
+            *rest_due = None;
+            return false;
+        };
+        *rest_due = None;
+        running.store(true, Ordering::Relaxed);
+        let (proc, run) = (self.proc.clone(), running.clone());
+        log(format!("Scan (remaining roots, paced to {} % of a core) …", REST_DUTY_PCT));
+        let spawned = std::thread::Builder::new().name("scan-rest".into()).spawn(move || {
+            match tyrosd_source_scan::scan(&cfg, &proc) {
+                Ok(r) => log(format!("Scan done (remaining roots): {}", serde_json::to_string(&r).unwrap_or_default())),
+                Err(e) => log(format!("Scan error (remaining roots): {e:#}")),
+            }
+            run.store(false, Ordering::Relaxed);
+        });
+        if spawned.is_err() {
+            running.store(false, Ordering::Relaxed);
+        }
+        true
+    }
+}
+
+/// Roots re-checked right after an overflow or a restart, unpaced (rule review RB-5: an overflow – possibly provoked on
+/// purpose – must not hide a change in these places until the next full scan): configuration, cron, system programs and
+/// units, `/usr/local`, boot, temp folders. Webroots have their own re-check (`WebrootRescan`); home directories are
+/// looked at on their top level (shell profiles) and in `.ssh`.
+const PRIORITY_ROOTS: &[&str] = &["/etc", "/var/spool/cron", "/usr/local", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd/system",
+    "/lib/systemd/system", "/boot", "/tmp", "/var/tmp", "/dev/shm"];
+/// The remaining roots after overflows at most this often
+const REST_GAP: Duration = Duration::from_secs(3600);
+/// Share of a core the background scan of the remaining roots may use
+const REST_DUTY_PCT: u8 = 25;
+
+/// Home directories (for their top level and `.ssh` in the priority scan), at most 200
+fn home_dirs() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir("/home")
+        .map(|rd| rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v.truncate(200);
+    v.insert(0, "/root".into());
+    v
+}
+
+/// Split a full scan into the priority part (unpaced; full roots plus a depth-1 look at home directories without
+/// deletions) and the remaining roots (paced in the background, abortable). Priority roots below a configured root
+/// (e.g. root "/") are taken as well, so the split never loses them.
+pub fn split_scan(base: &ScanConfig, homes: &[String]) -> (Vec<ScanConfig>, Option<ScanConfig>) {
+    let norm = |r: &str| if r == "/" { "/".to_string() } else { r.trim_end_matches('/').to_string() };
+    let roots: Vec<String> = base.roots.iter().map(|r| norm(r)).collect();
+    let covers = |p: &str| roots.iter().any(|r| r == "/" || p == r || p.starts_with(&format!("{r}/")));
+    // real directories only: a symlinked /bin (merged /usr) would be walked a second time under other names
+    let exists = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let mut full: Vec<String> = PRIORITY_ROOTS.iter().filter(|p| covers(p) && (roots.iter().any(|r| r == *p) || exists(p))).map(|p| p.to_string()).collect();
+    let mut top: Vec<String> = Vec::new();
+    for h in homes.iter().filter(|h| covers(h)) {
+        top.push(h.clone());
+        let ssh = format!("{h}/.ssh");
+        if exists(&ssh) {
+            full.push(ssh);
+        }
+    }
+    let rest: Vec<String> = roots.iter().filter(|r| !PRIORITY_ROOTS.contains(&r.as_str())).cloned().collect();
+    let mut prio = Vec::new();
+    if !full.is_empty() {
+        prio.push(ScanConfig { roots: full, ..base.clone() });
+    }
+    if !top.is_empty() {
+        prio.push(ScanConfig { roots: top, max_depth: Some(1), pace: tyrosd_source_scan::Pace { deletes: false, ..Default::default() }, ..base.clone() });
+    }
+    let rest = (!rest.is_empty()).then(|| ScanConfig {
+        roots: rest,
+        threads: 1,
+        pace: tyrosd_source_scan::Pace { duty_pct: Some(REST_DUTY_PCT), stop: Some(&STOP), deletes: true },
+        ..base.clone()
+    });
+    (prio, rest)
 }
 
 /// Configuration for the re-check of one directory after a downgrade or a debouncer spill (0.9.8): only the directory
@@ -581,6 +761,7 @@ mod rescan_tests {
             unknown_since: None,
             max_depth: None,
             note: None,
+            pace: Default::default(),
         };
         let since = std::time::SystemTime::now();
         let c = rescan_cfg(&base, "/usr/lib/x86_64-linux-gnu".into(), since);
@@ -593,5 +774,90 @@ mod rescan_tests {
         assert!(rescan_cfg(&base, "/etcx".into(), since).unknown_since.is_some(), "prefix only at a path boundary");
         let all = ScanConfig { roots: vec!["/".into()], ..base };
         assert_eq!(rescan_cfg(&all, "/usr/lib/x86_64-linux-gnu".into(), since).unknown_since, None);
+    }
+
+    /// 0.9.15 / RB-5: after an overflow the security-relevant roots are always checked at once, only the rest is paced
+    #[test]
+    fn overflow_scan_split_keeps_security_roots_unpaced() {
+        let base = ScanConfig {
+            roots: ["/etc", "/root", "/home", "/var/www", "/srv", "/var/spool/cron", "/usr/local", "/opt", "/tmp", "/usr/bin"].iter().map(|s| s.to_string()).collect(),
+            threads: 4,
+            rate_mb_s: None,
+            low_prio: true,
+            one_fs: false,
+            full_hash: false,
+            unknown_since: None,
+            max_depth: None,
+            note: None,
+            pace: Default::default(),
+        };
+        let homes = vec!["/root".to_string(), "/home/dev".to_string()];
+        let (prio, rest) = split_scan(&base, &homes);
+        let full = &prio[0];
+        for r in ["/etc", "/var/spool/cron", "/usr/local", "/tmp", "/usr/bin"] {
+            assert!(full.roots.contains(&r.to_string()), "{r}: {:?}", full.roots);
+        }
+        assert!(full.pace.duty_pct.is_none() && full.pace.stop.is_none() && full.threads == 4, "priority part unpaced");
+        let top = &prio[1];
+        assert_eq!(top.roots, homes);
+        assert_eq!(top.max_depth, Some(1));
+        assert!(!top.pace.deletes, "a depth-1 look must not report deeper files as deleted");
+        let rest = rest.unwrap();
+        assert_eq!(rest.roots, vec!["/root", "/home", "/var/www", "/srv", "/opt"]);
+        assert_eq!((rest.threads, rest.pace.duty_pct, rest.pace.deletes), (1, Some(REST_DUTY_PCT), true));
+        assert!(rest.pace.stop.is_some());
+        assert_eq!(rest.note, None, "the rest reports like a normal scan");
+
+        // root "/" (all): priority roots below it are still taken first (only existing real directories)
+        let all = ScanConfig { roots: vec!["/".into()], ..base.clone() };
+        let (prio, rest) = split_scan(&all, &[]);
+        assert!(prio.first().map_or(true, |c| c.roots.iter().all(|r| PRIORITY_ROOTS.contains(&r.as_str()))));
+        assert_eq!(rest.unwrap().roots, vec!["/"]);
+
+        // only priority roots configured: nothing left for the background
+        let small = ScanConfig { roots: vec!["/etc".into()], ..base };
+        let (prio, rest) = split_scan(&small, &homes);
+        assert_eq!(prio.len(), 1);
+        assert!(rest.is_none());
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use tyrosd_core::proctable::Entry;
+
+    fn e(pid: i32, ppid: i32, comm: &str, cmdline: &str) -> Entry {
+        Entry { pid, ppid, comm: comm.into(), cmdline: cmdline.into(), ..Default::default() }
+    }
+
+    /// Real-world case 08.12.2026: the agent's own unit check was named as the one who stopped it
+    #[test]
+    fn own_and_read_only_calls_never_stopped_the_agent() {
+        let own = 4242;
+        assert!(!stop_command(&e(5000, own, "systemctl", "systemctl show tyrosecd.service -p MemoryHigh -p MemoryMax"), own));
+        assert!(!stop_command(&e(5001, 77, "systemctl", "systemctl show tyrosecd.service -p MemoryHigh"), own), "read-only verb");
+        assert!(!stop_command(&e(5002, 77, "systemctl", "systemctl --no-pager status tyrosecd"), own));
+        assert!(!stop_command(&e(5003, 77, "service", "service tyrosecd status"), own));
+        assert!(!stop_command(&e(5004, 77, "systemctl", "systemctl restart nginx"), own));
+        assert!(stop_command(&e(5005, 77, "systemctl", "systemctl stop tyrosecd"), own));
+        assert!(stop_command(&e(5006, 77, "systemctl", "systemctl --now disable tyrosecd.service"), own));
+        assert!(stop_command(&e(5007, 77, "service", "service tyrosecd stop"), own));
+        assert!(stop_command(&e(5008, 77, "pkill", "pkill -f tyro"), own));
+        assert!(!stop_command(&e(5009, own, "kill", "kill -0 1"), own), "own child");
+    }
+
+    #[test]
+    fn shutdown_commands() {
+        let own = 4242;
+        let none = vec![e(1, 0, "systemctl", "systemctl show tyrosecd.service"), e(2, 1, "bash", "-bash")];
+        assert_eq!(shutdown_command(&none, own), None);
+        for (comm, cmd) in [("reboot", "reboot"), ("shutdown", "shutdown -r now"), ("systemctl", "systemctl reboot"),
+            ("systemctl", "/bin/systemctl --force poweroff"), ("systemctl", "systemctl isolate reboot.target"), ("init", "init 6")] {
+            assert!(shutdown_command(&[e(10, 9, comm, cmd)], own).is_some(), "{cmd}");
+        }
+        assert_eq!(shutdown_command(&[e(10, 9, "systemctl", "systemctl isolate multi-user.target")], own), None);
+        assert_eq!(shutdown_command(&[e(10, 9, "init", "init 3")], own), None);
+        assert_eq!(shutdown_command(&[e(10, own, "systemctl", "systemctl reboot")], own), None, "never the agent itself");
     }
 }

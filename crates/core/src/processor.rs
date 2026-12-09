@@ -52,12 +52,77 @@ pub struct Processor {
     /// Sees every real-time create/modify/rename **before** the hot-directory throttle (ransomware detection,
     /// 0.9.3): a folder flooded on purpose must not hide mass renames. Light event: no hashes, no content.
     pub watch: Option<Box<dyn Sink>>,
+    /// 0.9.15 (V4-01): writes of PHP files into ignored cache folders (`policy::cache_code`) – a local check only, the
+    /// event is never transmitted. Light event like `watch`.
+    pub cache_code: Option<Box<dyn Sink>>,
+    /// Throw-away browser profiles (0.9.15): counted per kind instead of one event per file
+    browser: Mutex<HashMap<&'static str, (u64, Instant)>>,
+}
+
+/// Light event for `watch`/`cache_code`: who changed which path – no hashes, no content
+fn light_event(inp: &Input, note: Option<String>) -> Event {
+    Event {
+        ts_ns: inp.ts_ns,
+        first_ts_ns: inp.first_ts_ns,
+        backend: inp.backend,
+        op: inp.op,
+        path: inp.path.clone(),
+        old_path: inp.old_path.clone(),
+        pid: inp.proc.as_ref().map(|p| p.pid),
+        exe: inp.proc.as_ref().and_then(|p| p.exe.clone()),
+        comm: inp.proc.as_ref().and_then(|p| p.comm.clone()),
+        proc_chain: inp.proc.as_ref().map(|p| p.chain.clone()).unwrap_or_default(),
+        mode: None,
+        base_hash: None,
+        new_hash: None,
+        diff_lines: None,
+        diff_bytes: None,
+        meta: None,
+        note,
+        diff: None,
+        patch: None,
+        content: None,
+        stored_hash: None,
+    }
+}
+
+/// Throw-away browser profiles and browser downloads of test tools (0.9.15). Real-world case: a Playwright watchdog (cron → node
+/// → chrome-headless every 5 min) wrote ≈ 64,000 file events in 3 days into `/tmp/playwright_chromiumdev_profile-*` –
+/// part of the load peaks. Returns the kind (shown in the summary) for a path **inside** such a folder.
+pub fn browser_profile_kind(path: &str) -> Option<&'static str> {
+    const TMP: &[(&str, &str)] = &[("/tmp/playwright_", "/tmp/playwright_*"), ("/tmp/puppeteer_", "/tmp/puppeteer_*"), ("/tmp/.org.chromium.", "/tmp/.org.chromium.*")];
+    for (prefix, kind) in TMP {
+        // the folder itself is created by the test tool; only entries below it count
+        if path.strip_prefix(prefix).and_then(|r| r.split_once('/')).is_some_and(|(dir, rest)| !dir.is_empty() && !rest.is_empty()) {
+            return Some(kind);
+        }
+    }
+    let home_rest = path.strip_prefix("/root/").or_else(|| path.strip_prefix("/home/").and_then(|r| r.split_once('/')).map(|(_, r)| r))?;
+    for (cache, kind) in [(".cache/ms-playwright/", "~/.cache/ms-playwright"), (".cache/puppeteer/", "~/.cache/puppeteer")] {
+        if home_rest.strip_prefix(cache).is_some_and(|r| !r.is_empty()) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// A browser process (Chromium/Chrome incl. headless shell, Firefox) that does not run from a temp folder
+fn is_browser(p: Option<&ProcInfo>) -> bool {
+    const BROWSERS: &[&str] = &["chrome", "chromium", "chromium-browse", "chrome-headless", "headless_shell", "chrome_crashpad", "firefox",
+        "firefox-bin", "firefox-esr", "Web Content", "Isolated Web Co", "WebExtensions"];
+    let Some(p) = p else { return false };
+    let comm = p.comm.as_deref().or(p.chain.first().map(String::as_str)).unwrap_or("");
+    // Chromium helpers re-executed via /proc/self/exe show up as "exe": only below a browser
+    let browser = BROWSERS.contains(&comm) || (comm == "exe" && p.chain.iter().take(4).any(|c| BROWSERS.contains(&c.as_str())));
+    browser && !p.exe.as_deref().is_some_and(|e| is_temp_path(e) || e.starts_with("/var/tmp/"))
 }
 
 /// Files above this size are re-hashed at most once per `LARGE_REHASH` (data check 29.11.2026: on one server the agent
 /// hashed growing logs of up to 1.3 GB thousands of times a day – 48 % CPU). In between only metadata is reported.
 pub const LARGE_FILE: u64 = 64 << 20;
 pub const LARGE_REHASH: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Throw-away browser profiles: one summary per kind at most this often
+pub const BROWSER_SUMMARY_EVERY: Duration = Duration::from_secs(3600);
 
 struct Hot {
     window_start: Instant,
@@ -166,6 +231,8 @@ pub struct Stats {
     pub hot_skipped: u64,
     /// short-lived temp files (created and gone right away), not reported
     pub temp_gone: u64,
+    /// events in throw-away browser profiles, only counted (0.9.15)
+    pub browser_profile: u64,
 }
 
 pub struct Input {
@@ -197,7 +264,61 @@ fn hx(h: &[u8; 32]) -> String {
 
 impl Processor {
     pub fn new(policy: Arc<Policy>, state: Arc<State>, sink: Box<dyn Sink>, algo: Algo) -> Processor {
-        Processor { policy, state, sink, algo, emit_diff: false, verify_patch: true, stats: Mutex::new(Stats::default()), hot: Mutex::new(HashMap::new()), hot_rescan: Mutex::new(HashMap::new()), pkg_summary: Mutex::new(PkgSummary::default()), deploy: None, pkg_window: Default::default(), large_hashed: Mutex::new(HashMap::new()), watch: None }
+        Processor { policy, state, sink, algo, emit_diff: false, verify_patch: true, stats: Mutex::new(Stats::default()), hot: Mutex::new(HashMap::new()), hot_rescan: Mutex::new(HashMap::new()), pkg_summary: Mutex::new(PkgSummary::default()), deploy: None, pkg_window: Default::default(), large_hashed: Mutex::new(HashMap::new()), watch: None, cache_code: None, browser: Mutex::new(HashMap::new()) }
+    }
+
+    /// Event in a throw-away browser profile that is only counted (0.9.15). Guard rails (rule review RB-5 – folder
+    /// names can be chosen by anyone): never code files (extension or executable bit, also as the rename source), never
+    /// program starts or scans; creating/changing/renaming only by a browser process (not running from a temp folder);
+    /// deleting non-code files by anyone (the test tool removes the profile). Program starts from these folders stay
+    /// fully monitored (exec events never get here).
+    fn browser_profile_event(&self, inp: &Input) -> Option<&'static str> {
+        if inp.backend == Backend::Scan {
+            return None;
+        }
+        let kind = browser_profile_kind(&inp.path)?;
+        if is_code(&inp.path) || inp.old_path.as_deref().is_some_and(|o| is_code(o) || browser_profile_kind(o).is_none()) {
+            return None;
+        }
+        match inp.op {
+            Op::Delete => Some(kind),
+            Op::Create | Op::Modify | Op::Rename | Op::Attrib | Op::WriteNochange if is_browser(inp.proc.as_ref()) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Summaries of throw-away browser profiles: one event per kind and hour at most (or at once with `force`)
+    fn flush_browser(&self, force: bool) {
+        let due: Vec<(&'static str, u64)> = {
+            let mut m = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<&'static str> = m.iter().filter(|(_, (_, t))| force || t.elapsed() >= BROWSER_SUMMARY_EVERY).map(|(k, _)| *k).collect();
+            keys.into_iter().filter_map(|k| m.remove(k).map(|(n, _)| (k, n))).collect()
+        };
+        for (kind, n) in due {
+            self.finish(Event {
+                ts_ns: crate::now_ns(),
+                first_ts_ns: crate::now_ns(),
+                backend: Backend::Fanotify,
+                op: Op::Overflow,
+                path: kind.to_string(),
+                old_path: None,
+                pid: None,
+                exe: None,
+                comm: None,
+                proc_chain: Vec::new(),
+                mode: Some("meta".into()),
+                base_hash: None,
+                new_hash: None,
+                diff_lines: Some(n.min(u32::MAX as u64) as u32),
+                diff_bytes: None,
+                meta: None,
+                note: Some(format!("hot_dir_downgraded,browser_profile,events={n}")),
+                diff: None,
+                patch: None,
+                content: None,
+                stored_hash: None,
+            });
+        }
     }
 
     /// Event the debouncer could not hold individually (limit reached, 0.9.6): feed the ransomware watch right away
@@ -495,6 +616,13 @@ impl Processor {
         }
         let mode = self.policy.mode_for(&inp.path);
         if mode == ContentMode::Ignore {
+            // 0.9.15 (V4-01): PHP written into an ignored cache folder goes to the local check only (never transmitted)
+            if let Some(c) = self.cache_code.as_ref() {
+                if inp.backend != Backend::Scan && matches!(inp.op, Op::Create | Op::Modify | Op::Rename) && crate::policy::cache_code(&inp.path) {
+                    let pkg = procinfo::is_package_manager(inp.proc.as_ref());
+                    c.emit(&light_event(&inp, pkg.then(|| "pkg".to_string())));
+                }
+            }
             return false;
         }
         // Device files, pipes, sockets have no content that could be monitored
@@ -518,30 +646,18 @@ impl Processor {
         }
         if let Some(w) = self.watch.as_ref() {
             if inp.backend != Backend::Scan && matches!(inp.op, Op::Create | Op::Modify | Op::Rename | Op::Delete) {
-                w.emit(&Event {
-                    ts_ns: inp.ts_ns,
-                    first_ts_ns: inp.first_ts_ns,
-                    backend: inp.backend,
-                    op: inp.op,
-                    path: inp.path.clone(),
-                    old_path: inp.old_path.clone(),
-                    pid: inp.proc.as_ref().map(|p| p.pid),
-                    exe: inp.proc.as_ref().and_then(|p| p.exe.clone()),
-                    comm: inp.proc.as_ref().and_then(|p| p.comm.clone()),
-                    proc_chain: inp.proc.as_ref().map(|p| p.chain.clone()).unwrap_or_default(),
-                    mode: None,
-                    base_hash: None,
-                    new_hash: None,
-                    diff_lines: None,
-                    diff_bytes: None,
-                    meta: None,
-                    note: (origin == PkgOrigin::Pm).then(|| "pkg".to_string()),
-                    diff: None,
-                    patch: None,
-                    content: None,
-                    stored_hash: None,
-                });
+                w.emit(&light_event(&inp, (origin == PkgOrigin::Pm).then(|| "pkg".to_string())));
             }
+        }
+        // throw-away browser profiles: counted only (the ransomware watch above has seen the event already)
+        if let Some(kind) = self.browser_profile_event(&inp) {
+            // a deleted profile file the state knows (from a scan) must not come back as a deletion in the next scan
+            if inp.op == Op::Delete && self.state.get(&inp.path).is_some() {
+                self.state.remove(&inp.path);
+            }
+            self.stats.lock().unwrap().browser_profile += 1;
+            self.browser.lock().unwrap_or_else(|e| e.into_inner()).entry(kind).or_insert((0, Instant::now())).0 += 1;
+            return false;
         }
         if inp.backend != Backend::Scan && inp.op != Op::Overflow {
             match self.hot_check(&inp.path, origin, inp.first_ts_ns) {
@@ -856,6 +972,7 @@ impl Processor {
     /// Send the collected package summaries once the installation is quiet for 10 s (or after 60 s at the latest).
     /// Called regularly by the monitor; `force` on shutdown.
     pub fn flush_pkg_summary(&self, force: bool) {
+        self.flush_browser(force);
         let groups = {
             let mut s = self.pkg_summary.lock().unwrap_or_else(|e| e.into_inner());
             if !s.due(force) {
@@ -1081,6 +1198,81 @@ mod tests {
         fn emit(&self, e: &Event) {
             self.0.lock().unwrap().push(e.clone());
         }
+    }
+
+    /// 0.9.15 (V4-01): PHP in an ignored cache folder reaches the local check, never the transmission; other ignored
+    /// files reach neither
+    #[test]
+    fn cache_code_goes_to_local_check_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = State::open(&dir.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let local = Arc::new(Mutex::new(Vec::new()));
+        let mut p = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(Collect(sent.clone())), Algo::Sha256);
+        p.cache_code = Some(Box::new(Collect(local.clone())));
+        for path in ["/var/www/shop/var/cache/prod_x/twig/ab/x.php", "/var/www/wp/wp-content/cache/page/x.php", "/var/www/shop/var/cache/prod_x/pools/x.cache",
+            "/var/log/nginx/x.php.log"] {
+            assert!(!p.process(input(path)), "{path}");
+        }
+        let mut scan = input("/var/www/shop/var/cache/prod_x/y.php");
+        scan.backend = Backend::Scan;
+        p.process(scan);
+        assert!(sent.lock().unwrap().is_empty(), "nothing transmitted");
+        let l: Vec<String> = local.lock().unwrap().iter().map(|e| e.path.clone()).collect();
+        assert_eq!(l, vec!["/var/www/shop/var/cache/prod_x/twig/ab/x.php", "/var/www/wp/wp-content/cache/page/x.php"]);
+        assert!(crate::policy::cache_code("/srv/app/var/cache/dev/Container.PHP") && !crate::policy::cache_code("/srv/app/var/cache/x.js"));
+    }
+
+    /// Throw-away browser profiles (0.9.15): only counted, with the RB-5 guard rails
+    #[test]
+    fn browser_profiles_are_summarized_with_guard_rails() {
+        assert_eq!(browser_profile_kind("/tmp/playwright_chromiumdev_profile-AbC123/Default/Preferences"), Some("/tmp/playwright_*"));
+        assert_eq!(browser_profile_kind("/tmp/puppeteer_dev_chrome_profile-W6xvAi/Default/History"), Some("/tmp/puppeteer_*"));
+        assert_eq!(browser_profile_kind("/tmp/.org.chromium.Chromium.x1Y2z3/SingletonCookie"), Some("/tmp/.org.chromium.*"));
+        assert_eq!(browser_profile_kind("/root/.cache/ms-playwright/chromium-1091/INSTALLATION_COMPLETE"), Some("~/.cache/ms-playwright"));
+        assert_eq!(browser_profile_kind("/home/dev/.cache/puppeteer/chrome/x"), Some("~/.cache/puppeteer"));
+        for p in ["/tmp/playwright_x", "/tmp/playwright_/x", "/tmp/playwright-transform-cache-0/a", "/tmp/evil/playwright_x/a",
+            "/home/dev/.cache/other/x", "/home/.cache/ms-playwright/x", "/var/www/tmp/playwright_x/a"] {
+            assert_eq!(browser_profile_kind(p), None, "{p}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = State::open(&dir.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();
+        let evs = Arc::new(Mutex::new(Vec::new()));
+        let p = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(Collect(evs.clone())), Algo::Sha256);
+        let browser = Some(ProcInfo { pid: 9, comm: Some("chrome-headless".into()), exe: Some("/root/.cache/ms-playwright/chromium_headless_shell-1169/chrome-linux/headless_shell".into()),
+            chain: vec!["chrome-headless".into(), "node".into(), "cron".into()], ..Default::default() });
+        let node = Some(ProcInfo { pid: 8, comm: Some("node".into()), exe: Some("/usr/bin/node".into()), chain: vec!["node".into(), "cron".into()], ..Default::default() });
+        let fake = Some(ProcInfo { pid: 7, comm: Some("chrome".into()), exe: Some("/tmp/chrome".into()), chain: vec!["chrome".into(), "bash".into()], ..Default::default() });
+        let prof = "/tmp/playwright_chromiumdev_profile-AbC123/Default";
+        let ev = |path: &str, op: Op, proc: &Option<ProcInfo>| Input { op, proc: proc.clone(), ..input(path) };
+        // counted: browser writes profile files, anyone deletes non-code files
+        assert!(p.browser_profile_event(&ev(&format!("{prof}/Preferences"), Op::Create, &browser)).is_some());
+        assert!(p.browser_profile_event(&ev(&format!("{prof}/Cookies-journal"), Op::Modify, &browser)).is_some());
+        assert!(p.browser_profile_event(&ev(&format!("{prof}/Preferences"), Op::Delete, &node)).is_some());
+        // full events: code files, other writers, a "chrome" from /tmp, scans, renames from outside, program starts
+        assert!(p.browser_profile_event(&ev(&format!("{prof}/payload.sh"), Op::Create, &browser)).is_none());
+        assert!(p.browser_profile_event(&ev(&format!("{prof}/libx.so.1"), Op::Delete, &node)).is_none());
+        assert!(p.browser_profile_event(&ev(&format!("{prof}/Preferences"), Op::Create, &node)).is_none());
+        assert!(p.browser_profile_event(&ev(&format!("{prof}/Preferences"), Op::Create, &fake)).is_none());
+        assert!(p.browser_profile_event(&ev(&format!("{prof}/Preferences"), Op::Create, &None)).is_none());
+        assert!(p.browser_profile_event(&Input { backend: Backend::Scan, ..ev(&format!("{prof}/Preferences"), Op::Create, &browser) }).is_none());
+        assert!(p.browser_profile_event(&Input { old_path: Some("/tmp/x.bin".into()), ..ev(&format!("{prof}/x.bin"), Op::Rename, &browser) }).is_none());
+        assert!(p.browser_profile_event(&ev(&format!("{prof}/x"), Op::Exec, &browser)).is_none());
+
+        // processing: 50 events → nothing individually, one summary on flush
+        for i in 0..50 {
+            p.process(ev(&format!("{prof}/Cache_{i}"), Op::Create, &browser));
+        }
+        assert!(evs.lock().unwrap().is_empty());
+        p.flush_pkg_summary(false);
+        assert!(evs.lock().unwrap().is_empty(), "summary at most hourly");
+        p.flush_pkg_summary(true);
+        let e = evs.lock().unwrap();
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].op, e[0].path.as_str(), e[0].diff_lines), (Op::Overflow, "/tmp/playwright_*", Some(50)));
+        assert!(e[0].note.as_deref().unwrap().contains("browser_profile"));
+        assert_eq!(p.stats.lock().unwrap().browser_profile, 50);
     }
 
     /// Re-check after a downgrade remembers the wall-clock start of the throttled period; a later spill in the same

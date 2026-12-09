@@ -54,6 +54,13 @@ pub struct Inventory {
     /// Web servers seen and access logs read (since 0.9.14) – a running web server without any access log read means
     /// web attacks go unseen; the control center shows a hint with the local fix (`tyrosecd weblog add`)
     pub web: WebInfo,
+    /// Health of the agent itself (since 0.9.15), filled in by the agent: `block` (IP blocks set/failed, last error),
+    /// `unit` (effective service limits, enabled, foreign drop-ins – see `selfguard`). Missing = older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<serde_json::Value>,
+    /// Part of `agent` whose change resends the inventory at once (state, not counters)
+    #[serde(skip)]
+    pub agent_state: String,
 }
 
 #[derive(Serialize, Debug, Default, Clone, PartialEq)]
@@ -485,6 +492,8 @@ pub fn collect_in(webroots: Vec<String>) -> Inventory {
         beacons: tyrosd_detect::beacon::last_hour(),
         apps,
         web: web(),
+        agent: None,
+        agent_state: String::new(),
     }
 }
 
@@ -550,6 +559,7 @@ app:{}:{}:{}:{}", a.kind, a.root, a.version, a.plugins.iter().map(|p| format!("{
     eg.sort();
     eg.dedup();
     s.push_str(&format!("\negress:{}", eg.join(",")));
+    s.push_str(&format!("\nagent:{}", inv.agent_state));
     s
 }
 

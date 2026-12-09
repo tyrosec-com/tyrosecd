@@ -779,16 +779,182 @@ fn apply_blocks(list: &[(IpAddr, u32)]) {
     }
     if have("nft") {
         nft_check_due(std::time::Instant::now());
-        if nft_ready().is_ok() {
-            for c in nft_batch_cmds(list) {
-                let _ = run("nft", &[&c]);
+        match nft_ready() {
+            Ok(()) => {
+                for c in nft_batch_cmds(list) {
+                    if let Err(e) = run("nft", &[&c]) {
+                        note_block(BlockOutcome::Failed(format!("restoring blocks: {e}")));
+                    }
+                }
             }
+            Err(e) => note_block(BlockOutcome::Failed(format!("restoring blocks: {e}"))),
         }
         return;
     }
     for (ip, secs) in list {
-        let _ = apply_block(ip, *secs);
+        if let Err(e) = apply_block(ip, *secs) {
+            note_block(BlockOutcome::Failed(format!("restoring blocks: {}", diagnose_block_error(ip, e))));
+        }
     }
+}
+
+/// Health of the IP blocks (0.9.15): counted since the agent started and sent with the inventory (`agent.block`), so
+/// the central server can say "blocking fails on this server" instead of only showing failed actions one by one
+/// (real-world case 08.12.2026: 161 of 161 blocks on one server failed silently with an iptables permission error).
+#[derive(serde::Serialize, Clone, Default, Debug, PartialEq)]
+pub struct BlockHealth {
+    /// blocks set
+    pub ok: u64,
+    /// blocks that failed technically (firewall command failed)
+    pub failed: u64,
+    /// refused because the block list was full
+    pub full: u64,
+    /// last technical error (with diagnosis) and its time (Unix seconds); kept until a block succeeds again
+    pub last_error: String,
+    pub last_error_at: i64,
+    pub last_ok_at: i64,
+}
+
+impl BlockHealth {
+    /// Blocking is broken right now: the last attempt failed technically
+    pub fn broken(&self) -> bool {
+        self.last_error_at > 0 && self.last_error_at >= self.last_ok_at
+    }
+}
+
+static BLOCK_HEALTH: Mutex<BlockHealth> =
+    Mutex::new(BlockHealth { ok: 0, failed: 0, full: 0, last_error: String::new(), last_error_at: 0, last_ok_at: 0 });
+
+pub enum BlockOutcome {
+    Ok,
+    Full,
+    Failed(String),
+}
+
+fn note_block(o: BlockOutcome) {
+    let mut h = BLOCK_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    record_block(&mut h, o, now_s());
+}
+
+fn record_block(h: &mut BlockHealth, o: BlockOutcome, now: i64) {
+    match o {
+        BlockOutcome::Ok => {
+            h.ok += 1;
+            h.last_ok_at = now;
+        }
+        BlockOutcome::Full => h.full += 1,
+        BlockOutcome::Failed(e) => {
+            h.failed += 1;
+            h.last_error = e.chars().take(400).collect();
+            h.last_error_at = now;
+        }
+    }
+}
+
+pub fn block_health() -> BlockHealth {
+    BLOCK_HEALTH.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Effective capabilities of the agent (bit numbers from linux/capability.h)
+fn has_cap(bit: u32) -> Option<bool> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let hex = s.lines().find_map(|l| l.strip_prefix("CapEff:"))?.trim();
+    Some(u64::from_str_radix(hex, 16).ok()? & (1u64 << bit) != 0)
+}
+
+/// iptables of the classic kind (own kernel tables, needs the `ip_tables` module) rather than the nftables wrapper
+fn iptables_legacy(tool: &str) -> bool {
+    let v = Command::new(tool).arg("-V").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    !v.contains("nf_tables")
+}
+
+/// Kernel table module loaded? `/proc/net/ip_tables_names` exists only while `ip_tables` is loaded (or built in)
+fn iptables_module_loaded(v6: bool) -> bool {
+    Path::new(if v6 { "/proc/net/ip6_tables_names" } else { "/proc/net/ip_tables_names" }).exists()
+}
+
+/// Failed block → error text with the probable cause. Only runs on failure (no extra processes per block). The agent
+/// cannot load kernel modules (no CAP_SYS_MODULE, `ProtectKernelModules`): classic iptables without a loaded
+/// `ip_tables` module therefore fails – `tyrosecd actions refresh` (local, as root) loads it.
+fn diagnose_block_error(ip: &IpAddr, e: String) -> String {
+    if have("nft") {
+        return e;
+    }
+    let tool = if ip.is_ipv4() { "iptables" } else { "ip6tables" };
+    if !have(tool) {
+        return e;
+    }
+    let yn = |b: Option<bool>| match b {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "?",
+    };
+    let legacy = iptables_legacy(tool);
+    let module = iptables_module_loaded(!ip.is_ipv4());
+    let mut s = format!(
+        "{e} [diagnosis: iptables {}, kernel module {} loaded: {}, CAP_NET_ADMIN: {}, CAP_NET_RAW: {}, /run/xtables.lock: {}]",
+        if legacy { "legacy" } else { "nf_tables" },
+        if ip.is_ipv4() { "ip_tables" } else { "ip6_tables" },
+        yn(Some(module)),
+        yn(has_cap(12)),
+        yn(has_cap(13)),
+        if Path::new("/run/xtables.lock").exists() { "present" } else { "missing" }
+    );
+    if legacy && !module {
+        s.push_str(" – the agent may not load kernel modules; run once as root: tyrosecd actions refresh");
+    }
+    s
+}
+
+/// Kernel modules classic iptables needs for blocks, if they are missing (nothing to do with nftables or the nftables
+/// wrapper). Used by `tyrosecd actions enable|refresh` (local, as root, outside the service hardening).
+pub fn missing_block_modules() -> Vec<&'static str> {
+    if have("nft") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (tool, v6, module) in [("iptables", false, "ip_tables"), ("ip6tables", true, "ip6_tables")] {
+        if have(tool) && iptables_legacy(tool) && !iptables_module_loaded(v6) {
+            out.push(module);
+        }
+    }
+    out
+}
+
+/// Load the missing iptables modules now and at every boot (`/etc/modules-load.d/tyrosecd.conf`). Only for
+/// `block_ip` and only from the local command line – the service itself never loads modules.
+pub fn load_block_modules() -> Option<String> {
+    let missing = missing_block_modules();
+    if missing.is_empty() {
+        return None;
+    }
+    let mut loaded = Vec::new();
+    for m in &missing {
+        if Command::new("modprobe").arg(m).status().is_ok_and(|s| s.success()) {
+            loaded.push(*m);
+        }
+    }
+    if loaded.is_empty() {
+        return Some(format!("iptables kernel module(s) {} not loaded and loading failed – IP blocks will fail", missing.join(", ")));
+    }
+    let conf = "/etc/modules-load.d/tyrosecd.conf";
+    let mut all: Vec<String> = std::fs::read_to_string(conf)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| ["ip_tables", "ip6_tables"].contains(l))
+        .map(String::from)
+        .collect();
+    all.extend(loaded.iter().map(|m| m.to_string()));
+    all.sort();
+    all.dedup();
+    let body = format!("# Written by \"tyrosecd actions enable|refresh\": iptables tables for IP blocks (block_ip)\n{}\n", all.join("\n"));
+    let persisted = std::fs::create_dir_all("/etc/modules-load.d").and_then(|_| std::fs::write(conf, body)).is_ok();
+    Some(format!(
+        "iptables kernel module(s) {} loaded for IP blocks{}",
+        loaded.join(", "),
+        if persisted { format!(" (also at boot: {conf})") } else { String::new() }
+    ))
 }
 
 /// Most blocks with the firewall in use
@@ -909,8 +1075,21 @@ fn block_ip(ip: &str, secs: u32, data_dir: &str, central_host: &str) -> Result<S
         return Err(why);
     }
     let _g = BLOCKS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    block_room(&load_blocks(data_dir), &addr.to_string(), now_s(), max_blocks())?;
-    let how = apply_block(&addr, secs)?;
+    if let Err(e) = block_room(&load_blocks(data_dir), &addr.to_string(), now_s(), max_blocks()) {
+        note_block(BlockOutcome::Full);
+        return Err(e);
+    }
+    let how = match apply_block(&addr, secs) {
+        Ok(h) => {
+            note_block(BlockOutcome::Ok);
+            h
+        }
+        Err(e) => {
+            let e = diagnose_block_error(&addr, e);
+            note_block(BlockOutcome::Failed(e.clone()));
+            return Err(e);
+        }
+    };
     let mut b: Vec<Block> = load_blocks(data_dir).into_iter().filter(|x| x.ip != addr.to_string()).collect();
     b.push(Block { ip: addr.to_string(), until: if secs > 0 { now_s() + secs as i64 } else { 0 } });
     save_blocks(data_dir, &b);
@@ -1033,6 +1212,21 @@ mod tests {
 
     fn sha(b: &[u8]) -> [u8; 32] {
         Sha256::digest(b).into()
+    }
+
+    #[test]
+    fn block_health_counts_and_remembers_the_last_error() {
+        let mut h = BlockHealth::default();
+        assert!(!h.broken());
+        record_block(&mut h, BlockOutcome::Failed("iptables: Permission denied".into()), 100);
+        record_block(&mut h, BlockOutcome::Full, 101);
+        assert!(h.broken());
+        assert_eq!((h.ok, h.failed, h.full, h.last_error_at), (0, 1, 1, 100));
+        record_block(&mut h, BlockOutcome::Ok, 200);
+        assert!(!h.broken(), "a block worked again");
+        assert_eq!(h.last_error, "iptables: Permission denied", "last error kept for the record");
+        record_block(&mut h, BlockOutcome::Failed("x".repeat(1000)), 300);
+        assert!(h.broken() && h.last_error.len() == 400);
     }
 
     #[test]

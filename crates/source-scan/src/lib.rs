@@ -6,7 +6,7 @@
 //! Memory: the file list is streamed (no vector of all paths); the
 //! state lives in the processor's `State` (embedded database).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
@@ -36,10 +36,59 @@ pub struct ScanConfig {
     pub max_depth: Option<usize>,
     /// Note attached to reported events (origin of the scan, e.g. `hot_rescan`)
     pub note: Option<String>,
+    /// Pace and scope of the scan (0.9.15)
+    pub pace: Pace,
+}
+
+/// Pace of a scan (0.9.15). Background re-checks after an overflow or a restart used to run on all threads without a
+/// pause (real-world case, 8.7 million files: 35–74 % of a core for 15 minutes after a restart, 1–2 minute peaks after every
+/// overflow); a paced scan runs on one thread and sleeps so it is busy at most `duty_pct` % of the time.
+#[derive(Clone, Debug)]
+pub struct Pace {
+    /// busy at most this share of the wall time (percent, 1–99); None = as fast as allowed
+    pub duty_pct: Option<u8>,
+    /// abort as soon as this is set (a long paced scan must not delay the agent's stop); an aborted scan reports no
+    /// deletions and never completes the baseline
+    pub stop: Option<&'static AtomicBool>,
+    /// look for deleted files below the roots (off for depth-limited looks at the top of a home directory)
+    pub deletes: bool,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace { duty_pct: None, stop: None, deletes: true }
+    }
+}
+
+/// Sleeps so that work takes at most `pct` % of the wall time (checked every 256 entries)
+struct Duty {
+    pct: u32,
+    n: AtomicU64,
+    since: std::sync::Mutex<Instant>,
+}
+
+impl Duty {
+    fn tick(&self) {
+        if self.n.fetch_add(1, Ordering::Relaxed) % 256 != 255 {
+            return;
+        }
+        let mut s = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = s.elapsed();
+        std::thread::sleep(pause_for(busy, self.pct));
+        *s = Instant::now();
+    }
+}
+
+/// Pause after `busy` of work so that the work makes `pct` % of the time
+pub fn pause_for(busy: Duration, pct: u32) -> Duration {
+    let pct = pct.clamp(1, 99);
+    (busy * (100 - pct) / pct).min(Duration::from_secs(10))
 }
 
 #[derive(Serialize, Debug, Default)]
 pub struct ScanReport {
+    /// stopped before the end (agent stopping)
+    pub aborted: bool,
     pub baseline: bool,
     pub files: u64,
     pub hashed: u64,
@@ -124,8 +173,12 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
     let since_ns = cfg.unknown_since.map(tyrosd_core::processor::unix_ns);
 
     let low_prio = cfg.low_prio;
+    let duty = cfg.pace.duty_pct.map(|p| Duty { pct: p as u32, n: AtomicU64::new(0), since: std::sync::Mutex::new(Instant::now()) });
+    let stopped = || cfg.pace.stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    // paced: one thread (the pause then really leaves the CPU idle)
+    let threads = if duty.is_some() { 1 } else { cfg.threads.max(1) };
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.threads.max(1))
+        .num_threads(threads)
         .start_handler(move |_| {
             if low_prio {
                 set_low_prio();
@@ -148,6 +201,12 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
             });
         pool.install(|| {
             walker
+                .take_while(|_| !stopped())
+                .inspect(|_| {
+                    if let Some(d) = &duty {
+                        d.tick();
+                    }
+                })
                 .filter_map(|r| match r {
                     Ok(e) => Some(e),
                     Err(_) => {
@@ -206,10 +265,17 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
         });
     }
 
-    // Deleted files: known paths under the roots that no longer exist
-    if !baseline {
+    rep.aborted = stopped();
+    // Deleted files: known paths under the roots that no longer exist (not after an abort: the walk was incomplete)
+    if !baseline && cfg.pace.deletes && !rep.aborted {
         for root in &cfg.roots {
-            for p in proc.state.missing_under(root)? {
+            let tick = || {
+                if let Some(d) = &duty {
+                    d.tick();
+                }
+                !stopped()
+            };
+            for p in proc.state.missing_under_paced(root, tick)? {
                 proc.process(Input {
                     ts_ns: tyrosd_core::now_ns(),
                     first_ts_ns: tyrosd_core::now_ns(),
@@ -225,7 +291,8 @@ pub fn scan(cfg: &ScanConfig, proc: &Processor) -> Result<ScanReport> {
             }
         }
     }
-    rep.state_bytes = save_state(proc, true)?;
+    // an aborted first scan must not complete the baseline
+    rep.state_bytes = save_state(proc, !rep.aborted)?;
     rep.files = files.into_inner();
     rep.hashed = hashed.into_inner();
     rep.bytes_hashed = bytes.into_inner();
@@ -266,7 +333,33 @@ mod tests {
             unknown_since: since,
             max_depth: Some(1),
             note: Some("hot_rescan".into()),
+            pace: Pace::default(),
         }
+    }
+
+    #[test]
+    fn paced_scan_pauses_and_stops() {
+        assert_eq!(pause_for(Duration::from_millis(100), 25), Duration::from_millis(300));
+        assert_eq!(pause_for(Duration::from_millis(100), 50), Duration::from_millis(100));
+        assert_eq!(pause_for(Duration::from_secs(60), 1), Duration::from_secs(10), "bounded");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("r");
+        std::fs::create_dir_all(&root).unwrap();
+        let (proc, evs) = setup(&tmp);
+        for i in 0..20 {
+            std::fs::write(root.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let base = ScanConfig { unknown_since: None, max_depth: None, note: None, ..cfg(&root.to_string_lossy(), None) };
+        // stop already set: nothing walked, nothing deleted, reported as aborted
+        static STOPPED: AtomicBool = AtomicBool::new(true);
+        let r = scan(&ScanConfig { pace: Pace { duty_pct: Some(50), stop: Some(&STOPPED), deletes: true }, ..base.clone() }, &proc).unwrap();
+        assert!(r.aborted);
+        assert_eq!(evs.lock().unwrap().len(), 0);
+        // paced, not stopped: same result as a normal scan
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        let r = scan(&ScanConfig { pace: Pace { duty_pct: Some(50), stop: Some(&RUNNING), deletes: true }, ..base }, &proc).unwrap();
+        assert!(!r.aborted);
+        assert_eq!(evs.lock().unwrap().len(), 20);
     }
 
     fn setup(tmp: &tempfile::TempDir) -> (Processor, Arc<Mutex<Vec<Event>>>) {

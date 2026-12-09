@@ -3,6 +3,74 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.15
+- Exceptions by program name now need the program path. The process name (`comm`) is chosen by whoever starts a
+  program (`ln -s /bin/bash /tmp/csf`), and the agent's lists are public. Ransomware exemptions (rsync, tar, restic,
+  wp …), routine discovery by monitoring and login-banner programs (including the `check_` prefix and `run-parts`),
+  firewall managers, scheduled jobs and the mail-server list of the spam check count only when the program file – or,
+  for an interpreter, the script on its command line as recorded at the start – lies in a system folder (`/usr`, `/bin`,
+  `/sbin`, `/lib`, `/usr/local`, `/opt`, `/snap`, `/etc/update-motd.d`, `/etc/cron.*`), is owned by root, is not
+  writable by group/others and carries that name. wp-cli started through `/usr/bin/env php` is recognised by its script.
+- PHP code in application cache folders (`*/var/cache/*`, `*/wp-content/cache/*`) is no longer invisible. The folders
+  stay excluded from transmission (frameworks write PHP there all the time), but every PHP write there is checked
+  locally and reported only on a finding: strong web-shell patterns or high/critical YARA signatures in the content
+  (at most 300 files a minute, the rest is counted), and a program other than the application's own PHP or web server
+  writing PHP there as the web server account or under the web server (`cache_code_written`). The periodic check now
+  also scans PHP files in `cache` folders (strong patterns only, at most 20,000 per webroot). Real time needs fanotify.
+- Backups deleted (T1490): one program deleting 10 or more files in backup folders or repositories (`backup`,
+  `backups`, `snapshots`, `dump`, `borg`, `restic`, `vzdump`, UpdraftPlus … or `*backup*` file names) within a minute,
+  and backup tools deleting snapshots or repositories (`restic forget`, `borg delete`, `duplicity remove-*`,
+  `rdiff-backup --remove-older-than`, `zfs destroy …@…`, `btrfs subvolume delete`, `snapper delete`,
+  `timeshift --delete`, `proxmox-backup-client forget|prune`) are reported (`backup_deleted`, high) unless the program
+  runs under cron/anacron/run-parts/atd (verified by program path) or in a systemd service that has a timer unit on
+  disk (transient timers in /run do not count).
+- Disks in use overwritten or formatted (T1561): `dd of=`, `shred`, `wipefs -a`, `blkdiscard`, `mkfs`, `sgdisk --zap-all`
+  on a block device that is mounted, used as swap or holds LVM/RAID/dm-crypt (`disk_wipe`, critical). New, unused
+  disks being prepared stay quiet.
+- SSH logins carry a new field `password` (protocol tag 12, optional): true for `password` and for
+  `keyboard-interactive` when sshd's PAM stack has no one-time-code or second-factor module (Google Authenticator,
+  OATH, Duo, YubiKey, U2F, privacyIDEA, RADIUS …) – then PAM asks for nothing but the password.
+- Docker CLI plugins (`/root/.docker/cli-plugins/docker-*`, `/home/<user>/.docker/cli-plugins/docker-*`) are no longer
+  "program in a hidden folder" when the parent's program is `/usr/bin/docker` (by path). Other parents, other hidden
+  folders and web-account homes still count.
+- Web probing statistics carry the web server's answer per path (B7): status codes and the smallest/largest response
+  size, as a third element `{"st": {…}, "b": [min, max]}` that older central servers ignore.
+- Unambiguous web attacks are marked (B8): SQL injection with `UNION SELECT`, `EXTRACTVALUE`/`UPDATEXML`, `SLEEP(n)`
+  or `WAITFOR DELAY`; download-and-run commands, `${IFS}`, Log4Shell, Shellshock; `/etc/passwd`, `/proc/self/environ`;
+  PHP-CGI argument injection. The path gets `"sure": true`, the address a count `"sure"`, and the statistics go out
+  within 2 seconds instead of 15, so the central server can block at the first such request. Generic matches (e.g.
+  `;id`, `AND 1=1--`, XSS, scanner user agents) are not marked.
+- The kernel module check and the USB storage inventory work again. The service hardening (`ProtectKernelModules`)
+  hides the module directory from the agent, so both had silently never run ("modules.dep missing", USB driver "none"
+  on every server). The module directory is now read through the root of PID 1 (read only); without it, loaded
+  modules are still checked by their taint flags (out-of-tree/unsigned). The hardening stays as it is.
+- IP blocks: failures are now a health value. The inventory carries `agent.block` (blocks set, failed, refused because
+  the list was full, last error and when), so the control center can say "blocking fails on this server" instead of
+  showing failed actions one by one. A failing iptables block comes with a diagnosis (iptables variant, kernel table
+  module loaded, capabilities, lock file). The agent itself may not load kernel modules; `tyrosecd actions
+  enable|refresh` (local, as root) now loads the `ip_tables`/`ip6_tables` modules classic iptables needs when
+  `block_ip` is enabled and nftables is not available, and lists them in `/etc/modules-load.d/tyrosecd.conf`.
+- Self-protection: the agent notices when it is throttled or switched off without being stopped – cgroup limits
+  below the lowest installer values (memory, CPU quota, tasks), the service disabled or masked, drop-ins it did not
+  write (also runtime ones under `/run/systemd/…` and `systemctl set-property --runtime`, and global `service.d`
+  drop-ins with resource settings) – and when it was frozen (cgroup freezer, SIGSTOP; suspend is not counted).
+  Reported once per new finding as `agent_throttled` / `agent_suspended`; the current values are in the inventory
+  (`agent.unit`). Reads files only, starts no process.
+- Stop report: the agent's own read-only calls (`systemctl show tyrosecd.service …` from the unit check) are never
+  named as the one who stopped it. When the stop is part of a shutdown or reboot (shutdown command, scheduled
+  shutdown, systemd shutdown job or state "stopping"), the report says `System: shutting down (…)`.
+- Throw-away browser profiles (`/tmp/playwright_*`, `/tmp/puppeteer_*`, `/tmp/.org.chromium.*`,
+  `~/.cache/ms-playwright`, `~/.cache/puppeteer`) are counted and sent as one summary per kind and hour instead of
+  one event per file (a Playwright watchdog caused ~64,000 events in 3 days on one server). Only non-code files, and
+  creating/changing only by a browser process not running from a temp folder; code files, other writers, scans and
+  program starts from these folders stay fully reported.
+- Re-checks after a queue overflow, a restart or the regular interval no longer walk every scan root at full speed.
+  The security-relevant roots (`/etc`, cron, system programs and units, `/usr/local`, `/boot`, temp folders, the top
+  of home directories and `.ssh`) are checked right away as before; the remaining roots (e.g. `/home`, `/var/www`,
+  `/opt`) are checked in the background on one thread, paced to a quarter of a core, after overflows at most once an
+  hour, and abort cleanly when the agent stops. Webroots keep their own re-check after an overflow. The first scan
+  after installation is unchanged.
+
 ## 0.9.14
 - The iptables fallback keeps up to 500 IP blocks instead of 200 (nftables stays at 5000), so preventive blocklist
   blocks no longer fill the list and crowd out blocks of real attackers.

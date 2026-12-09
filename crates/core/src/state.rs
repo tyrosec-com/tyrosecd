@@ -449,6 +449,12 @@ impl State {
     /// Known paths below `root` whose file no longer exists.
     /// Walks the sorted table without loading all paths into RAM.
     pub fn missing_under(&self, root: &str) -> Result<Vec<String>> {
+        self.missing_under_paced(root, || true)
+    }
+
+    /// Like `missing_under`; `tick` is called per known path and may pause (paced scans, 0.9.15) or end the search
+    /// early by returning false (the paths found so far are returned).
+    pub fn missing_under_paced(&self, root: &str, mut tick: impl FnMut() -> bool) -> Result<Vec<String>> {
         self.flush(false)?;
         let prefix = if root == "/" { "/".to_string() } else { format!("{}/", root.trim_end_matches('/')) };
         let mut out = Vec::new();
@@ -457,7 +463,7 @@ impl State {
         for item in t.range(prefix.as_str()..)? {
             let (k, _) = item?;
             let k = k.value();
-            if !k.starts_with(&prefix) {
+            if !k.starts_with(&prefix) || !tick() {
                 break;
             }
             if std::fs::symlink_metadata(k).is_err() {

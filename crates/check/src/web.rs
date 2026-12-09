@@ -99,7 +99,21 @@ fn is_strong(name: &str) -> bool {
     rules().iter().any(|r| r.name == name && r.strong)
 }
 
-const SKIP_DIRS: &[&str] = &["node_modules", ".git", "cache", ".cache"];
+/// At least one of the matched rules is a strong one (cache folders, V4-01: weak pairs are noise in generated code)
+pub fn any_strong(hits: &[&str]) -> bool {
+    hits.iter().any(|h| is_strong(h))
+}
+
+const SKIP_DIRS: &[&str] = &["node_modules", ".git", ".cache"];
+
+/// 0.9.15 (V4-01): folders named `cache` (Symfony/Shopware `var/cache`, `wp-content/cache` …) are no longer skipped – a
+/// backdoor there is loaded on every request. Only PHP files, only strong patterns, at most this many per webroot (a
+/// Shopware cache holds tens of thousands of generated files).
+const CACHE_SCAN_MAX: usize = 20_000;
+
+fn in_cache_dir(rel: &std::path::Path) -> bool {
+    rel.parent().is_some_and(|d| d.components().any(|c| c.as_os_str() == "cache"))
+}
 
 /// Root of the Nextcloud installation containing `path` (has `version.php`, `occ` and `core/signature.json` or `apps/`)
 fn nextcloud_root(path: &str) -> Option<std::path::PathBuf> {
@@ -159,8 +173,11 @@ pub fn check(ctx: &mut Ctx) {
     let mut hits_total = 0usize;
     let webroots = ctx.cfg.webroots.clone();
     let mut nc_cache: NcCache = Default::default();
+    let mut cache_scanned = 0usize;
+    let mut cache_skipped = 0usize;
     for w in &webroots {
         detect_apps(ctx, w);
+        let mut cache_budget = CACHE_SCAN_MAX;
         let mut it = walkdir::WalkDir::new(w).follow_links(false).into_iter();
         while let Some(Ok(e)) = it.next() {
             let p = e.path().to_string_lossy().into_owned();
@@ -185,8 +202,29 @@ pub fn check(ctx: &mut Ctx) {
             if !php && !js {
                 continue;
             }
+            let cache = in_cache_dir(e.path().strip_prefix(w).unwrap_or(e.path()));
+            if cache {
+                if !php {
+                    continue;
+                }
+                if cache_budget == 0 {
+                    cache_skipped += 1;
+                    continue;
+                }
+                cache_budget -= 1;
+                cache_scanned += 1;
+            }
             scanned += 1;
             let hits = scan_file(&p);
+            if cache && !any_strong(&hits) {
+                continue;
+            }
+            if cache {
+                hits_total += 1;
+                ctx.add(Severity::High, Category::Web, "web_pattern", "Suspicious PHP code in a cache folder (web shell pattern)", Some(p),
+                    Some(format!("Pattern: {} – generated cache code is loaded on every request; a backdoor there survives a cleanup of the code folders", hits.join(", "))));
+                continue;
+            }
             if !hits.is_empty() {
                 hits_total += 1;
                 let title = if js && !php { "Suspicious JavaScript code (skimmer pattern)" } else { "Suspicious PHP code (web shell pattern)" };
@@ -216,6 +254,10 @@ pub fn check(ctx: &mut Ctx) {
         git_check(ctx, w);
     }
     ctx.stat("web_files_pattern_scanned", scanned);
+    ctx.stat("web_cache_php_scanned", cache_scanned);
+    if cache_skipped > 0 {
+        ctx.stat("web_cache_php_skipped", cache_skipped);
+    }
     ctx.stat("web_files_pattern_hits", hits_total);
 }
 
@@ -334,6 +376,30 @@ mod tests {
         assert!(!scan_bytes(b"<?php $_REQUEST['a']($_REQUEST['b']);", true, false).is_empty());
         assert!(!scan_bytes(b"<?php /* FilesMan */", true, false).is_empty());
     }
+    /// 0.9.15 (V4-01): cache folders are checked – PHP only, strong patterns only
+    #[test]
+    fn cache_folders_strong_patterns_only() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("shop");
+        let cache = root.join("var/cache/prod_x/twig/ab");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("shell.php"), "<?php @eval(base64_decode($_POST['x']));").unwrap();
+        // generated code with two weak hints (long hex escapes, create_function) – counted outside caches, not inside
+        let weak = format!("<?php $a = \"{}\"; $f = create_function('$x', 'return $x;');", "\\x41".repeat(30));
+        std::fs::write(cache.join("compiled.php"), &weak).unwrap();
+        std::fs::write(cache.join("page.html"), "<script>eval(function(p,a,c,k,e,d){return p})</script>").unwrap();
+        std::fs::write(root.join("weak.php"), &weak).unwrap();
+        let cfg = crate::CheckConfig { webroots: vec![root.to_string_lossy().into_owned()], ..Default::default() };
+        let mut ctx = Ctx { cfg, report: Default::default(), pkgs: crate::pkg::PackageDb::load("/nonexistent-root"), verified: Default::default() };
+        check(&mut ctx);
+        let mut found: Vec<(String, Severity)> = ctx.report.findings.iter().filter(|f| f.check == "web_pattern")
+            .map(|f| (f.path.clone().unwrap_or_default().rsplit('/').next().unwrap_or("").to_string(), f.severity)).collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(found.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), vec!["shell.php", "weak.php"]);
+        assert_eq!(found[0].1, Severity::High);
+        assert_eq!(ctx.report.stats.get("web_cache_php_scanned").and_then(|v| v.as_u64()), Some(2));
+    }
+
     #[test]
     fn clean_php() {
         assert!(scan_bytes(b"<?php echo esc_html( get_the_title() ); $x = base64_decode($y);", true, false).is_empty());

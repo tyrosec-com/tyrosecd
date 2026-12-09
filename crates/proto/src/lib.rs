@@ -554,6 +554,11 @@ pub struct LoginEvent {
     /// Start of the aggregation window
     #[prost(int64, tag = "11")]
     pub first_ts_ns: i64,
+    /// 0.9.15: the user typed a password – method `password`, or `keyboard-interactive` through PAM when sshd's PAM stack
+    /// has no one-time-code module (then PAM asks for nothing but the password). Agents before 0.9.15 leave it false;
+    /// the central server then only knows `method`.
+    #[prost(bool, tag = "12")]
+    pub password: bool,
 }
 
 /// Server inventory (services, processes, ports, firewall) as JSON (see tyrosd-inventory)

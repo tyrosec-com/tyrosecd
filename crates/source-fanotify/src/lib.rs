@@ -571,7 +571,8 @@ impl FanotifySource {
                     }
                     continue;
                 }
-                if self.policy.mode_for(&path) == ContentMode::Ignore {
+                // 0.9.15 (V4-01): PHP in ignored cache folders goes on to the processor's local check (not transmitted)
+                if self.policy.mode_for(&path) == ContentMode::Ignore && !tyrosd_core::policy::cache_code(&path) {
                     continue;
                 }
                 let proc = Some(self.proc(pid));

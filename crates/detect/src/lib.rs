@@ -78,6 +78,23 @@ pub fn odd_exe(exe: &str, pid: Option<i32>) -> Option<&'static str> {
     None
 }
 
+/// The program is a mail server (`MTA`) – decided by its program file, which must be a system program (RB-1, 0.9.15):
+/// a spam script named `postfix` or copied to `/tmp/exim4` is no mail server
+fn mail_server(exe: &str, cmdline: &str, file_ok: &dyn Fn(&str) -> bool) -> bool {
+    trust::program_identity(exe, cmdline, file_ok).is_some_and(|f| MTA.contains(&base(&f)))
+}
+
+/// 0.9.15: Docker CLI plugin (`/root/.docker/cli-plugins/docker-compose`) – the documented folder for a user's own CLI
+/// plugins, the docker CLI starts them as child processes (live 08.12.2026: `docker-compose ← docker ← bash ← sshd` as
+/// "program in a hidden folder"). Exempt only if the parent's program is the docker CLI by **path** (`/usr/bin/docker`;
+/// a process merely named docker does not count) and the plugin is a `docker-<name>` file directly in the plugin folder
+/// of root or of a user under /home (not in a web account's home such as /var/www/.docker).
+fn docker_cli_plugin(exe: &str, parent_exe: Option<&str>) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let plugin = R.get_or_init(|| Regex::new(r"^(?:/root|/home/[A-Za-z0-9._-]+)/\.docker/cli-plugins/docker-[a-z0-9][a-z0-9_-]{0,40}$").unwrap());
+    matches!(parent_exe, Some("/usr/bin/docker" | "/bin/docker")) && plugin.is_match(exe) && !exe.contains("/../")
+}
+
 /// typical mining pool ports
 /// (without 5555/6666/7777/9000 – legitimate services such as MinIO, Portainer, php-fpm often run there)
 const MINING_PORTS: &[u16] = &[3333, 3334, 3357, 4444, 14433, 14444, 20580, 45560, 45700];
@@ -209,6 +226,37 @@ fn web_accounts_from(passwd: &str) -> Vec<(u32, String)> {
             (uid != 0 && WEB_ACCOUNTS.contains(f.first()?)).then(|| (uid, f[0].to_string()))
         })
         .collect()
+}
+
+/// V4-01 (0.9.15): PHP written into an application cache folder (`policy::cache_code`) by a program that is not the
+/// application itself, in web context. The application writes its cache through PHP (php-fpm, php-cgi, mod_php inside
+/// apache2/httpd, LiteSpeed, FrankenPHP, `php bin/console cache:warmup`); a shell, `cp`, `wget`, `python` … running as
+/// the web server account or under the web server is how a web shell plants a backdoor there. Not in web context
+/// (root or a deploy user copying a release, an admin via `sudo -u www-data` from SSH) → no report.
+/// `exe`: program of the writer, `chain`: names [writer, parent, …], `web_account`: writer runs as a web server account.
+/// Returns the severity (critical under the web server, high as web server account).
+pub fn foreign_cache_writer(exe: &str, chain: &[String], web_account: bool) -> Option<&'static str> {
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+    if exe.is_empty() {
+        return None; // writer unknown: no claim either way
+    }
+    let web_chain = chain.iter().skip(1).any(|c| is_web(c));
+    let login = chain.iter().any(|c| matches!(c.as_str(), "sshd" | "sshd-session" | "login" | "sudo" | "su"));
+    if !web_chain && (!web_account || login) {
+        return None;
+    }
+    let b = base(exe);
+    let sys = ["/usr/", "/opt/", "/bin/", "/sbin/"].iter().any(|d| exe.starts_with(d)) && !exe.contains("/../");
+    let app = is_web(b) || b.starts_with("php") || b.starts_with("lsphp") || b.starts_with("litespeed") || b.starts_with("lshttpd") || b == "unitd";
+    if sys && app {
+        return None;
+    }
+    Some(if web_chain { "critical" } else { "high" })
+}
+
+/// The process runs (real user) as a web server account → its name (public for the cache-folder check in the agent)
+pub fn web_account_of(pid: i32) -> Option<String> {
+    web_account(pid)
 }
 
 /// The process runs (real user) as a web server account → its name
@@ -558,7 +606,11 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
     if MALWARE.contains(&exe.as_str()) || MALWARE.contains(&p.comm.as_str()) {
         return Some(det("known_malware", "critical", format!("Known malware started: {}", p.comm), p.cmdline.clone(), &p, chain, p.comm.clone()));
     }
-    if let Some(why) = odd_exe(&p.exe, (!p.gone).then_some(pid as i32)).filter(|_| !runc_self_clone(&p.exe, &parents)) {
+    let parent_exe = || proc::info(p.ppid).map(|i| i.exe);
+    if let Some(why) = odd_exe(&p.exe, (!p.gone).then_some(pid as i32))
+        .filter(|_| !runc_self_clone(&p.exe, &parents))
+        .filter(|_| !docker_cli_plugin(&p.exe, parent_exe().as_deref()))
+    {
         // package management (verified program, process or ancestor) or the agent itself
         if !trust::installer_ancestor(anc, 16) && !trust::own_descendant(anc, 16) {
             let web = parents.iter().any(|c| is_web(c));
@@ -584,7 +636,7 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
         if let Some(acc) = &web_user {
             let verb = behavior::recon_verb(&p.cmdline)
                 .or_else(|| behavior::recon_verb(&format!("{} {}", p.comm, p.cmdline.split_once(' ').map(|x| x.1).unwrap_or(""))));
-            if let Some(v) = verb.filter(|v| behavior::strong_recon(v)).filter(|_| !behavior::routine_recon(&chain)) {
+            if let Some(v) = verb.filter(|v| behavior::strong_recon(v)).filter(|_| !behavior::routine_recon(&proc::trusted_chain(pid, 6))) {
                 return Some(det("web_user_recon", "high", format!("Web server account runs a discovery command: {v}"),
                     format!("{}\nUser: {acc} (web server account, started outside the web server)\nWeb applications do not look up users, addresses or routes with such commands – typical of an intruder with a shell as the web user", p.cmdline),
                     &p, chain, web_user_key(acc, &v, &p.comm)));
@@ -655,13 +707,25 @@ Program: {}
     }
     // firewall rules flushed by the firewall manager itself (ufw reload, fail2ban, Docker) are routine; one report per
     // kind and 10 minutes (key = kind) – `ufw disable` alone flushes some 40 chains
-    if let Some(what) = b::impairment(c).filter(|_| !b::firewall_manager(chain)) {
+    // exceptions by parent name only for parents whose program is a system program of that name (RB-1, 0.9.15)
+    let trusted = || proc::trusted_chain(pid, 6);
+    if let Some(what) = b::impairment(c).filter(|_| !b::firewall_manager(&trusted())) {
         // key = kind, for service stops/kills also the service (see behavior::impairment_target)
         let key = match b::impairment_target(c).filter(|_| what.contains("service")) {
             Some(svc) => format!("{what}: {svc}"),
             None => what.to_string(),
         };
         return Some(d("defense_impairment", sev("high"), format!("Logging or protection switched off: {}", short(80)), what, key));
+    }
+    // 0.9.15 (V4-06): a disk in use overwritten or formatted (T1561); backups or snapshots deleted with the backup tool
+    // outside a scheduled job (T1490 – rotation runs from cron or a systemd timer)
+    if let Some((what, dev)) = b::disk_wipe(c, &b::device_in_use) {
+        return Some(d("disk_wipe", "critical", format!("Disk in use overwritten or formatted: {dev}"),
+            &format!("{what} – the data on it (file systems, LVM, RAID) is destroyed; typical of wipers"), format!("{dev}|{}", p.comm)));
+    }
+    if let Some(what) = b::backup_tool_delete(c).filter(|_| !b::scheduled_job(pid, &trusted())) {
+        return Some(d("backup_deleted", sev("high"), format!("Backups deleted: {}", short(80)),
+            &format!("{what} by hand (not from cron or a systemd timer) – attackers delete backups before encrypting or wiping"), short(80)));
     }
     if b::proc_mem(c) {
         return Some(d("proc_mem_access", sev("high"), format!("Process memory read via /proc: {}", p.comm),
@@ -681,7 +745,7 @@ Program: {}
     if let Some(what) = b::history_tamper(c) {
         return Some(d("history_tampered", sev("medium"), format!("Command history cleared or switched off: {}", short(80)), what, what.to_string()));
     }
-    if b::security_discovery_in(c, chain, web) {
+    if b::security_discovery(c) && b::security_discovery_in(c, &trusted(), web) {
         return Some(d("security_discovery", sev("medium"), "Search for installed security software".into(), "Attackers check which protection runs before they act", short(80)));
     }
     if let Some((rule, s, what)) = b::exfil(c) {
@@ -701,7 +765,7 @@ Program: {}
             "A script interpreter fetches something from the network and executes it in the same command – typical of droppers", short(80)));
     }
     // 0.9.13: backup jobs (archive into a backup folder, see behavior::backup_archive) – never in web context
-    if b::sensitive_archive(c) && (web || !b::backup_archive(c, chain)) {
+    if b::sensitive_archive(c) && (web || !b::backup_archive(c, &trusted())) {
         return Some(d("sensitive_archive", sev("high"), format!("Secret files packed into an archive: {}", p.comm),
             "User database, keys, shell history or app passwords are packed – typical preparation for taking data away", short(80)));
     }
@@ -714,7 +778,7 @@ Program: {}
         return Some(d("systemd_run_timer", sev(s), format!("Timer started with systemd-run: {part}"),
             "systemd-run with a timer option runs a command later or repeatedly; the timer lives only in /run (no unit file on disk) – a quiet way to schedule a payload", part));
     }
-    if let Some(v) = b::recon_burst(p, chain, web) {
+    if let Some(v) = b::recon_burst(p, trusted, web) {
         return Some(det("recon_burst", if web { "critical" } else { "medium" }, format!("Burst of discovery commands ({} different in 2 min)", v.len()),
             format!("Commands: {}
 Last: {c}
@@ -891,7 +955,7 @@ pub fn sweep(seen: &mut HashSet<String>) -> Vec<Detection> {
             // Outgoing SMTP from a program that is not a mail server → suspected spam. Only port 25
             // (direct delivery to foreign mail servers, typical of spam scripts). 465/587 = sending via a
             // mailbox with login – WordPress SMTP plugins, Nextcloud, Laravel and scripts do that every day.
-            if c.rport == 25 && !net::is_inbound(c, &listening) && !MTA.contains(&exe.as_str()) && !MTA.contains(&p.comm.as_str()) {
+            if c.rport == 25 && !net::is_inbound(c, &listening) && !mail_server(&p.exe, &p.cmdline, &trust::system_program_file) {
                 push(&mut out, seen, det("smtp_non_mta", "high", format!("Suspected spam: {} connects to mail server {remote}", p.comm),
                     format!("{}\nSMTP connection (port {}) from a program that is not a mail server", p.cmdline, c.rport), &p, proc::chain(pid, 6), format!("{}|{}", p.comm, c.rport)));
             }
@@ -916,7 +980,7 @@ pub fn sweep(seen: &mut HashSet<String>) -> Vec<Detection> {
             }
         }
         // program from /tmp or deleted opens outgoing connections (malware, remote control)
-        if let Some(why) = odd_exe(&p.exe, Some(pid as i32)) {
+        if let Some(why) = odd_exe(&p.exe, Some(pid as i32)).filter(|_| !docker_cli_plugin(&p.exe, proc::info(p.ppid).map(|i| i.exe).as_deref())) {
             if let Some(c) = cs.iter().find(|c| !c.remote_is_local()) {
                 push(&mut out, seen, det("odd_exe_network", "critical", format!("{why} and connects to the outside: {}", p.comm),
                     format!("{}\nProgram: {}\nConnection to {}", p.cmdline, p.exe, c.remote()), &p, proc::chain(pid, 6), format!("{}|{}", p.exe, c.remote())));
@@ -1263,5 +1327,98 @@ mod tests {
         let pw = "root:x:0:0:root:/root:/bin/bash\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n\
                   nginx:x:996:994::/var/lib/nginx:/sbin/nologin\nalice:x:1000:1000::/home/alice:/bin/bash\nhttp:x:0:0::/:/bin/sh\nbroken\n";
         assert_eq!(web_accounts_from(pw), vec![(33, "www-data".to_string()), (996, "nginx".to_string())]);
+    }
+
+    /// 0.9.15 (RB-1): exceptions by parent name only for parents whose program is a system program of that name
+    #[test]
+    fn exceptions_need_the_program_path() {
+        let sys = |p: &str| trust::program_dir(p);
+        let l = |comm: &str, exe: &str, cmd: &str| proc::Link { comm: comm.into(), exe: exe.into(), cmdline: cmd.into() };
+        let names = |v: &[proc::Link]| proc::trusted_names(v, &sys);
+        // legitimate monitoring, login banner and cron chains keep their exception
+        for chain in [
+            vec![l("uname", "/usr/bin/uname", "uname -a"), l("nrpe", "/usr/sbin/nrpe", "/usr/sbin/nrpe -c /etc/nagios/nrpe.cfg -d")],
+            vec![l("ps", "/usr/bin/ps", "ps aux"), l("check_procs", "/usr/lib/nagios/plugins/check_procs", "/usr/lib/nagios/plugins/check_procs -w 250")],
+            vec![l("ps", "/usr/bin/ps", "ps"), l("check_mem", "/usr/bin/perl", "/usr/bin/perl /usr/local/nagios/libexec/check_mem -w 90"), l("nrpe", "/usr/sbin/nrpe", "nrpe")],
+            vec![l("uname", "/usr/bin/uname", "uname"), l("50-landscape-sy", "/usr/bin/dash", "/bin/sh /etc/update-motd.d/50-landscape-sysinfo")],
+            vec![l("ip", "/usr/sbin/ip", "ip a"), l("sh", "/usr/bin/dash", "/bin/sh -e /etc/cron.daily/x"), l("run-parts", "/usr/bin/run-parts", "run-parts /etc/cron.daily")],
+            vec![l("w", "/usr/bin/w", "w"), l("run-parts", "/usr/bin/bash", "/bin/bash /usr/bin/run-parts /etc/cron.hourly")],
+            vec![l("id", "/usr/bin/id", "id"), l("tyrosecd", "/opt/tyrosecd/bin/tyrosecd", "/usr/local/bin/tyrosecd run")],
+        ] {
+            assert!(behavior::routine_recon(&names(&chain)), "{chain:?}");
+        }
+        // stays an alarm: renamed programs, a system interpreter under a monitoring name, an inline command
+        for chain in [
+            vec![l("uname", "/usr/bin/uname", "uname -a"), l("nrpe", "/tmp/nrpe", "/tmp/nrpe")],
+            vec![l("uname", "/usr/bin/uname", "uname -a"), l("check_x", "/dev/shm/.k/check_x", "./check_x")],
+            vec![l("id", "/usr/bin/id", "id"), l("check_x", "/usr/bin/bash", "/tmp/check_x")],
+            vec![l("id", "/usr/bin/id", "id"), l("puppet", "/usr/bin/python3.12", "/home/a/puppet /home/a/x.py")],
+            vec![l("id", "/usr/bin/id", "id"), l("csf", "/usr/bin/env", "/tmp/csf bash")],
+            vec![l("id", "/usr/bin/id", "id"), l("run-parts", "/usr/bin/bash", "bash -c id")],
+            vec![l("id", "/usr/bin/id", "id"), l("bash", "/usr/bin/bash", "-bash"), l("sshd", "/usr/sbin/sshd", "sshd: root@pts/0")],
+        ] {
+            assert!(!behavior::routine_recon(&names(&chain)), "{chain:?}");
+        }
+        // firewall managers and cron likewise
+        assert!(behavior::firewall_manager(&names(&[l("iptables", "/usr/sbin/iptables", "iptables -F"), l("fail2ban-server", "/usr/bin/python3.12", "/usr/bin/python3 /usr/bin/fail2ban-server -xf start")])));
+        assert!(!behavior::firewall_manager(&names(&[l("iptables", "/usr/sbin/iptables", "iptables -F"), l("ufw", "/var/tmp/ufw", "ufw")])));
+    }
+
+    #[test]
+    fn mail_server_by_program_file() {
+        let sys = |p: &str| trust::program_dir(p);
+        for (exe, cmd) in [("/usr/lib/postfix/sbin/smtp", "smtp -t unix -u -c"), ("/usr/sbin/exim4", "/usr/sbin/exim4 -bd -q30m"), ("/usr/bin/msmtp", "msmtp -t"),
+            ("/usr/libexec/postfix/master", "/usr/libexec/postfix/master -w")] {
+            assert!(mail_server(exe, cmd, &sys), "{exe}");
+        }
+        // spam script named like a mail server, copied mail server, interpreter
+        for (exe, cmd) in [("/tmp/exim4", "exim4"), ("/var/www/html/wp-content/uploads/postfix", "postfix"), ("/usr/bin/python3.12", "python3 /tmp/sendmail"),
+            ("/usr/bin/perl", "perl -e x"), ("", "")] {
+            assert!(!mail_server(exe, cmd, &sys), "{exe}");
+        }
+    }
+
+    /// V4-01 (0.9.15): the application writing its own cache stays quiet, a foreign program in web context is reported
+    #[test]
+    fn foreign_writers_in_cache_folders() {
+        let ch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // the application itself: php-fpm, mod_php, php CLI as web account, LiteSpeed
+        assert_eq!(foreign_cache_writer("/usr/sbin/php-fpm8.3", &ch(&["php-fpm8.3", "php-fpm8.3"]), true), None);
+        assert_eq!(foreign_cache_writer("/usr/sbin/apache2", &ch(&["apache2", "apache2"]), true), None);
+        assert_eq!(foreign_cache_writer("/usr/bin/php8.3", &ch(&["php", "cron"]), true), None);
+        assert_eq!(foreign_cache_writer("/opt/plesk/php/8.2/bin/php-cgi", &ch(&["php-cgi", "httpd"]), false), None);
+        assert_eq!(foreign_cache_writer("/usr/local/lsws/fcgi-bin/lsphp", &ch(&["lsphp", "litespeed"]), true), None);
+        // outside web context: root or a deploy user copying a release, admin via sudo
+        assert_eq!(foreign_cache_writer("/usr/bin/rsync", &ch(&["rsync", "bash", "sshd"]), false), None);
+        assert_eq!(foreign_cache_writer("/usr/bin/cp", &ch(&["cp", "sudo", "bash", "sshd"]), true), None);
+        assert_eq!(foreign_cache_writer("", &ch(&["sh", "php-fpm8.3"]), true), None);
+        // stays an alarm: web shell writes with a shell tool, as web account without login, php copied to /tmp
+        assert_eq!(foreign_cache_writer("/usr/bin/dash", &ch(&["sh", "php-fpm8.3", "php-fpm8.3"]), true), Some("critical"));
+        assert_eq!(foreign_cache_writer("/usr/bin/wget", &ch(&["wget", "sh", "apache2"]), true), Some("critical"));
+        assert_eq!(foreign_cache_writer("/usr/bin/cp", &ch(&["cp", "bash", "cron"]), true), Some("high"));
+        assert_eq!(foreign_cache_writer("/tmp/php", &ch(&["php", "sh", "php-fpm8.3"]), true), Some("critical"));
+        assert_eq!(foreign_cache_writer("/usr/bin/python3.12", &ch(&["python3", "bash"]), true), Some("high"));
+    }
+
+    #[test]
+    fn docker_cli_plugins() {
+        assert!(docker_cli_plugin("/root/.docker/cli-plugins/docker-compose", Some("/usr/bin/docker")));
+        assert!(docker_cli_plugin("/home/deploy/.docker/cli-plugins/docker-buildx", Some("/usr/bin/docker")));
+        // stays an alarm: other parent (by path), no parent, other hidden folder, web account home, sub folder, odd name
+        for (exe, parent) in [
+            ("/root/.docker/cli-plugins/docker-compose", Some("/tmp/docker")),
+            ("/root/.docker/cli-plugins/docker-compose", Some("/usr/bin/bash")),
+            ("/root/.docker/cli-plugins/docker-compose", None),
+            ("/root/.docker/cli-plugins/docker-compose", Some("/usr/bin/docker (deleted)")),
+            ("/root/.x/docker-compose", Some("/usr/bin/docker")),
+            ("/var/www/.docker/cli-plugins/docker-compose", Some("/usr/bin/docker")),
+            ("/root/.docker/cli-plugins/sub/docker-x", Some("/usr/bin/docker")),
+            ("/root/.docker/cli-plugins/kworker", Some("/usr/bin/docker")),
+            ("/home/a/../../tmp/.docker/cli-plugins/docker-x", Some("/usr/bin/docker")),
+        ] {
+            assert!(!docker_cli_plugin(exe, parent), "{exe} {parent:?}");
+        }
+        // the folder itself still counts as hidden for everything else
+        assert!(odd_exe("/root/.docker/cli-plugins/docker-compose", None).is_some());
     }
 }

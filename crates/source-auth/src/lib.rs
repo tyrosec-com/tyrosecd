@@ -163,6 +163,54 @@ pub fn journal_message(v: &serde_json::Value) -> Option<&str> {
     v.get("MESSAGE").and_then(|m| m.as_str())
 }
 
+/// PAM modules that ask for a one-time code or a second factor (then keyboard-interactive is more than a password)
+const OTP_MODULES: &[&str] = &["pam_google_authenticator", "pam_oath", "pam_duo", "pam_yubico", "pam_u2f", "pam_totp", "pam_privacyidea", "pam_linotp",
+    "pam_radius_auth", "pam_2fa", "pam_mfa", "pam_okta", "pam_securid", "pam_otp", "pam_motp", "pam_authy"];
+
+/// B6 (0.9.15): does sshd's PAM stack (`<root>/etc/pam.d/sshd` with its `@include`/`include`/`substack` files) use a
+/// one-time-code or second-factor module in an `auth` line? Without one, `keyboard-interactive/pam` only asks for the
+/// account password.
+pub fn pam_otp_in(root: &str) -> bool {
+    fn walk(root: &str, name: &str, depth: u8, seen: &mut Vec<String>) -> bool {
+        if depth > 4 || seen.iter().any(|s| s == name) || (name.contains('/') && !name.starts_with("/etc/pam.d/")) || name.contains("..") {
+            return false;
+        }
+        seen.push(name.to_string());
+        let path = if name.starts_with('/') { format!("{}{name}", root.trim_end_matches('/')) } else { format!("{}/etc/pam.d/{name}", root.trim_end_matches('/')) };
+        let Ok(text) = std::fs::read_to_string(path) else { return false };
+        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).any(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            match w.as_slice() {
+                ["@include", f, ..] => walk(root, f, depth + 1, seen),
+                [kind, ctl, f, ..] if kind.trim_start_matches('-') == "auth" && (*ctl == "include" || *ctl == "substack") => walk(root, f, depth + 1, seen),
+                [kind, ..] if kind.trim_start_matches('-') == "auth" => OTP_MODULES.iter().any(|m| l.contains(m)),
+                _ => false,
+            }
+        })
+    }
+    walk(root, "sshd", 0, &mut Vec::new())
+}
+
+/// `pam_otp_in("/")`, read at most every 5 minutes
+fn pam_otp() -> bool {
+    static C: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut g = C.lock().unwrap_or_else(|e| e.into_inner());
+    match *g {
+        Some((t, v)) if t.elapsed() < Duration::from_secs(300) => v,
+        _ => {
+            let v = pam_otp_in("/");
+            *g = Some((Instant::now(), v));
+            v
+        }
+    }
+}
+
+/// B6 (0.9.15): the login method means the user typed a password – `password`, or `keyboard-interactive[/pam]` when PAM
+/// has no one-time-code module (`otp`)
+pub fn password_method(method: &str, otp: bool) -> bool {
+    method == "password" || (method.starts_with("keyboard-interactive") && !otp)
+}
+
 /// Evaluate a log line.
 pub fn parse_line(msg: &str) -> Option<LoginEvent> {
     let msg = msg.trim_end();
@@ -170,6 +218,7 @@ pub fn parse_line(msg: &str) -> Option<LoginEvent> {
         return Some(LoginEvent {
             service: "ssh".into(),
             success: true,
+            password: password_method(&c[1], c[1].starts_with("keyboard-interactive") && pam_otp()),
             method: c[1].to_string(),
             user: c[2].to_string(),
             ip: ip(&c[3])?,
@@ -187,6 +236,7 @@ pub fn parse_line(msg: &str) -> Option<LoginEvent> {
             success: false,
             method: c[1].to_string(),
             invalid_user: c.get(2).is_some(),
+            password: password_method(&c[1], c[1].starts_with("keyboard-interactive") && pam_otp()),
             user: c[3].to_string(),
             ip: ip(&c[4])?,
             port: c[5].parse().unwrap_or(0),
@@ -578,6 +628,45 @@ mod tests {
         let e = parse_line("Invalid user oracle from 198.51.100.8 port 5000").unwrap();
         assert!(e.invalid_user && e.user == "oracle");
         assert!(parse_line("Connection closed by 1.2.3.4 port 22").is_none());
+    }
+
+    /// B6 (0.9.15): keyboard-interactive through PAM without a one-time code is a password login
+    #[test]
+    fn keyboard_interactive_counts_as_password() {
+        assert!(password_method("password", false) && password_method("password", true));
+        assert!(password_method("keyboard-interactive/pam", false) && password_method("keyboard-interactive", false));
+        assert!(!password_method("keyboard-interactive/pam", true), "PAM asks for a one-time code");
+        assert!(!password_method("publickey", false) && !password_method("none", false) && !password_method("gssapi-with-mic", false));
+        let e = parse_line("Accepted password for deploy from 2001:db8::1 port 2222 ssh2").unwrap();
+        assert!(e.password);
+        let e = parse_line("Accepted publickey for root from 203.0.113.5 port 51234 ssh2: ED25519 SHA256:abc").unwrap();
+        assert!(!e.password);
+        let e = parse_line("Invalid user oracle from 198.51.100.8 port 5000").unwrap();
+        assert!(!e.password);
+
+        let root = std::env::temp_dir().join(format!("tyrosec-pam-{}", std::process::id()));
+        let pam = root.join("etc/pam.d");
+        std::fs::create_dir_all(&pam).unwrap();
+        let r = root.to_string_lossy().into_owned();
+        // Debian default: no second factor
+        std::fs::write(pam.join("sshd"), "@include common-auth\naccount required pam_nologin.so\n@include common-session\n").unwrap();
+        std::fs::write(pam.join("common-auth"), "auth [success=1 default=ignore] pam_unix.so nullok\nauth requisite pam_deny.so\n").unwrap();
+        std::fs::write(pam.join("common-session"), "session optional pam_systemd.so\n").unwrap();
+        assert!(!pam_otp_in(&r));
+        // TOTP module in an included file, commented and non-auth lines do not count
+        std::fs::write(pam.join("common-auth"), "# auth required pam_google_authenticator.so\nauth required pam_unix.so\n").unwrap();
+        std::fs::write(pam.join("common-session"), "session optional pam_google_authenticator.so\n").unwrap();
+        assert!(!pam_otp_in(&r));
+        std::fs::write(pam.join("sshd"), "@include common-auth\nauth required pam_google_authenticator.so nullok\n").unwrap();
+        assert!(pam_otp_in(&r));
+        // RHEL style: auth substack password-auth with Duo
+        std::fs::write(pam.join("sshd"), "auth substack password-auth\naccount required pam_nologin.so\n").unwrap();
+        std::fs::write(pam.join("password-auth"), "auth required pam_env.so\n-auth sufficient pam_duo.so\n").unwrap();
+        assert!(pam_otp_in(&r));
+        // include loops and paths outside /etc/pam.d are ignored
+        std::fs::write(pam.join("sshd"), "@include sshd\n@include ../../x\n").unwrap();
+        assert!(!pam_otp_in(&r));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

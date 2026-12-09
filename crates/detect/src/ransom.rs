@@ -6,6 +6,8 @@
 //! 2. the same note file name created in many folders (ransom note),
 //! 3. many existing text-like files (code, HTML, CSV …) overwritten with near-random content,
 //! 4. mass deletion (wiper, 0.9.4): many files deleted by one program – caches, build output and temp folders excluded.
+//! 5. backups deleted (T1490, 0.9.15): many files in backup folders or backup repositories deleted by one program
+//!    outside a scheduled job (rotation runs from cron or a systemd timer – decided by the caller).
 //!
 //! Exempt: verified package management (`pkg` note), and programs whose job is renaming/compressing many files.
 
@@ -17,6 +19,9 @@ pub const NOTE_DIRS_MIN: usize = 8;
 pub const OVERWRITE_MIN: usize = 50;
 /// Signal 4 (wiper, 0.9.4): deleted files of one program within the window
 pub const DELETE_MIN: usize = 200;
+/// Signal 5 (backups deleted, 0.9.15): deleted backup files of one program within the window. Backups are usually few,
+/// large archives; rotation deletes one set per run (WordPress backup plugins: up to ~5 files) – 10 is above that.
+pub const BACKUP_DELETE_MIN: usize = 10;
 /// bits per byte: encrypted/compressed data is close to 8, text and code stay well below 6
 pub const ENTROPY_MIN: f64 = 7.5;
 const MAX_PROCS: usize = 256;
@@ -70,6 +75,9 @@ struct ProcState {
     /// (time, path) of deleted files (outside caches/build output)
     deletes: VecDeque<(u64, String)>,
     reported: bool,
+    /// (time, path) of deleted backup files (signal 5, reported on its own)
+    backups: VecDeque<(u64, String)>,
+    backups_reported: bool,
 }
 
 #[derive(Default)]
@@ -77,9 +85,16 @@ pub struct Detector {
     procs: HashMap<String, ProcState>,
 }
 
-pub fn exempt(comm: &str, exe: &str) -> bool {
-    let base = exe.rsplit('/').next().unwrap_or(exe);
-    EXEMPT.iter().any(|e| *e == comm || *e == base)
+/// Program whose job is renaming/compressing/syncing many files. 0.9.15 (RB-1): decided by the program file only –
+/// the binary, or for an interpreter the script from the command line (`exe`, `cmdline` of the start) – and that file
+/// must be a system program (root-owned, not writable by others, in a system folder: `trust::system_program_file`).
+/// Before, the process name was enough: ransomware named `rsync` or `tar` was exempt.
+pub fn exempt(exe: &str, cmdline: &str) -> bool {
+    exempt_with(exe, cmdline, &tyrosd_core::trust::system_program_file)
+}
+
+pub fn exempt_with(exe: &str, cmdline: &str, file_ok: &dyn Fn(&str) -> bool) -> bool {
+    tyrosd_core::trust::program_identity(exe, cmdline, file_ok).is_some_and(|f| EXEMPT.contains(&f.rsplit('/').next().unwrap_or(&f)))
 }
 
 fn ext(name: &str) -> Option<&str> {
@@ -181,6 +196,21 @@ fn regenerated(l: &str) -> bool {
     disposable_dir || l.contains("/public/bundles/") || name.ends_with(".lock") || name.ends_with(".lck") || name.split(['.', '-', '_']).any(|t| t == "lock")
 }
 
+/// A backup file (signal 5): a folder of the path is a backup folder or repository by a whole name part (`backup`,
+/// `backups`, `bak`, `snapshots`, `dumps`, `vzdump`, `borg`, `restic`, `rsnapshot`, `timeshift`, `duplicity`,
+/// `backup-2026`, `db_backups` …), or the file name says backup (`site-backup-1.tar.gz`, Proxmox `*.vma*`); editor copies (`x.conf.bak`) do not.
+/// `l` may be any case. Session/cache folders inside never count.
+pub fn backup_path(path: &str) -> bool {
+    const WORDS: &[&str] = &["backup", "backups", "bak", "snapshot", "snapshots", "dump", "dumps", "vzdump", "borg", "restic", "rsnapshot", "timeshift",
+        "duplicity", "duplicati", "bacula", "bareos", "veeam", "updraft", "backwpup", "sicherung", "sicherungen"];
+    let l = path.to_ascii_lowercase();
+    let (dirs, name) = l.rsplit_once('/').unwrap_or(("", &l));
+    let part = |seg: &str| seg.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| WORDS.contains(&p));
+    let in_dir = dirs.split('/').filter(|s| !s.is_empty()).any(part);
+    let named = name.contains("backup") || name.contains(".vma");
+    (in_dir || named) && !regenerated(&l)
+}
+
 pub fn textlike(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     ext(name).is_some_and(|e| TEXTLIKE.contains(&e.to_ascii_lowercase().as_str()))
@@ -205,6 +235,9 @@ impl Detector {
         }
         while s.deletes.front().is_some_and(|r| r.0 < cut) {
             s.deletes.pop_front();
+        }
+        while s.backups.front().is_some_and(|r| r.0 < cut) {
+            s.backups.pop_front();
         }
         for v in s.notes.values_mut() {
             while v.front().is_some_and(|r| r.0 < cut) {
@@ -293,6 +326,27 @@ impl Detector {
                 count: s.deletes.len(),
                 detail: format!("{} files deleted within {WINDOW_S} s", s.deletes.len()),
                 examples: s.deletes.iter().rev().take(5).map(|r| r.1.clone()).collect(),
+            });
+        }
+        None
+    }
+
+    /// File deleted: backup files (signal 5). Reported once per process, independent of signals 1–4.
+    pub fn backup_delete(&mut self, key: &str, now: u64, path: &str) -> Option<Finding> {
+        if !backup_path(path) {
+            return None;
+        }
+        let s = self.state(key, now);
+        if s.backups.len() < MAX_ITEMS {
+            s.backups.push_back((now, path.to_string()));
+        }
+        if s.backups.len() >= BACKUP_DELETE_MIN && !s.backups_reported {
+            s.backups_reported = true;
+            return Some(Finding {
+                signal: "backup_delete",
+                count: s.backups.len(),
+                detail: format!("{} backup files deleted within {WINDOW_S} s", s.backups.len()),
+                examples: s.backups.iter().rev().take(5).map(|r| r.1.clone()).collect(),
             });
         }
         None
@@ -461,10 +515,57 @@ mod tests {
         assert_eq!(hit.unwrap().signal, "mass_delete");
     }
 
+    /// V4-06 (0.9.15): deleting backups is reported on its own – once per process, from 10 files in a minute
+    #[test]
+    fn backups_deleted() {
+        for p in ["/backup/daily/site-2026-12-01.tar.gz", "/var/backups/mysql/db.sql.gz", "/srv/restic-repo/data/ab/abcdef", "/mnt/borg/repo/data/0/17",
+            "/var/lib/vz/dump/vzdump-qemu-100.vma.zst", "/home/a/db_backups/x.sql", "/var/www/site/wp-content/updraft/backup_2026-12-01-db.gz",
+            "/var/www/site/wp-content/ai1wm-backups/site-20261201.wpress", "/srv/data/site-backup-1.tar.gz", "/.snapshots/12/snapshot/etc/x",
+            "/mnt/Sicherung/2026/x.tar"] {
+            assert!(backup_path(p), "{p}");
+        }
+        for p in ["/var/www/site/uploads/img.jpg", "/srv/data/backbone.js", "/home/a/bakery/x.txt", "/var/backups/../cache/x", "/var/www/x/var/cache/backup/a.php",
+            "/srv/app/dumpster/a", "/srv/backup/tmp/part1", "/etc/nginx/x.conf.bak"] {
+            assert!(!backup_path(p), "{p}");
+        }
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..30 {
+            let f = d.backup_delete("pid:5", 7000, &format!("/backup/daily/site-{i}.tar.gz"));
+            if f.is_some() {
+                assert!(hit.is_none(), "once");
+                hit = f.map(|f| (i, f));
+            }
+        }
+        let (i, f) = hit.unwrap();
+        assert_eq!((i as usize, f.signal), (BACKUP_DELETE_MIN - 1, "backup_delete"));
+        // rotation of one set (5 archives) stays below the threshold; other files do not count
+        let mut d = Detector::default();
+        for i in 0..5 {
+            assert!(d.backup_delete("pid:6", 7000, &format!("/var/www/site/wp-content/updraft/backup_{i}.zip")).is_none());
+        }
+        for i in 0..50 {
+            assert!(d.backup_delete("pid:6", 7000, &format!("/var/www/site/uploads/{i}.jpg")).is_none());
+        }
+        // still counted for mass deletion? No: backup folders are no content for signal 4 (unchanged since 0.9.4)
+        assert!(disposable("/backup/daily/site-1.tar.gz"));
+    }
+
     #[test]
     fn exempt_programs_and_window() {
-        assert!(exempt("rsync", "/usr/bin/rsync") && exempt("x", "/usr/bin/logrotate") && !exempt("kworker", "/tmp/.x/kworker"));
-        assert!(!exempt("php-fpm8.2", "/usr/sbin/php-fpm8.2"), "web ransomware runs as PHP");
+        let sys = |p: &str| tyrosd_core::trust::program_dir(p);
+        let ex = |exe: &str, cmd: &str| exempt_with(exe, cmd, &sys);
+        assert!(ex("/usr/bin/rsync", "rsync -a a b") && ex("/usr/sbin/logrotate", "/usr/sbin/logrotate /etc/logrotate.conf") && !ex("/tmp/.x/kworker", "kworker"));
+        assert!(!ex("/usr/sbin/php-fpm8.2", "php-fpm: pool www"), "web ransomware runs as PHP");
+        // 0.9.15 (RB-1): the program file decides, not the process name
+        assert!(ex("/usr/local/bin/restic", "restic backup /srv") && ex("/opt/tyrosecd/bin/tyrosecd", "tyrosecd run"));
+        assert!(ex("/usr/bin/python3.12", "/usr/bin/python3 /usr/bin/borg create ::x /srv"), "script in a system folder");
+        assert!(ex("/usr/bin/php8.2", "php /usr/local/bin/wp media regenerate"), "wp-cli through /usr/bin/env");
+        assert!(ex("/usr/bin/dash", "/bin/sh /usr/bin/gunzip a.gz"), "gunzip is a shell script");
+        for (exe, cmd) in [("/tmp/rsync", "rsync"), ("/var/www/html/tar", "tar"), ("/dev/shm/.g/gzip", "gzip"), ("/home/a/bin/zip", "zip -r x"),
+            ("/usr/bin/python3.12", "python3 /tmp/borg"), ("/usr/bin/bash", "bash -c tar"), ("/usr/bin/php8.2", "php /var/www/html/wp"), ("", "")] {
+            assert!(!ex(exe, cmd), "{exe} {cmd}");
+        }
         // a script calling mv once per file is counted as one program
         let chain = |c: &str| vec![c.to_string(), "bash".to_string(), "sshd".to_string()];
         assert_eq!(proc_key(10, "mv", &chain("mv")), proc_key(11, "mv", &chain("mv")));

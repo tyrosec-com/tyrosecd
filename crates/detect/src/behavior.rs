@@ -726,7 +726,9 @@ pub fn session(pid: u32, ppid: u32) -> i64 {
     }
 }
 
-/// Programs whose discovery commands are routine (login banner, monitoring, configuration management)
+/// Programs whose discovery commands are routine (login banner, monitoring, configuration management).
+/// 0.9.15 (RB-1): `chain` must come from `proc::trusted_chain` – a parent counts only if its program (or script) is a
+/// system program of that name, so a renamed tool (`ln -s /bin/bash /tmp/check_x`) gets no exception.
 pub fn routine_recon(chain: &[String]) -> bool {
     const ROUTINE: &[&str] = &["50-landscape-sy", "landscape-sysin", "update-motd", "run-parts", "zabbix_agentd", "zabbix_agent2", "telegraf", "node_exporter",
         "netdata", "nagios", "nrpe", "check_mk_agent", "datadog-agent", "newrelic-infra", "facter", "puppet", "salt-minion", "chef-client", "collectd",
@@ -738,9 +740,10 @@ pub fn routine_recon(chain: &[String]) -> bool {
 static RECON: OnceLock<Mutex<Recon>> = OnceLock::new();
 
 /// Notes a discovery command; returns the verbs once a burst is reached (web context: 2, otherwise 6 in 2 min)
-pub fn recon_burst(p: &Info, chain: &[String], web: bool) -> Option<Vec<String>> {
+/// `trusted_chain`: names for exceptions (`proc::trusted_chain`), only computed once a discovery verb matched
+pub fn recon_burst(p: &Info, trusted_chain: impl FnOnce() -> Vec<String>, web: bool) -> Option<Vec<String>> {
     let verb = recon_verb(&p.cmdline).or_else(|| recon_verb(&format!("{} {}", p.comm, p.cmdline.split_once(' ').map(|x| x.1).unwrap_or(""))))?;
-    if routine_recon(chain) {
+    if routine_recon(&trusted_chain()) {
         return None;
     }
     let sid = session(p.pid, p.ppid);
@@ -749,9 +752,143 @@ pub fn recon_burst(p: &Info, chain: &[String], web: bool) -> Option<Vec<String>>
     g.note(if web { -1_000_000 - sid } else { sid }, verb, if web { 2 } else { 6 }, !web, Instant::now())
 }
 
+/// V4-06 (0.9.15, T1490): a backup tool deletes snapshots or a whole repository – `restic forget`, `borg delete`,
+/// `duplicity remove-*`, `rdiff-backup --remove-older-than`, `zfs destroy pool@snap`, `btrfs subvolume delete`,
+/// `snapper delete`, `timeshift --delete[-all]`, `proxmox-backup-client forget|prune`. Rotation runs these from a
+/// scheduled job (`scheduled_job`, decided by the caller); by hand or from a web server they are reported.
+pub fn backup_tool_delete(cmd: &str) -> Option<&'static str> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let c = cmd.to_ascii_lowercase();
+    let m = re(&R, r"(?:^|[\s;&|(/])(?:restic\s(?:[^;&|]*\s)?forget\b|borg\s(?:[^;&|]*\s)?delete\b|duplicity\s(?:[^;&|]*\s)?remove-(?:all-but-n-full|all-inc-of-but-n-full|older-than)\b|rdiff-backup\s(?:[^;&|]*\s)?(?:--remove-older-than|remove\s+increments)\b|zfs\s+destroy\s[^;&|]*@|btrfs\s+(?:subvolume|sub|subvol)\s+(?:delete|del)\b|snapper\s(?:[^;&|]*\s)?(?:delete|rm|remove)\b|timeshift\s(?:[^;&|]*\s)?--delete(?:-all)?\b|proxmox-backup-client\s(?:[^;&|]*\s)?(?:forget|prune)\b)")
+        .find(&c)?;
+    let w = m.as_str();
+    Some(if ["zfs", "btrfs", "snapper", "timeshift"].iter().any(|t| w.contains(t)) { "snapshots deleted" } else { "backups deleted with the backup tool" })
+}
+
+/// V4-06 (0.9.15, T1561): a block device in use (mounted, swap, or holding LVM/RAID/crypt) is overwritten or formatted:
+/// `dd of=/dev/…`, `shred /dev/…`, `wipefs -a`, `blkdiscard`, `mkfs*`, `sgdisk --zap-all`. Returns (what, device). A
+/// new, unused disk being prepared is not reported (`in_use` = `device_in_use`).
+pub fn disk_wipe(cmd: &str, in_use: &dyn Fn(&str) -> bool) -> Option<(&'static str, String)> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = re(&R, r"(?:^|[\s;&|(/])(dd\s[^;&|]*\bof=|shred\s[^;&|]*?|wipefs\s[^;&|]*(?:-a\b|--all\b)[^;&|]*?|blkdiscard\s[^;&|]*?|mkfs(?:\.[a-z0-9]+)?\s[^;&|]*?|mke2fs\s[^;&|]*?|sgdisk\s[^;&|]*(?:-Z\b|--zap-all\b)[^;&|]*?)\s*(/dev/(?:[shv]d[a-z]+\d*|xvd[a-z]+\d*|nvme\d+n\d+(?:p\d+)?|mmcblk\d+(?:p\d+)?|md\d+(?:p\d+)?|dm-\d+|mapper/[\w.-]+|disk/by-[a-z]+/[\w.:-]+))\b");
+    for c in r.captures_iter(cmd) {
+        let tool = c.get(1).map(|m| m.as_str().trim_start()).unwrap_or("");
+        let Some(dev) = c.get(2).map(|m| m.as_str()) else { continue };
+        if in_use(dev) {
+            let what = if tool.starts_with("dd") || tool.starts_with("shred") { "disk in use overwritten" } else { "disk in use wiped or formatted" };
+            return Some((what, dev.to_string()));
+        }
+    }
+    None
+}
+
+/// Kernel name of a block device (`/dev/mapper/vg-root` → `dm-0`, `/dev/sda1` → `sda1`)
+fn block_name(dev: &str) -> Option<String> {
+    let real = std::fs::canonicalize(dev).ok()?;
+    real.to_string_lossy().strip_prefix("/dev/").filter(|n| !n.contains('/')).map(str::to_string)
+}
+
+/// Is the block device in use: itself or one of its partitions mounted, used as swap, or held by LVM/RAID/dm-crypt
+/// (`/sys/class/block/<name>/holders`)
+pub fn device_in_use(dev: &str) -> bool {
+    let Some(name) = block_name(dev) else { return false };
+    let mut names = vec![name.clone()];
+    if let Ok(rd) = std::fs::read_dir(format!("/sys/class/block/{name}")) {
+        names.extend(rd.flatten().filter_map(|e| e.file_name().to_str().map(str::to_string)).filter(|n| n.starts_with(&name) && n != &name));
+    }
+    let held = |n: &str| std::fs::read_dir(format!("/sys/class/block/{n}/holders")).is_ok_and(|mut d| d.next().is_some());
+    let sources: Vec<String> = ["/proc/mounts", "/proc/swaps"]
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .flat_map(|t| t.lines().filter_map(|l| l.split_whitespace().next().map(str::to_string)).collect::<Vec<_>>())
+        .filter(|s| s.starts_with("/dev/"))
+        .filter_map(|s| block_name(&s))
+        .collect();
+    names.iter().any(|n| held(n) || sources.contains(n))
+}
+
+/// Unit of a systemd service from `/proc/<pid>/cgroup` (`0::/system.slice/restic-backup.service` → `restic-backup.service`)
+pub fn cgroup_service(cgroup: &str) -> Option<String> {
+    cgroup.lines().filter_map(|l| l.splitn(3, ':').nth(2)).flat_map(|p| p.split('/')).filter(|c| c.ends_with(".service")).next_back().map(str::to_string)
+}
+
+/// The service has a timer unit on disk (not a transient one from `systemd-run`: those live in /run)
+pub fn timer_for(service: &str, exists: &dyn Fn(&str) -> bool) -> bool {
+    let Some(stem) = service.strip_suffix(".service") else { return false };
+    let mut names = vec![format!("{stem}.timer")];
+    if let Some((tmpl, _)) = stem.split_once('@') {
+        names.push(format!("{tmpl}@.timer"));
+    }
+    ["/etc/systemd/system/", "/usr/lib/systemd/system/", "/lib/systemd/system/", "/usr/local/lib/systemd/system/"]
+        .iter()
+        .any(|d| names.iter().any(|n| exists(&format!("{d}{n}"))))
+}
+
+/// V4-06 (0.9.15): the process runs as a scheduled job – a parent is cron/crond/anacron/run-parts/atd by its program file
+/// (`trusted_chain` from `proc::trusted_chain`), or the process (or its nearest running parent) belongs to a systemd
+/// service that has a timer. Backup rotation runs this way; an admin or an intruder at a shell does not.
+pub fn scheduled_job(pid: u32, trusted_chain: &[String]) -> bool {
+    if trusted_chain.iter().skip(1).any(|c| matches!(c.as_str(), "cron" | "crond" | "anacron" | "run-parts" | "atd" | "fcron")) {
+        return true;
+    }
+    let mut cur = pid as i32;
+    for _ in 0..8 {
+        if let Ok(cg) = std::fs::read_to_string(format!("/proc/{cur}/cgroup")) {
+            return cgroup_service(&cg).is_some_and(|s| timer_for(&s, &|p| std::path::Path::new(p).is_file()));
+        }
+        match tyrosd_core::proctable::get(cur, None) {
+            Some(e) if e.ppid > 1 => cur = e.ppid,
+            _ => return false,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V4-06 (0.9.15): backup tools deleting snapshots/repositories, disks in use overwritten
+    #[test]
+    fn backup_and_disk_destruction() {
+        for c in ["restic -r /srv/restic forget --keep-last 0 --prune", "borg delete /mnt/borg/repo", "borg delete --force ssh://u@h/./repo",
+            "duplicity remove-older-than 1D --force file:///backup", "rdiff-backup --remove-older-than 0B /backup/x", "zfs destroy -r tank/data@daily-2026",
+            "btrfs subvolume delete /.snapshots/12/snapshot", "snapper -c root delete 1-50", "timeshift --delete-all --yes",
+            "proxmox-backup-client forget host/web/2026-12-01T00:00:00Z", "/usr/bin/restic forget latest"] {
+            assert!(backup_tool_delete(c).is_some(), "{c}");
+        }
+        for c in ["restic backup /srv", "restic snapshots", "borg create ::x /srv", "borg list /mnt/borg", "zfs destroy tank/scratch", "zfs snapshot tank@x",
+            "btrfs subvolume list /", "snapper list", "timeshift --create", "grep forget notes.txt", "du -sh /tmp/borg-cache"] {
+            assert!(backup_tool_delete(c).is_none(), "{c}");
+        }
+        let used = |d: &str| matches!(d, "/dev/sda" | "/dev/sda1" | "/dev/nvme0n1" | "/dev/mapper/vg-root" | "/dev/md0");
+        for c in ["dd if=/dev/zero of=/dev/sda bs=1M", "dd if=/dev/urandom of=/dev/nvme0n1 bs=4M status=progress", "shred -n 1 -z /dev/sda1",
+            "wipefs -a /dev/sda", "wipefs --all --force /dev/md0", "mkfs.ext4 -F /dev/sda1", "blkdiscard -f /dev/nvme0n1", "sgdisk --zap-all /dev/sda",
+            "mkfs.xfs -f /dev/mapper/vg-root", "/usr/bin/dd if=/dev/zero of=/dev/sda"] {
+            assert!(disk_wipe(c, &used).is_some(), "{c}");
+        }
+        // new/unused disks, files, reading a disk, listing signatures
+        for c in ["mkfs.ext4 /dev/sdb1", "dd if=/dev/zero of=/dev/sdb bs=1M", "dd if=/dev/sda of=/srv/img/sda.img", "dd if=/dev/zero of=/swapfile bs=1M count=1024",
+            "wipefs /dev/sda", "shred -u /home/a/secret.txt", "mkfs.ext4 /root/disk.img", "dd if=/dev/zero of=/dev/null"] {
+            assert!(disk_wipe(c, &used).is_none(), "{c}");
+        }
+    }
+
+    #[test]
+    fn scheduled_jobs() {
+        assert_eq!(cgroup_service("0::/system.slice/restic-backup.service\n").as_deref(), Some("restic-backup.service"));
+        assert_eq!(cgroup_service("12:pids:/user.slice\n1:name=systemd:/system.slice/borgmatic.service\n").as_deref(), Some("borgmatic.service"));
+        assert_eq!(cgroup_service("0::/user.slice/user-0.slice/session-4.scope\n"), None);
+        let files = |p: &str| {
+            matches!(p, "/etc/systemd/system/restic-backup.timer" | "/lib/systemd/system/borgmatic.timer" | "/etc/systemd/system/backup@.timer")
+        };
+        assert!(timer_for("restic-backup.service", &files) && timer_for("borgmatic.service", &files) && timer_for("backup@db.service", &files));
+        assert!(!timer_for("nginx.service", &files) && !timer_for("session-4.scope", &files));
+        // cron by its program file (names from proc::trusted_chain): an unverified parent named cron does not count
+        assert!(scheduled_job(u32::MAX - 7, &["rm".into(), "sh".into(), "cron".into()]));
+        assert!(!scheduled_job(u32::MAX - 7, &["rm".into(), "bash".into(), "?cron".into()]));
+        assert!(!scheduled_job(u32::MAX - 7, &["rm".into(), "bash".into(), "sshd".into()]));
+    }
 
     fn info(comm: &str, exe: &str, cmdline: &str) -> Info {
         Info { pid: 999_999, ppid: 1, comm: comm.into(), exe: exe.into(), cmdline: cmdline.into(), gone: true }

@@ -352,6 +352,9 @@ ReadWritePaths=/var/lib/tyrosecd /var/log/tyrosecd /etc/tyrosecd /opt/tyrosecd/b
 ProtectHome=read-only
 # No PrivateTmp: the agent must see the server's real /tmp, /var/tmp and /dev/shm (typical malware drop locations);
 # with PrivateTmp it would only see an empty private directory. Likewise no PrivateDevices (/dev/shm).
+# ProtectKernelModules: no module loading and /usr/lib/modules hidden. The module check and the USB inventory read the
+# module directory through /proc/1/root (read only); classic iptables needs its ip_tables module loaded beforehand –
+# "tyrosecd actions enable|refresh" (run as root) loads it when block_ip is enabled.
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectKernelLogs=yes
