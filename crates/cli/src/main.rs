@@ -4,6 +4,7 @@
 //! Diagnostics: watch (local, without central server) | scan | diff-test
 
 mod actions;
+mod atrest;
 mod credaccess;
 mod decoy;
 mod execguard;
@@ -247,6 +248,27 @@ enum Cmd {
     },
     /// System capabilities (backend matrix)
     Probe,
+    /// internal: one run of the scan of existing files (started by the agent as a child process)
+    #[command(name = "atrest-child", hide = true)]
+    AtrestChild {
+        #[arg(long)]
+        data_dir: String,
+        #[arg(long, default_value = "")]
+        cursor: String,
+        #[arg(long = "root")]
+        roots: Vec<String>,
+        #[arg(long, default_value_t = atrest::MAX_FILES)]
+        max_files: u64,
+        #[arg(long, default_value_t = atrest::MAX_ENTRIES)]
+        max_entries: u64,
+        #[arg(long, default_value_t = atrest::MAX_SECS)]
+        max_secs: u64,
+        #[arg(long, default_value_t = atrest::DUTY_PCT)]
+        duty: u8,
+        /// do not set resource limits (measurements only)
+        #[arg(long)]
+        no_limits: bool,
+    },
     /// Diff + patch round trip of two files
     DiffTest { old: String, new: String },
 }
@@ -380,6 +402,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Probe => probe(),
+        Cmd::AtrestChild { data_dir, cursor, roots, max_files, max_entries, max_secs, duty, no_limits } => {
+            let o = atrest::Opts { roots, cursor, max_files, max_entries, max_secs, duty_pct: duty.clamp(1, 100), max_bytes: atrest::MAX_BYTES };
+            std::process::exit(atrest::child_main(&data_dir, o, !no_limits));
+        }
         Cmd::DiffTest { old, new } => {
             let a = std::fs::read(&old)?;
             let b = std::fs::read(&new)?;
@@ -1096,7 +1122,30 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                     yara_seen.insert(path.clone(), std::time::Instant::now());
                     let limit = if web_code(&path) || cache { yara_rules::MAX_WEB } else { yara_rules::MAX_OTHER };
                     // 0.9.12: the YARA engine parses foreign files (pe/elf modules) – a panic there skips only this file
-                    let yh = tyrosd_core::guard::isolated("YARA scan of a file", || yara_rules::scan_path(&path, limit)).unwrap_or_default();
+                    let fs = tyrosd_core::guard::isolated("YARA scan of a file", || yara_rules::scan_path_ex(&path, limit)).unwrap_or_default();
+                    let yh = fs.hits;
+                    // known malware by SHA-256 (list from the signed rule package; the hash of the data read for the scan)
+                    if let Some(h) = &fs.hash {
+                        let key = format!("malware_hash|{path}|{}", h.sha256);
+                        if !recent.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
+                            recent.insert(key.clone(), std::time::Instant::now());
+                            let by = if comm.is_empty() { String::new() } else { format!("
+Written by: {comm}") };
+                            let _ = spool.push(
+                                tyrosd_core::now_ns(),
+                                pb::envelope::Body::Detection(pb::Detection {
+                                    rule: "malware_hash".into(),
+                                    severity: if deploy { "medium" } else { "critical" }.into(),
+                                    title: format!("Known malware (hash): {}", path.rsplit('/').next().unwrap_or(&path)),
+                                    detail: format!("{}{by}", tyrosd_yara::hash_detail(&path, h)),
+                                    pid: pid.max(0) as u32,
+                                    exe: exe.clone(),
+                                    proc_chain: chain.clone(),
+                                    key,
+                                }),
+                            );
+                        }
+                    }
                     // cache folders (V4-01): only high/critical signatures (generated code, no weak hints)
                     if !yh.is_empty() && !(cache && tyrosd_yara::severity(&yh) == "medium") {
                         let key = format!("yara|{path}|{}", yh.iter().map(|h| h.rule.as_str()).collect::<Vec<_>>().join(","));
@@ -1750,12 +1799,17 @@ fn run_agent(config: &str) -> Result<()> {
     {
         let (sp, st) = (spool.clone(), stop.clone());
         let every = cfg.inventory_interval_s.clamp(30, 86400);
+        let (dd_atrest, yara_atrest) = (cfg.data_dir.clone(), cfg.yara);
         std::thread::Builder::new().name("inventory".into()).spawn(move || {
             let mut last = String::new();
             let mut last_sent = std::time::Instant::now();
             std::thread::sleep(Duration::from_secs(20));
             while !st.load(Ordering::Relaxed) {
                 // Locations for decoys and app detection: same as for placing and write permission (incl. web server configuration)
+                // scan of existing files: at most once a day, in a child process (no thread of its own)
+                if yara_atrest {
+                    atrest::tick(&dd_atrest, &sp, decoy::webroots);
+                }
                 let inv = tyrosd_inventory::collect_in(decoy::webroots());
                 // app roots for the deploy detection (process starts)
                 tyrosd_detect::set_app_roots(inv.apps.iter().map(|a| a.root.clone()).collect());

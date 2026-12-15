@@ -8,11 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tyrosd_transport::{rules, update};
-use tyrosd_yara::{Engine, Hit};
+use tyrosd_yara::hashlist::HashList;
+use tyrosd_yara::{Engine, HashHit, Hit};
 
 use crate::monitor::log;
 
 static ENGINE: RwLock<Option<Arc<Engine>>> = RwLock::new(None);
+/// list of known malware hashes of the loaded package (file handle only; lookups read the file, nothing stays in memory)
+static HASHES: RwLock<Option<Arc<HashList>>> = RwLock::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static WARNED_SOURCE: AtomicBool = AtomicBool::new(false);
 /// after an error, retry at most once per hour (Unix seconds of the next attempt)
@@ -63,6 +66,7 @@ fn load(data_dir: &str) {
                 log(format!("YARA rules {v}: {} rules loaded ({} ms, +{} MB)", e.count, e.compile_ms, delta / 1024));
                 set_status(&v, e.count, delta, "");
                 *ENGINE.write().unwrap() = Some(Arc::new(e));
+                load_hashes(&rules::dir(data_dir, &v), &v);
                 return;
             }
             Err(e) => {
@@ -73,6 +77,29 @@ fn load(data_dir: &str) {
                 }
             }
         }
+    }
+}
+
+/// Open the optional hash list of the package (`hashes.bin`); an older package without it, or a damaged file, simply
+/// means no hash check (the rules keep working).
+fn load_hashes(dir: &std::path::Path, version: &str) {
+    let p = dir.join("hashes.bin");
+    let list = if p.is_file() {
+        match HashList::open(&p) {
+            Ok(l) => {
+                log(format!("Malware hash list {version}: {} entries", l.count));
+                Some(Arc::new(l))
+            }
+            Err(e) => {
+                log(format!("Malware hash list {version} ignored: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Ok(mut g) = HASHES.write() {
+        *g = list;
     }
 }
 
@@ -114,28 +141,90 @@ pub fn on_ack(version: &str, base: &str, sources: &[String], data_dir: &str) {
     });
 }
 
-/// Scan a file (reads at most `limit` bytes; larger files are not scanned)
-pub fn scan_path(path: &str, limit: u64) -> Vec<Hit> {
-    let Some(engine) = ENGINE.read().ok().and_then(|g| g.clone()) else { return Vec::new() };
+/// Result of checking one file: YARA matches and/or a match in the hash list
+#[derive(Default)]
+pub struct FileScan {
+    pub hits: Vec<Hit>,
+    pub hash: Option<HashHit>,
+}
+
+/// Scan a file (reads at most `limit` bytes; larger files are not scanned) and check the SHA-256 of the data that was
+/// read anyway against the hash list
+pub fn scan_path_ex(path: &str, limit: u64) -> FileScan {
+    let engine = ENGINE.read().ok().and_then(|g| g.clone());
+    let hashes = HASHES.read().ok().and_then(|g| g.clone());
+    if engine.is_none() && hashes.is_none() {
+        return FileScan::default();
+    }
     // do not follow symlinks (a website user could replace the file between event and scan with a link to
     // a root file), non-blocking (FIFO); regular files only (below)
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) else {
-        return Vec::new();
+        return FileScan::default();
     };
-    let Ok(meta) = f.metadata() else { return Vec::new() };
+    let Ok(meta) = f.metadata() else { return FileScan::default() };
     if !meta.is_file() || meta.len() == 0 || meta.len() > limit {
-        return Vec::new();
+        return FileScan::default();
     }
     let mut data = Vec::with_capacity(meta.len() as usize);
     if f.take(limit).read_to_end(&mut data).is_err() {
-        return Vec::new();
+        return FileScan::default();
     }
-    engine.scan(&data)
+    FileScan {
+        hash: hashes.as_ref().and_then(|h| tyrosd_yara::check_hash(h, &data)),
+        hits: engine.map(|e| e.scan(&data)).unwrap_or_default(),
+    }
 }
 
 /// new/changed file in a temp folder (drop location for downloaded malware)
 pub fn tmp_file(path: &str) -> bool {
     let l = tyrosd_core::container::effective(path);
     (l.starts_with("/tmp/") || l.starts_with("/var/tmp/") || l.starts_with("/dev/shm/")) && !l.contains("/systemd-private-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tyrosd_yara::hashlist::{encode, Entry};
+
+    /// One sequential test (the lists are process-wide statics): missing / damaged list = no error and no match, a valid list
+    /// reports a harmless test file whose hash was entered into a test list, a newer package replaces it.
+    #[test]
+    fn hash_list_load_and_match() {
+        use sha2::Digest;
+        let d = std::env::temp_dir().join(format!("tyrosd-yr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let content = b"<?php // harmless test file, only its hash is on the test list
+";
+        let f = d.join("sample.php");
+        std::fs::write(&f, content).unwrap();
+        let path = f.to_str().unwrap();
+        let digest: [u8; 32] = sha2::Sha256::digest(content).into();
+        // no list (older package) and no engine: nothing happens, no error
+        load_hashes(&d, "r1");
+        assert!(scan_path_ex(path, MAX_WEB).hash.is_none());
+        // damaged list: ignored
+        std::fs::write(d.join("hashes.bin"), b"TYHL garbage").unwrap();
+        load_hashes(&d, "r2");
+        assert!(HASHES.read().unwrap().is_none());
+        assert!(scan_path_ex(path, MAX_WEB).hash.is_none());
+        // valid list: the file is reported with source and family, never its content
+        let e = Entry { sha256: digest, source: 0, kind: 2, family: "TestFamily".into() };
+        std::fs::write(d.join("hashes.bin"), encode(&["TestList".into()], &[e]).unwrap()).unwrap();
+        load_hashes(&d, "r3");
+        let h = scan_path_ex(path, MAX_WEB).hash.expect("hash match");
+        assert_eq!((h.source.as_str(), h.family.as_str(), h.kind), ("TestList", "TestFamily", "php"));
+        let detail = tyrosd_yara::hash_detail(path, &h);
+        assert!(detail.contains(&h.sha256) && !detail.contains("harmless"));
+        // other files and files above the limit do not match
+        std::fs::write(d.join("other.php"), b"<?php echo 1;").unwrap();
+        assert!(scan_path_ex(d.join("other.php").to_str().unwrap(), MAX_WEB).hash.is_none());
+        assert!(scan_path_ex(path, 10).hash.is_none());
+        // a package without the list switches it off again
+        std::fs::remove_file(d.join("hashes.bin")).unwrap();
+        load_hashes(&d, "r4");
+        assert!(scan_path_ex(path, MAX_WEB).hash.is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

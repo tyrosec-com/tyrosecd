@@ -745,6 +745,12 @@ pub const RISKY: &[Risk] = &[
     r(10050, "Zabbix agent", Severity::Medium, &[], ""),
     r(10051, "Zabbix server", Severity::Medium, &[], ""),
     r(61616, "ActiveMQ", Severity::High, &[], ""),
+    // 0.9.17 (L3): found open on servers without a host firewall. XMPP (Prosody) and LiveKit are public on purpose and not listed.
+    r(33060, "MySQL X protocol", Severity::High, &[], ""),
+    r(11434, "Ollama API", Severity::High, &[], "no authentication"),
+    r(8888, "Java management port", Severity::Medium, &["java"], ""),
+    r(9980, "Collabora Online", Severity::Medium, &["coolwsd", "loolwsd"], ""),
+    r(9983, "Collabora Online admin", Severity::Medium, &["coolwsd", "loolwsd"], ""),
 ];
 
 pub fn risk_of(port: u16) -> Option<&'static Risk> {

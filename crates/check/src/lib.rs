@@ -14,6 +14,8 @@ pub mod exposure;
 pub mod gitindex;
 pub mod ocirt;
 pub mod harden;
+pub mod hardx;
+pub mod hardxcfg;
 pub mod k8s;
 pub mod mailexim;
 pub mod pkg;
@@ -299,6 +301,7 @@ pub fn run(mut cfg: CheckConfig) -> Report {
     acctfiles::check(&mut ctx);
     certage::check(&mut ctx);
     protect::check(&mut ctx);
+    hardx::check(&mut ctx);
     timeline::check(&mut ctx);
 
     // sort: most severe first

@@ -33,6 +33,9 @@ pub fn status() -> Status {
 }
 /// Files of a package with maximum size
 pub const FILES: &[(&str, u64)] = &[("rules.yar.zst", 16 << 20), ("rules.json", 16 << 20), ("NOTICE", 4 << 20)];
+/// Optional files (older packages do not have them; older agents ignore them): list of known malware hashes and the
+/// extended rule set for the existing-file scan. Fetched only if the signed manifest lists them.
+pub const OPTIONAL_FILES: &[(&str, u64)] = &[("hashes.bin", 8 << 20), ("rules-ext.yar.zst", 32 << 20), ("rules-ext.json", 32 << 20)];
 
 /// "r12" → 12
 pub fn number(v: &str) -> Option<u64> {
@@ -88,9 +91,21 @@ pub fn verify(raw: &[u8], sig: &[u8], keys: &[(&[u8; 32], u32)], min_epoch: u32)
 /// Fetch the package from `base` (…/rules/<version>) if it is higher than `have`. Ok(Some(version)) after storing it.
 pub fn fetch_newer(base: &str, data_dir: &str, have: Option<&str>) -> Result<Option<String>> {
     let base = base.trim_end_matches('/');
-    let raw = fetch_limited(&format!("{base}/manifest.json"), 1 << 20)?;
-    let sig = fetch_limited(&format!("{base}/manifest.json.sig"), 1024)?;
-    let m = verify(&raw, &sig, &release_keys(), known_epoch(data_dir))?;
+    fetch_newer_with(&|name, limit| fetch_limited(&format!("{base}/{name}"), limit), data_dir, have, &release_keys(), known_epoch(data_dir))
+}
+
+/// Like `fetch_newer`, with the file source and the trusted keys given (tests; `fetch(name, limit)` returns the bytes of
+/// one package file).
+pub fn fetch_newer_with(
+    fetch: &dyn Fn(&str, u64) -> Result<Vec<u8>>,
+    data_dir: &str,
+    have: Option<&str>,
+    keys: &[(&[u8; 32], u32)],
+    min_epoch: u32,
+) -> Result<Option<String>> {
+    let raw = fetch("manifest.json", 1 << 20)?;
+    let sig = fetch("manifest.json.sig", 1024)?;
+    let m = verify(&raw, &sig, keys, min_epoch)?;
     let new = number(&m.version).unwrap_or(0);
     if have.and_then(number).is_some_and(|h| h >= new) {
         return Ok(None);
@@ -100,12 +115,12 @@ pub fn fetch_newer(base: &str, data_dir: &str, have: Option<&str>) -> Result<Opt
     let _ = std::fs::remove_dir_all(&tmp);
     create_private_dir(&tmp)?;
     let res = (|| -> Result<()> {
-        for (f, limit) in FILES {
+        for (f, limit) in FILES.iter().chain(OPTIONAL_FILES.iter().filter(|(f, _)| m.files.contains_key(*f))) {
             let info = &m.files[*f];
             if info.size > *limit {
                 bail!("{f}: {} bytes over the limit", info.size);
             }
-            let data = fetch_limited(&format!("{base}/{f}"), info.size + 1)?;
+            let data = fetch(f, info.size + 1)?;
             if data.len() as u64 != info.size || hex::encode(sha2::Sha256::digest(&data)) != info.sha256 {
                 bail!("{f}: size or checksum does not match the manifest");
             }
@@ -240,5 +255,66 @@ mod tests {
         assert_eq!(fall_back(dd, "r2").as_deref(), Some("r1"));
         assert_eq!(current(dd).as_deref(), Some("r1"));
         assert!(!dir(dd, "r2").exists());
+    }
+
+    fn signed_package(k: &Ed25519KeyPair, version: &str, extra: &[(&str, &[u8])]) -> std::collections::HashMap<String, Vec<u8>> {
+        let mut files: Vec<(&str, &[u8])> = vec![("rules.yar.zst", b"a"), ("rules.json", b"b"), ("NOTICE", b"c")];
+        files.extend_from_slice(extra);
+        let m = manifest(PRODUCT, version, later(), &files);
+        let mut map: std::collections::HashMap<String, Vec<u8>> = files.iter().map(|(n, d)| (n.to_string(), d.to_vec())).collect();
+        map.insert("manifest.json.sig".into(), k.sign(&m).as_ref().to_vec());
+        map.insert("manifest.json".into(), m);
+        map
+    }
+
+    fn serve(map: &std::collections::HashMap<String, Vec<u8>>) -> impl Fn(&str, u64) -> Result<Vec<u8>> + '_ {
+        move |n, _| map.get(n).cloned().ok_or_else(|| anyhow!("{n}: not found"))
+    }
+
+    #[test]
+    fn update_path_signed_higher_with_hash_list() {
+        let k = key();
+        let pubk: [u8; 32] = k.public_key().as_ref().try_into().unwrap();
+        let keys = [(&pubk, 0u32)];
+        let d = tempfile::tempdir().unwrap();
+        let dd = d.path().to_str().unwrap();
+        let pkg = signed_package(&k, "r5", &[("hashes.bin", b"HASHES"), ("rules-ext.yar.zst", b"E"), ("rules-ext.json", b"J")]);
+        assert_eq!(fetch_newer_with(&serve(&pkg), dd, Some("r4"), &keys, 0).unwrap().as_deref(), Some("r5"));
+        assert_eq!(current(dd).as_deref(), Some("r5"));
+        assert_eq!(std::fs::read(dir(dd, "r5").join("hashes.bin")).unwrap(), b"HASHES");
+        assert_eq!(std::fs::read(dir(dd, "r5").join("rules-ext.yar.zst")).unwrap(), b"E");
+        // a package without the optional files (older workshop) stays valid
+        let old = signed_package(&k, "r6", &[]);
+        assert_eq!(fetch_newer_with(&serve(&old), dd, Some("r5"), &keys, 0).unwrap().as_deref(), Some("r6"));
+        assert!(!dir(dd, "r6").join("hashes.bin").exists());
+    }
+
+    #[test]
+    fn update_path_rejects_wrong_signature_lower_version_and_tampered_files() {
+        let k = key();
+        let pubk: [u8; 32] = k.public_key().as_ref().try_into().unwrap();
+        let keys = [(&pubk, 0u32)];
+        let d = tempfile::tempdir().unwrap();
+        let dd = d.path().to_str().unwrap();
+        // wrong signature (foreign key)
+        let other = key();
+        let forged = signed_package(&other, "r9", &[("hashes.bin", b"X")]);
+        assert!(fetch_newer_with(&serve(&forged), dd, Some("r4"), &keys, 0).is_err());
+        assert!(current(dd).is_none());
+        // lower and equal version: nothing is fetched or stored
+        let low = signed_package(&k, "r3", &[("hashes.bin", b"X")]);
+        assert_eq!(fetch_newer_with(&serve(&low), dd, Some("r4"), &keys, 0).unwrap(), None);
+        assert_eq!(fetch_newer_with(&serve(&low), dd, Some("r3"), &keys, 0).unwrap(), None);
+        assert!(!dir(dd, "r3").exists());
+        // hash list swapped after signing: checksum mismatch, nothing installed
+        let mut bad = signed_package(&k, "r7", &[("hashes.bin", b"GOOD")]);
+        bad.insert("hashes.bin".into(), b"EVIL".to_vec());
+        assert!(fetch_newer_with(&serve(&bad), dd, Some("r4"), &keys, 0).is_err());
+        assert!(!dir(dd, "r7").exists() && current(dd).is_none());
+        // manifest altered after signing
+        let mut alt = signed_package(&k, "r8", &[]);
+        let m = String::from_utf8(alt["manifest.json"].clone()).unwrap().replace("r8", "r80");
+        alt.insert("manifest.json".into(), m.into_bytes());
+        assert!(fetch_newer_with(&serve(&alt), dd, Some("r4"), &keys, 0).is_err());
     }
 }

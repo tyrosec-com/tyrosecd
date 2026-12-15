@@ -3,6 +3,46 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.17
+- New: "is the firewall effective?". The inventory firewall entry carries `effective` (true/false, omitted when it cannot
+  be judged) and `reason` (`default_deny`, `catch_all_drop`, `policy_accept`, `docker_only`, `blocklist_only`,
+  `empty_chains`, `ufw_inactive`, `partial`, `unknown`, `unreadable`). The ruleset text is evaluated (iptables filter table
+  with jump chains, nft input chains, firewalld zone target, ufw); text only, no new commands, no regex, no threads.
+  Older control centers ignore the new fields. In the control center a firewall that has rules but does not protect
+  (policy ACCEPT with only Docker chains or block lists, empty chains behind ufw, inactive ufw) now costs the same 25
+  points as "no firewall" (before: 15 for policy ACCEPT) and creates the task "firewall does not protect" with the
+  warning to allow SSH before enabling.
+- Fix: the INPUT policy is read from the `filter` table of `iptables-save` (a leading `:INPUT ACCEPT` of the `nat` table
+  was taken for it, typical on Docker hosts); with several nft input chains a `drop` is no longer overwritten by a later
+  `accept` chain.
+- New listener risk list entries: 33060 (MySQL X), 11434 (Ollama), 8888 (Java), 9980/9983 (Collabora).
+- New detections in trial run (14 days, shadow only, no automatic action): `dns_exfil`, `file_upload`, `protection_off`,
+  `traces_wiped`, `service_killed`, `archive_chain` (agent, `detect:<name>`) and `shell_profile_ext` (more shell start
+  files, in the control center's ingest). They are evaluated only when no older rule matched, so existing alerts do not
+  change. Command lines only; the only reads are `/proc/<pid>/comm` of PIDs named by `kill` and the stdin link of an uploader.
+- New: 27 recommendations (`hint_*`, hardening category, severity always `info`, read only): sysctl values (rp_filter,
+  redirects, syncookies, kptr_restrict, dmesg_restrict, ptrace_scope, suid_dumpable, protected links, ip_forward, ASLR),
+  explicit weak sshd settings, `.rhosts`/`hosts.equiv`, home directory modes, `noexec` on /tmp, sticky bit, volatile
+  journal, auditd without rules, missing logrotate, legacy inetd services, unneeded services, SNMP default community
+  and more. They never reduce the security score and never raise an alert; the control center shows them in the group
+  "Recommendations" and they can be marked as intended.
+- New: list of known malware hashes. The signed rule package can carry `hashes.bin` (SHA-256 prefixes of known Linux
+  malware samples, about 16 bytes per entry, file in the same signed manifest, so only signed and higher packages are
+  loaded). The list is never loaded into memory (a lookup is a binary search with `pread`). It is checked against the data
+  the write watcher reads anyway for the YARA scan – no additional file reads. A match is reported as
+  `malware_hash` (path, SHA-256, list, family – never file content).
+- New: scan of existing files, at most once a day (`malware_at_rest`, `malware_hash`). Web roots and `/tmp`, `/var/tmp`,
+  `/dev/shm` are walked at low priority (nice 19, I/O class idle, 25 % of a core) and files that can run (PHP family,
+  js, sh, py, pl, ELF) are checked with the YARA rules. Data folders (`data`, `node_modules`, VCS folders) are skipped,
+  upload folders only for PHP files; symbolic links, FIFOs, devices, other file systems and network/FUSE mounts are not
+  touched. The walk runs in a child process (`tyrosecd atrest-child`, hidden) that loads the extended rule set of the
+  package (`rules-ext.*`, if present) and exits afterwards, so the agent's memory does not grow and a failure in the
+  rule engine cannot reach the agent. Limits per run: 50 000 files, 2 000 000 entries, 45 minutes; the position is saved
+  (`atrest.json`) and continues the next day. Read only, nothing is changed or removed. Switch off with the environment
+  variable `TYROSD_ATREST=off` or `yara = false`.
+- The hash list of the shipped package is built from Neo23x0/signature-base (DRL 1.1), ESET malware-ioc (BSD-2-Clause) and Cisco Talos IOCs (CC0-1.0): SHA-256 values of Linux, script and platform-neutral entries only, attribution in the package `NOTICE`.
+- Rule package: optional files `hashes.bin`, `rules-ext.yar.zst`, `rules-ext.json` (older agents ignore them).
+
 ## 0.9.16
 - Security: the persistence check no longer follows a symlinked `~/.ssh/authorized_keys` into foreign files for
   anything but key lines. A regular key file is opened with `O_NOFOLLOW`; lines that are not keys are shown with their

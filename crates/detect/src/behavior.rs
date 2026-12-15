@@ -279,7 +279,7 @@ fn systemctl_state_units(c: &str) -> Option<Vec<&str>> {
 
 /// Started by a scheduler or a monitoring agent, or by a systemd service/timer – never with a login (SSH, console, su,
 /// sudo, terminal multiplexer or emulator) in the chain. `chain[0]` is the process itself.
-fn scheduled_or_monitoring(chain: &[String]) -> bool {
+pub(crate) fn scheduled_or_monitoring(chain: &[String]) -> bool {
     const SCHED: &[&str] = &["cron", "crond", "anacron", "run-parts"];
     const MON: &[&str] = &["check_mk_agent", "zabbix_agentd", "zabbix_agent2", "nagios", "nrpe", "icinga2", "netdata", "telegraf", "munin-node", "node_exporter"];
     let rest = chain.get(1..).unwrap_or(&[]);
@@ -363,12 +363,18 @@ pub fn timestomp(cmd: &str) -> Option<&'static str> {
 /// shell history, cloud credentials, web app configuration with database passwords
 pub fn sensitive_archive(cmd: &str) -> bool {
     static PACK: OnceLock<Regex> = OnceLock::new();
-    static SECRET: OnceLock<Regex> = OnceLock::new();
     let c = cmd.to_ascii_lowercase();
     let packer = re(&PACK, r"^(\S*/)?(tar|zip|7z|7za|gzip|bzip2|xz|zstd|rar)\s|python[0-9.]*\s+(-\S+\s+)*-c\s.*\b(gzip|zipfile|tarfile|bz2|lzma)\b").is_match(&c);
-    packer
-        && re(&SECRET, r"(/etc/(passwd|shadow|sudoers|gshadow)\b|/\.ssh/(id_|authorized_keys)|\.bash_history|/\.aws/credentials|wp-config\.php|/\.env\b|\.git-credentials|\.pgpass|\.my\.cnf|/var/log/(wtmp|btmp|lastlog|auth\.log|secure|messages)\b|/var/(spool/)?mail/)")
-            .is_match(&c)
+    packer && secret_path(&c)
+}
+
+/// A path or command text (lower case) that names a secret file: user database, SSH keys, shell history, cloud credentials, web app
+/// configuration with database passwords, auth logs, mail spool. The one list behind `sensitive_archive` and the 0.9.17 rules
+/// `file_upload` and `archive_chain` (`extra.rs`).
+pub fn secret_path(c: &str) -> bool {
+    static SECRET: OnceLock<Regex> = OnceLock::new();
+    re(&SECRET, r"(/etc/(passwd|shadow|sudoers|gshadow)\b|/\.ssh/(id_|authorized_keys)|\.bash_history|/\.aws/credentials|wp-config\.php|/\.env\b|\.git-credentials|\.pgpass|\.my\.cnf|/var/log/(wtmp|btmp|lastlog|auth\.log|secure|messages)\b|/var/(spool/)?mail/)")
+        .is_match(c)
 }
 
 /// Output file of a tar/zip/7z call (`tar -czf X …`, `tar czf X …`, `tar --file=X`, `zip [-opts] X …`, `7z a X …`)

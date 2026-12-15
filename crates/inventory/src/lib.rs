@@ -15,6 +15,7 @@ pub use tyrosd_check::app;
 pub mod backup;
 pub mod containers;
 pub mod dbconf;
+pub mod fweffect;
 pub mod host;
 pub mod repos;
 pub mod shop;
@@ -143,6 +144,20 @@ pub struct Firewall {
     /// global IPv6 addresses of the server (no ULA, no link-local), at most 4 – without one IPv6 is not reachable
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ipv6_global: Vec<String>,
+    /// 0.9.17: does the firewall really protect incoming IPv4 traffic (default drop/reject or a closing catch-all rule)?
+    /// Absent: not determined (old agent, unreadable) - never "false" without evidence. `active` only says rules exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective: Option<bool>,
+    /// short code for `effective`: default_deny | catch_all_drop | policy_accept | docker_only | blocklist_only | empty_chains | ufw_inactive | partial | unknown
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+impl Firewall {
+    fn judge(&mut self, v: fweffect::Verdict) {
+        self.effective = v.0;
+        self.reason = v.1.to_string();
+    }
 }
 
 /// Known applications based on program and command line.
@@ -362,7 +377,7 @@ pub fn nft_v6_policy(s: &str) -> String {
 
 pub fn ip6tables_policy(s: &str) -> String {
     let rules = s.lines().filter(|l| l.starts_with("-A INPUT")).count();
-    let policy = s.lines().find_map(|l| l.strip_prefix(":INPUT ")).and_then(|l| l.split_whitespace().next()).unwrap_or("ACCEPT").to_ascii_lowercase();
+    let policy = fweffect::input_policy(s).or_else(|| s.lines().find_map(|l| l.strip_prefix(":INPUT ")).and_then(|l| l.split_whitespace().next())).unwrap_or("ACCEPT").to_ascii_lowercase();
     // ACCEPT policy with a final DROP/REJECT rule filters as well
     let final_drop = s.lines().filter(|l| l.starts_with("-A INPUT")).last().is_some_and(|l| (l.contains("-j DROP") || l.contains("-j REJECT")) && !l.contains("--dport") && !l.contains(" -s "));
     if policy == "accept" && rules > 0 && final_drop { "drop".into() } else { policy }
@@ -382,6 +397,7 @@ fn firewall_v4() -> Firewall {
             fw.backend = "ufw".into();
             fw.active = true;
             fw.input_policy = if s.contains("deny (incoming)") { "drop" } else if s.contains("reject (incoming)") { "reject" } else { "accept" }.into();
+            fw.judge(fweffect::from_policy(&fw.input_policy));
             for l in s.lines().filter(|l| l.contains("ALLOW IN") || l.contains("ALLOW ")) {
                 if let Some(p) = l.split_whitespace().next().and_then(|x| x.split('/').next()).and_then(|x| x.parse::<u16>().ok()) {
                     allowed.insert(p);
@@ -417,6 +433,7 @@ fn firewall_v4() -> Firewall {
                     }
                 }
                 fw.detail = all.lines().take(30).collect::<Vec<_>>().join("\n");
+                fw.judge(fweffect::firewalld(&all));
             }
             fw.allowed_ports = allowed.into_iter().collect();
             return fw;
@@ -432,7 +449,11 @@ fn firewall_v4() -> Firewall {
                 let t = l.trim();
                 if t.contains("hook input") {
                     in_input = true;
-                    fw.input_policy = if t.contains("policy drop") { "drop" } else if t.contains("policy reject") { "reject" } else { "accept" }.into();
+                    let p = if t.contains("policy drop") { "drop" } else if t.contains("policy reject") { "reject" } else { "accept" };
+                    // several input chains (an empty iptables-nft table next to a real ruleset): a drop anywhere filters
+                    if !(matches!(fw.input_policy.as_str(), "drop" | "reject") && p == "accept") {
+                        fw.input_policy = p.into();
+                    }
                 } else if t.starts_with("chain ") {
                     in_input = false;
                 } else if in_input && t.contains("accept") {
@@ -444,13 +465,15 @@ fn firewall_v4() -> Firewall {
             }
             fw.detail = s.lines().take(60).collect::<Vec<_>>().join("\n");
             fw.allowed_ports = allowed.into_iter().collect();
+            fw.judge(ufw_off(fweffect::nft(&s)));
             return fw;
         }
     }
     // iptables (legacy or nft wrapper)
     if let Some(s) = run("iptables-save", &[]) {
         let rules = s.lines().filter(|l| l.starts_with("-A ")).count() as u32;
-        let policy = s.lines().find_map(|l| l.strip_prefix(":INPUT ")).and_then(|l| l.split_whitespace().next()).unwrap_or("ACCEPT");
+        // the policy of the filter table (the nat table also has an INPUT chain, always ACCEPT)
+        let policy = fweffect::input_policy(&s).or_else(|| s.lines().find_map(|l| l.strip_prefix(":INPUT ")).and_then(|l| l.split_whitespace().next())).unwrap_or("ACCEPT");
         if rules > 0 || policy != "ACCEPT" {
             fw.backend = "iptables".into();
             fw.active = true;
@@ -461,9 +484,19 @@ fn firewall_v4() -> Firewall {
             }
             fw.detail = s.lines().filter(|l| l.starts_with("-A INPUT") || l.starts_with(':')).take(60).collect::<Vec<_>>().join("\n");
             fw.allowed_ports = allowed.into_iter().collect();
+            fw.judge(ufw_off(fweffect::iptables(&s)));
         }
     }
     fw
+}
+
+/// "ufw is installed but off" explains an open firewall better than "policy accept" (reads /etc/ufw/ufw.conf only)
+fn ufw_off(v: fweffect::Verdict) -> fweffect::Verdict {
+    if v.0 == Some(false) {
+        fweffect::ufw_off_reason(v, &std::fs::read_to_string("/etc/ufw/ufw.conf").unwrap_or_default())
+    } else {
+        v
+    }
 }
 
 /// ufw state from /etc/ufw (active?, default policy, allowed ports).
@@ -503,7 +536,7 @@ fn ufw_from_files() -> Option<Firewall> {
             }
         }
     }
-    Some(Firewall {
+    let mut fw = Firewall {
         backend: "ufw".into(),
         active: true,
         input_policy: if policy == "accept" { "accept".into() } else if policy == "reject" { "reject".into() } else { "drop".into() },
@@ -511,7 +544,9 @@ fn ufw_from_files() -> Option<Firewall> {
         rules,
         detail: "read from /etc/ufw".into(),
         ..Default::default()
-    })
+    };
+    fw.judge(fweffect::from_policy(&fw.input_policy));
+    Some(fw)
 }
 
 fn scope(addr: &str, public: bool) -> &'static str {
@@ -698,6 +733,9 @@ pub fn fingerprint(inv: &Inventory) -> String {
         s.push_str(&format!("{}:{}:{}:{}:{}\n", l.proto, l.addr, l.port, l.process, l.firewall));
     }
     s.push_str(&format!("{}:{}:{}:{:?}", inv.firewall.backend, inv.firewall.active, inv.firewall.input_policy, inv.firewall.allowed_ports));
+    if let Some(e) = inv.firewall.effective {
+        s.push_str(&format!(":eff={e}"));
+    }
     for p in &inv.software.packages {
         s.push_str(&format!("\n{}|{}|{}|{}", p.ecosystem, p.name, p.version, p.location));
     }
