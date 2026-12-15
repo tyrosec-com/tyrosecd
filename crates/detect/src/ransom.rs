@@ -19,6 +19,10 @@ pub const NOTE_DIRS_MIN: usize = 8;
 pub const OVERWRITE_MIN: usize = 50;
 /// Signal 4 (wiper, 0.9.4): deleted files of one program within the window
 pub const DELETE_MIN: usize = 200;
+/// 0.9.17 (lab 10.12.2026): a deleted file whose folder could not be resolved (path `/name`, see `unplaced`) counts this many
+/// times less: `cache:clear` of Shopware/TYPO3/Nextcloud empties whole trees and the folders are gone before the event is read
+pub const UNPLACED_WEIGHT: usize = 5;
+const MAX_UNPLACED: usize = DELETE_MIN * UNPLACED_WEIGHT + 100;
 /// Signal 5 (backups deleted, 0.9.15): deleted backup files of one program within the window. Backups are usually few,
 /// large archives; rotation deletes one set per run (WordPress backup plugins: up to ~5 files) – 10 is above that.
 pub const BACKUP_DELETE_MIN: usize = 10;
@@ -74,6 +78,8 @@ struct ProcState {
     overwrites: VecDeque<(u64, String)>,
     /// (time, path) of deleted files (outside caches/build output)
     deletes: VecDeque<(u64, String)>,
+    /// (time, path) of deleted files whose folder is unknown (`/name`, see `unplaced`), counted by `UNPLACED_WEIGHT`
+    unplaced: VecDeque<(u64, String)>,
     reported: bool,
     /// (time, path) of deleted backup files (signal 5, reported on its own)
     backups: VecDeque<(u64, String)>,
@@ -211,6 +217,33 @@ pub fn backup_path(path: &str) -> bool {
     (in_dir || named) && !regenerated(&l)
 }
 
+/// A2-4: rsync's temporary file name `.<name>.<6 characters>` (`.site-1.tar.gz.Ab12Cd`) in the target folder: created and
+/// removed again while a transfer runs or fails – not a deleted backup. Only the name pattern counts; whether the deleting
+/// process belongs to a transfer is `rsync_transfer`.
+pub fn rsync_temp_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some(rest) = name.strip_prefix('.') else { return false };
+    let Some((stem, tail)) = rest.rsplit_once('.') else { return false };
+    !stem.is_empty() && tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// A2-4: the writing process (or one of its ancestors) is part of an rsync transfer: `rsync`, `ssh`/`sshd`, `rsyncd`, `scp`/`sftp-server`
+pub fn rsync_transfer(comm: &str, chain: &[String]) -> bool {
+    let is = |c: &str| matches!(c.rsplit('/').next().unwrap_or(c), "rsync" | "rsyncd" | "ssh" | "sshd" | "scp" | "sftp-server");
+    is(comm) || chain.iter().any(|c| is(c))
+}
+
+/// A2-4: deletion of an rsync temporary file by a transfer process does not count as a backup deletion
+pub fn rsync_temp_delete(path: &str, comm: &str, chain: &[String]) -> bool {
+    rsync_temp_name(path) && rsync_transfer(comm, chain)
+}
+
+/// A path without a folder (`/Event.php`): the file system event could not name the folder (already removed, or on another
+/// mount of the same file system) – the file is not known to be in a monitored tree.
+pub fn unplaced(path: &str) -> bool {
+    path.matches('/').count() <= 1
+}
+
 pub fn textlike(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     ext(name).is_some_and(|e| TEXTLIKE.contains(&e.to_ascii_lowercase().as_str()))
@@ -235,6 +268,9 @@ impl Detector {
         }
         while s.deletes.front().is_some_and(|r| r.0 < cut) {
             s.deletes.pop_front();
+        }
+        while s.unplaced.front().is_some_and(|r| r.0 < cut) {
+            s.unplaced.pop_front();
         }
         while s.backups.front().is_some_and(|r| r.0 < cut) {
             s.backups.pop_front();
@@ -311,21 +347,36 @@ impl Detector {
     }
 
     /// File deleted. Caches, build output, sessions and temp folders do not count (they are emptied in bulk on purpose).
-    pub fn delete(&mut self, key: &str, now: u64, path: &str) -> Option<Finding> {
+    /// `known`: the program that deleted it could still be identified. A path without a folder (`/Event.php`) says nothing
+    /// about where the file was (lab 10.12.2026: `cache:clear` empties whole trees, the folders are gone before the event
+    /// is read; the removal of another container's volume on the same file system looks the same): without a known
+    /// program such a deletion is not counted at all, with one it counts `UNPLACED_WEIGHT` times less – a wiper that works
+    /// in folders still present (paths with folders) is counted in full, a mass removal of unplaceable files from a known
+    /// program still reaches `DELETE_MIN` after 5× as many deletions.
+    pub fn delete(&mut self, key: &str, now: u64, path: &str, known: bool) -> Option<Finding> {
         if disposable(path) {
             return None;
         }
+        let unplaced = unplaced(path);
+        if unplaced && !known {
+            return None;
+        }
         let s = self.state(key, now);
-        if s.deletes.len() < MAX_ITEMS {
+        if unplaced {
+            if s.unplaced.len() < MAX_UNPLACED {
+                s.unplaced.push_back((now, path.to_string()));
+            }
+        } else if s.deletes.len() < MAX_ITEMS {
             s.deletes.push_back((now, path.to_string()));
         }
-        if s.deletes.len() >= DELETE_MIN && !s.reported {
+        let weighted = s.deletes.len() + s.unplaced.len() / UNPLACED_WEIGHT;
+        if weighted >= DELETE_MIN && !s.reported {
             s.reported = true;
             return Some(Finding {
                 signal: "mass_delete",
-                count: s.deletes.len(),
-                detail: format!("{} files deleted within {WINDOW_S} s", s.deletes.len()),
-                examples: s.deletes.iter().rev().take(5).map(|r| r.1.clone()).collect(),
+                count: weighted,
+                detail: format!("{weighted} files deleted within {WINDOW_S} s"),
+                examples: s.deletes.iter().chain(s.unplaced.iter()).rev().take(5).map(|r| r.1.clone()).collect(),
             });
         }
         None
@@ -361,6 +412,40 @@ impl Detector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rsync_temp_files_are_no_backup_deletion() {
+        let chain = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert!(rsync_temp_name("/backup/daily/.site-1.tar.gz.Ab12Cd") && rsync_temp_name("/backup/.x.abcdef"));
+        for n in ["/backup/daily/site-1.tar.gz", "/backup/.site.tar.gz", "/backup/.x.abcde", "/backup/.x.abcdefg", "/backup/..abcdef", "/backup/.x.ab-cde", "/backup/x.abcdef"] {
+            assert!(!rsync_temp_name(n), "{n}");
+        }
+        assert!(rsync_transfer("rsync", &[]) && rsync_transfer("rsync", &chain(&["rsync", "sshd"])) && rsync_transfer("bash", &chain(&["bash", "sshd"])));
+        assert!(rsync_transfer("sftp-server", &[]) && rsync_transfer("x", &chain(&["/usr/bin/ssh"])));
+        assert!(!rsync_transfer("bash", &chain(&["bash", "sudo"])) && !rsync_transfer("", &[]) && !rsync_transfer("rsyncx", &[]));
+        // temp name AND transfer: ignored; temp name from a shell (not a transfer): still counts; a real backup file by rsync: still counts
+        assert!(rsync_temp_delete("/backup/daily/.a.tar.gz.Ab12Cd", "rsync", &chain(&["rsync", "ssh"])));
+        assert!(!rsync_temp_delete("/backup/daily/.a.tar.gz.Ab12Cd", "rm", &chain(&["rm", "bash"])));
+        assert!(!rsync_temp_delete("/backup/daily/a.tar.gz", "rsync", &chain(&["rsync"])));
+        // the detector still reports 10 deleted real backup files by rsync --delete
+        let mut d = Detector::default();
+        let mut hit = false;
+        for i in 0..12 {
+            let p = format!("/backup/daily/site-{i}.tar.gz");
+            if !rsync_temp_delete(&p, "rsync", &[]) {
+                hit |= d.backup_delete("pid:9", 7000, &p).is_some();
+            }
+        }
+        assert!(hit);
+        // ... but 50 deleted rsync temp files never do
+        let mut d = Detector::default();
+        for i in 0..50 {
+            let p = format!("/backup/daily/.site-{i}.tar.gz.Ab12C{}", i % 10);
+            if !rsync_temp_delete(&p, "rsync", &[]) {
+                assert!(d.backup_delete("pid:9", 7000, &p).is_none() || false, "unreachable");
+            }
+        }
+    }
 
     #[test]
     fn appended_extensions() {
@@ -443,15 +528,49 @@ mod tests {
         let mut d = Detector::default();
         let mut hit = None;
         for i in 0..250 {
-            hit = hit.or(d.delete("pid:3", 5000, &format!("/var/www/site/uploads/2026/img{i}.jpg")));
+            hit = hit.or(d.delete("pid:3", 5000, &format!("/var/www/site/uploads/2026/img{i}.jpg"), true));
         }
         assert_eq!(hit.unwrap().signal, "mass_delete");
         // emptying a cache or build output is routine
         let mut d = Detector::default();
         for i in 0..1000 {
-            assert!(d.delete("pid:4", 5000, &format!("/var/www/shop/var/cache/prod/x{i}.php")).is_none());
-            assert!(d.delete("pid:4", 5000, &format!("/srv/app/node_modules/p/{i}.js")).is_none());
+            assert!(d.delete("pid:4", 5000, &format!("/var/www/shop/var/cache/prod/x{i}.php"), true).is_none());
+            assert!(d.delete("pid:4", 5000, &format!("/srv/app/node_modules/p/{i}.js"), true).is_none());
         }
+    }
+
+    /// Lab 10.12.2026: `cache:clear` empties trees whose folders are gone before the event is read (paths `/name`); the
+    /// removal of another container's volume looks the same. Real wiping of files in folders stays reported.
+    #[test]
+    fn unplaced_deletions_are_weighted() {
+        assert!(unplaced("/Event.php") && unplaced("/zAPL7bE+V3GiSqld3AzA") && !unplaced("/var/www/Event.php") && !unplaced("/tmp/x"));
+        // nobody identified (foreign tree, program gone): not counted at all
+        let mut d = Detector::default();
+        for i in 0..5000 {
+            assert!(d.delete("pid:0", 5000, &format!("/f{i}.php"), false).is_none());
+        }
+        // known program, cache:clear sized (a few hundred): quiet
+        let mut d = Detector::default();
+        for i in 0..(DELETE_MIN * UNPLACED_WEIGHT - 1) {
+            assert!(d.delete("pid:9", 5000, &format!("/f{i}.php"), true).is_none(), "{i}");
+        }
+        // known program removing very many unplaceable files: still reported once
+        let mut hit = None;
+        for i in 0..(DELETE_MIN * UNPLACED_WEIGHT + 50) {
+            hit = hit.or(d.delete("pid:9", 5000, &format!("/g{i}.php"), true));
+        }
+        let f = hit.expect("mass removal reported");
+        assert_eq!((f.signal, f.count), ("mass_delete", DELETE_MIN));
+        // mixed: paths with folders count in full, unplaceable ones fifth
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..150 {
+            assert!(d.delete("pid:10", 5000, &format!("/var/www/site/uploads/a{i}.jpg"), true).is_none());
+        }
+        for i in 0..400 {
+            hit = hit.or(d.delete("pid:10", 5000, &format!("/h{i}.jpg"), true));
+        }
+        assert_eq!(hit.expect("mixed").signal, "mass_delete");
     }
 
     /// 0.9.13: the live false positives of the trial phase (cache/lock/temp/session folders, Shopware build output,
@@ -505,12 +624,12 @@ mod tests {
         // mass deletion: cache-like folders stay quiet, the same amount of content files is reported
         let mut d = Detector::default();
         for i in 0..1000 {
-            assert!(d.delete("pid:8", 5000, &format!("/var/www/shopware/public/bundles/storefront/x{i}.js")).is_none());
-            assert!(d.delete("pid:8", 5000, &format!("/var/vmail/x/y/dovecot-flatcurve/index.1/f{i}")).is_none());
+            assert!(d.delete("pid:8", 5000, &format!("/var/www/shopware/public/bundles/storefront/x{i}.js"), true).is_none());
+            assert!(d.delete("pid:8", 5000, &format!("/var/vmail/x/y/dovecot-flatcurve/index.1/f{i}"), true).is_none());
         }
         let mut hit = None;
         for i in 0..250 {
-            hit = hit.or(d.delete("pid:8", 5001, &format!("/var/www/shopware/files/media/img{i}.jpg")));
+            hit = hit.or(d.delete("pid:8", 5001, &format!("/var/www/shopware/files/media/img{i}.jpg"), true));
         }
         assert_eq!(hit.unwrap().signal, "mass_delete");
     }

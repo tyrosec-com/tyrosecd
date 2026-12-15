@@ -156,14 +156,18 @@ pub struct Watch {
     tree: Option<HashSet<String>>,
     /// suspicion of a hidden process must hold in two rounds (avoids races with exiting processes)
     pub hidden_seen: HashSet<i32>,
-    /// 0.9.7 effect checks: audit rule count/enabled, firewall rule count, active security services
+    /// 0.9.7 effect checks: audit rule count/enabled, firewall rule count, active security services (A6: `svc`)
     pub audit: Option<(usize, bool)>,
     pub fw_rules: Option<usize>,
     fw_low_once: bool,
-    pub services: Option<HashSet<String>>,
+    /// B7: last seen SELinux mode (`Some(true)` enforcing) and "permissive seen once" (confirmed in the next round)
+    selinux_enforcing: Option<bool>,
+    selinux_low_once: bool,
+    svc: SvcTrack,
+    /// B5.1: size of the mail queue (measured every 5 min in a thread of its own)
+    mailq: crate::mailq::Tracker,
     /// USB mass storage devices seen so far (0.9.7, usb2shell CVE-2026-98232); None until the first round
     pub usb: Option<HashSet<String>>,
-    svc_gone_once: HashSet<String>,
 }
 
 /// One finding of the system watch: (rule, severity, title, detail, key)
@@ -174,7 +178,7 @@ pub type Finding = (&'static str, &'static str, String, String, String);
 /// auditing switched off, a module loaded, a service stopped) and are reported every time (0.9.8: deleting a log that
 /// had been emptied 40 minutes before was swallowed by the 6-hour deduplication).
 pub fn lasting_state(rule: &str) -> bool {
-    matches!(rule, "proc_hidden_mount" | "process_hidden")
+    matches!(rule, "proc_hidden_mount" | "process_hidden" | "mail_queue_large")
 }
 
 impl Watch {
@@ -301,23 +305,190 @@ impl Watch {
                 self.fw_low_once = false;
             }
         }
-        let active = security_services();
-        if let Some(prev) = &self.services {
-            let gone: HashSet<String> = prev.difference(&active).cloned().collect();
-            let confirmed: Vec<String> = gone.intersection(&self.svc_gone_once).cloned().collect();
-            for s in &confirmed {
-                out.push(("security_service_stopped", "high", format!("Security service stopped: {s}"),
-                    format!("{s} was running and has stayed stopped – logging or protection on this server is reduced."), s.clone()));
+        // B7: SELinux switched from enforcing to permissive (`setenforce 0`, often a short command that ends before it can
+        // be read): one tiny read, state in two rounds; unreadable or missing file = no statement
+        if selinux_step(&mut self.selinux_enforcing, &mut self.selinux_low_once, selinux_enforce()) {
+            out.push(("security_service_stopped", "high", "Security service stopped: selinux".to_string(),
+                "SELinux was enforcing and is now permissive (setenforce 0 or a changed boot setting) – it only logs violations now and protects nothing.".to_string(), "selinux".to_string()));
+        }
+        // A6: states instead of yes/no; a failed or timed-out systemctl means "unknown", never "everything stopped"
+        let states = security_states(self.svc.prev_active());
+        for s in self.svc.step(states) {
+            let sev = match crate::guards::find(&s).map(|g| g.tier) {
+                Some(crate::guards::Tier::Medium) => "medium",
+                _ => "high",
+            };
+            out.push(("security_service_stopped", sev, format!("Security service stopped: {s}"),
+                format!("{s} was running and has stayed stopped – logging or protection on this server is reduced."), s.clone()));
+        }
+        // B5.1: mail queue (the measurement runs in a thread of its own; this call only takes its result)
+        out.extend(self.mailq.poll());
+        out
+    }
+}
+
+/// State of one guard in one round
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Active,
+    /// activating, reloading, deactivating: a restart or package update in progress
+    Transitional,
+    /// inactive, failed, unknown, not installed
+    Down,
+}
+
+/// A service in a transitional state for more rounds than this counts as stopped (10 rounds = 5 minutes)
+pub const TRANSITION_MAX: u32 = 10;
+
+/// Memory of the guard check between two rounds: who was active, who stopped (to be confirmed), who is in transition
+#[derive(Default)]
+pub struct SvcTrack {
+    prev: Option<HashSet<String>>,
+    once: HashSet<String>,
+    trans: HashMap<String, u32>,
+}
+
+impl SvcTrack {
+    /// Guards that were active in the last round (None before the first round)
+    pub fn prev_active(&self) -> Option<&HashSet<String>> {
+        self.prev.as_ref()
+    }
+
+    /// One round. `None` = state unknown (systemctl failed or timed out): the round is skipped, nothing changes.
+    /// Returns the ids to report: active in an earlier round, down in two rounds in a row (restarts by logrotate or a
+    /// package update do not count), reported once. A transitional state counts as running for `TRANSITION_MAX` rounds.
+    pub fn step(&mut self, now: Option<HashMap<&'static str, State>>) -> Vec<String> {
+        let Some(now) = now else { return Vec::new() };
+        let mut active: HashSet<String> = HashSet::new();
+        for (id, st) in &now {
+            match st {
+                State::Active => {
+                    self.trans.remove(*id);
+                    active.insert(id.to_string());
+                }
+                State::Transitional => {
+                    let n = self.trans.entry(id.to_string()).or_insert(0);
+                    *n += 1;
+                    // only what ran before stays "running"; something that is just starting is not (yet) active
+                    if *n <= TRANSITION_MAX && self.prev.as_ref().is_some_and(|p| p.contains(*id)) {
+                        active.insert(id.to_string());
+                    }
+                }
+                State::Down => {
+                    self.trans.remove(*id);
+                }
             }
+        }
+        self.trans.retain(|id, _| now.get(id.as_str()) == Some(&State::Transitional));
+        let mut report = Vec::new();
+        if let Some(prev) = &self.prev {
+            let gone: HashSet<String> = prev.difference(&active).cloned().collect();
+            report = gone.intersection(&self.once).cloned().collect();
+            report.sort();
             // reported once; still to be confirmed: the newly stopped ones
-            self.svc_gone_once = gone.into_iter().filter(|s| !confirmed.contains(s)).collect();
+            self.once = gone.into_iter().filter(|s| !report.contains(s)).collect();
         }
         // remember what runs now, plus services whose stop is still to be confirmed
         let mut keep = active;
-        keep.extend(self.svc_gone_once.iter().cloned());
-        self.services = Some(keep);
-        out
+        keep.extend(self.once.iter().cloned());
+        self.prev = Some(keep);
+        report
     }
+}
+
+/// Parse the output of `systemctl is-active <units…>` (one line per unit, in the given order). A guard with several units
+/// is `Active` if one is active, else `Transitional` if one is. Fewer lines than units (cut or broken output) → None.
+pub fn parse_states(out: &str, units: &[(String, &'static str)]) -> Option<HashMap<&'static str, State>> {
+    let lines: Vec<&str> = out.lines().collect();
+    if lines.len() < units.len() {
+        return None;
+    }
+    let mut m: HashMap<&'static str, State> = HashMap::new();
+    for ((_, id), l) in units.iter().zip(&lines) {
+        let st = match l.trim() {
+            "active" => State::Active,
+            "activating" | "reloading" | "deactivating" | "refreshing" => State::Transitional,
+            _ => State::Down,
+        };
+        let e = m.entry(*id).or_insert(State::Down);
+        let rank = |s: State| match s { State::Active => 2, State::Transitional => 1, State::Down => 0 };
+        if rank(st) > rank(*e) {
+            *e = st;
+        }
+    }
+    Some(m)
+}
+
+/// Names of running processes (comm, 15 characters) – for scripts (python, perl, shell) also the first two arguments'
+/// base names. Only reads `<root>/<pid>/comm` and the first 2 KiB of `cmdline`, at most 50,000 entries.
+pub fn process_names(root: &std::path::Path) -> HashSet<String> {
+    use std::io::Read;
+    let mut out = HashSet::new();
+    let Ok(rd) = std::fs::read_dir(root) else { return out };
+    let cut = |s: &str| s.chars().take(15).collect::<String>();
+    for e in rd.flatten().take(50_000) {
+        let name = e.file_name();
+        if !name.to_str().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let Ok(comm) = std::fs::read_to_string(e.path().join("comm")) else { continue };
+        let comm = comm.trim().to_string();
+        let script = comm.starts_with("python") || comm.starts_with("perl") || matches!(comm.as_str(), "sh" | "bash" | "dash" | "ruby");
+        if script {
+            if let Ok(f) = std::fs::File::open(e.path().join("cmdline")) {
+                let mut buf = Vec::new();
+                let _ = f.take(2048).read_to_end(&mut buf);
+                for a in buf.split(|b| *b == 0).skip(1).take(2) {
+                    let a = String::from_utf8_lossy(a);
+                    if let Some(b) = a.rsplit('/').next().filter(|b| !b.starts_with('-') && !b.is_empty()) {
+                        out.insert(cut(b));
+                    }
+                }
+            }
+        }
+        out.insert(cut(&comm));
+    }
+    out
+}
+
+/// Does a process of this guard run? (`script` guards are also found by the script name in the command line)
+pub fn guard_running(g: &crate::guards::Guard, procs: &HashSet<String>) -> bool {
+    g.procs.iter().any(|p| procs.contains(&p.chars().take(15).collect::<String>()))
+}
+
+/// States of all watched guards. With systemd: one `systemctl is-active` (time limit, output limit); a guard whose
+/// unit is down but was active before is checked against the process list (service started by hand outside systemd).
+/// Without systemd (Alpine/OpenRC, Devuan, sysvinit): process list only. `None` = unknown (systemctl failed/hung).
+pub fn security_states(prev: Option<&HashSet<String>>) -> Option<HashMap<&'static str, State>> {
+    let units = crate::guards::watch_units();
+    if std::path::Path::new("/run/systemd/system").is_dir() {
+        let mut cmd = std::process::Command::new("systemctl");
+        cmd.arg("is-active");
+        for (u, _) in units {
+            cmd.arg(u);
+        }
+        // is-active prints one line per unit in the given order (exit code ≠ 0 if any is inactive – read anyway)
+        let o = tyrosd_core::cmd::output(&mut cmd, std::time::Duration::from_secs(10), 64 << 10)?;
+        let mut st = parse_states(&o.text(), units)?;
+        let suspects: Vec<&'static crate::guards::Guard> = crate::guards::GUARDS
+            .iter()
+            .filter(|g| g.watch && !g.procs.is_empty() && st.get(g.id) == Some(&State::Down) && prev.is_some_and(|p| p.contains(g.id)))
+            .collect();
+        if !suspects.is_empty() {
+            let procs = process_names(std::path::Path::new("/proc"));
+            for g in suspects {
+                if guard_running(g, &procs) {
+                    st.insert(g.id, State::Active);
+                }
+            }
+        }
+        return Some(st);
+    }
+    let procs = process_names(std::path::Path::new("/proc"));
+    if procs.is_empty() {
+        return None; // process list unreadable: unknown, not "everything stopped"
+    }
+    Some(crate::guards::GUARDS.iter().filter(|g| g.watch && !g.procs.is_empty()).map(|g| (g.id, if guard_running(g, &procs) { State::Active } else { State::Down })).collect())
 }
 
 /// USB devices with a mass storage interface (class 08): (id = bus port path + vendor:product + serial, description)
@@ -341,6 +512,50 @@ pub fn usb_storage_devices(root: &std::path::Path) -> Vec<(String, String)> {
         out.push((id, desc));
     }
     out
+}
+
+/// SELinux mode from `/sys/fs/selinux/enforce` (`Some(true)` enforcing, `Some(false)` permissive); `None`: not there,
+/// not a regular file or unreadable. Reads at most 8 bytes, never starts `getenforce`.
+fn selinux_enforce() -> Option<bool> {
+    use std::io::Read;
+    let p = "/sys/fs/selinux/enforce";
+    if !std::fs::metadata(p).ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(p).ok()?.take(8).read_to_end(&mut buf).ok()?;
+    match String::from_utf8_lossy(&buf).trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// One round of the SELinux watch: `true` once, when enforcing was seen before and permissive in two rounds in a row.
+/// A system that starts permissive (or never was enforcing) reports nothing; back to enforcing resets.
+pub fn selinux_step(prev: &mut Option<bool>, low_once: &mut bool, now: Option<bool>) -> bool {
+    match now {
+        None => false,
+        Some(true) => {
+            *prev = Some(true);
+            *low_once = false;
+            false
+        }
+        Some(false) => {
+            if *prev != Some(true) {
+                *prev = Some(false);
+                *low_once = false;
+                false
+            } else if *low_once {
+                *prev = Some(false);
+                *low_once = false;
+                true
+            } else {
+                *low_once = true;
+                false
+            }
+        }
+    }
 }
 
 /// Audit status: (number of rules, enabled) – None if auditctl is not installed or does not answer
@@ -374,22 +589,29 @@ fn firewall_rule_count() -> Option<usize> {
     None
 }
 
-/// Security/logging services that are active right now
-pub fn security_services() -> HashSet<String> {
-    const SVC: &[&str] = &["auditd", "rsyslog", "syslog-ng", "fail2ban", "firewalld", "crowdsec", "crowdsec-firewall-bouncer", "ufw", "apparmor", "clamav-daemon", "wazuh-agent", "falco"];
-    let mut cmd = std::process::Command::new("systemctl");
-    cmd.arg("is-active");
-    for s in SVC {
-        cmd.arg(format!("{s}.service"));
-    }
-    // is-active prints one line per unit in the given order (exit code ≠ 0 if any is inactive – read anyway)
-    let Some(o) = tyrosd_core::cmd::output(&mut cmd, std::time::Duration::from_secs(10), 64 << 10) else { return HashSet::new() };
-    o.text().lines().zip(SVC).filter(|(l, _)| l.trim() == "active").map(|(_, s)| s.to_string()).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selinux_watch_needs_two_rounds_after_enforcing() {
+        let (mut prev, mut once) = (None, false);
+        let mut run = |now: Option<bool>| selinux_step(&mut prev, &mut once, now);
+        // starts permissive / missing: never reports
+        assert!(!run(Some(false)) && !run(Some(false)) && !run(None));
+        // enforcing, then permissive: second round reports once, not again
+        assert!(!run(Some(true)));
+        assert!(!run(Some(false)), "first round only remembered");
+        assert!(run(Some(false)), "confirmed");
+        assert!(!run(Some(false)) && !run(Some(false)), "reported once");
+        // short permissive blip (setenforce 0 / 1 within a round) is not reported; unreadable state changes nothing
+        assert!(!run(Some(true)));
+        assert!(!run(Some(false)));
+        assert!(!run(None));
+        assert!(!run(Some(true)));
+        assert!(!run(Some(false)), "counter was reset");
+        assert!(run(Some(false)));
+    }
 
     fn s(ino: u64, size: u64, sib: &[(&str, u64)]) -> LogSnap {
         LogSnap { state: Some(LogState { ino, size, zero_head: false }), siblings: sib.iter().map(|(n, i)| (n.to_string(), *i)).collect() }
@@ -477,6 +699,142 @@ mod tests {
         without.remove(&me);
         assert_eq!(hidden_pids(&[me], &without), vec![me], "alive but unlisted");
         assert!(hidden_pids(&[i32::MAX - 3], &without).is_empty(), "not alive");
+    }
+
+    fn st(v: &[(&'static str, State)]) -> Option<HashMap<&'static str, State>> {
+        Some(v.iter().copied().collect())
+    }
+
+    #[test]
+    fn service_stop_needs_two_rounds() {
+        use State::*;
+        let mut t = SvcTrack::default();
+        assert!(t.step(st(&[("auditd", Active), ("ufw", Down)])).is_empty(), "baseline");
+        assert!(t.step(st(&[("auditd", Down), ("ufw", Down)])).is_empty(), "first round down: wait");
+        assert_eq!(t.step(st(&[("auditd", Down), ("ufw", Down)])), vec!["auditd".to_string()], "second round: report");
+        assert!(t.step(st(&[("auditd", Down)])).is_empty(), "once, not again");
+        assert!(t.step(st(&[("auditd", Down)])).is_empty());
+        // runs again and fails again: a new event
+        assert!(t.step(st(&[("auditd", Active)])).is_empty());
+        assert!(t.step(st(&[("auditd", Down)])).is_empty());
+        assert_eq!(t.step(st(&[("auditd", Down)])), vec!["auditd".to_string()]);
+    }
+
+    #[test]
+    fn service_restart_and_never_installed_are_silent() {
+        use State::*;
+        let mut t = SvcTrack::default();
+        t.step(st(&[("rsyslog", Active), ("osqueryd", Down)]));
+        // restart by logrotate: down in one round, up in the next
+        assert!(t.step(st(&[("rsyslog", Down), ("osqueryd", Down)])).is_empty());
+        assert!(t.step(st(&[("rsyslog", Active), ("osqueryd", Down)])).is_empty());
+        assert!(t.step(st(&[("rsyslog", Active), ("osqueryd", Down)])).is_empty());
+        // never active: never reported, however long it is down
+        for _ in 0..5 {
+            assert!(t.step(st(&[("rsyslog", Active), ("osqueryd", Down)])).is_empty());
+        }
+        // 3 restarts in a row
+        for _ in 0..3 {
+            assert!(t.step(st(&[("rsyslog", Down)])).is_empty());
+            assert!(t.step(st(&[("rsyslog", Active)])).is_empty());
+        }
+    }
+
+    #[test]
+    fn service_transition_counts_as_running_for_ten_rounds() {
+        use State::*;
+        let mut t = SvcTrack::default();
+        t.step(st(&[("clamav-daemon", Active)]));
+        for i in 0..TRANSITION_MAX {
+            assert!(t.step(st(&[("clamav-daemon", Transitional)])).is_empty(), "round {i}");
+        }
+        // 11th transitional round: treated as down, then confirmed in the next one
+        assert!(t.step(st(&[("clamav-daemon", Transitional)])).is_empty());
+        assert_eq!(t.step(st(&[("clamav-daemon", Transitional)])), vec!["clamav-daemon".to_string()]);
+        assert!(t.step(st(&[("clamav-daemon", Transitional)])).is_empty(), "once");
+        // transition that ends well resets the counter
+        let mut t = SvcTrack::default();
+        t.step(st(&[("auditd", Active)]));
+        for _ in 0..8 {
+            t.step(st(&[("auditd", Transitional)]));
+        }
+        t.step(st(&[("auditd", Active)]));
+        for _ in 0..8 {
+            assert!(t.step(st(&[("auditd", Transitional)])).is_empty());
+        }
+        // starting up (never active before) and failing: not a stop
+        let mut t = SvcTrack::default();
+        t.step(st(&[("falco", Down)]));
+        assert!(t.step(st(&[("falco", Transitional)])).is_empty());
+        assert!(t.step(st(&[("falco", Down)])).is_empty());
+        assert!(t.step(st(&[("falco", Down)])).is_empty());
+    }
+
+    #[test]
+    fn systemctl_timeout_skips_the_round() {
+        use State::*;
+        let mut t = SvcTrack::default();
+        t.step(st(&[("auditd", Active), ("fail2ban", Active)]));
+        assert!(t.step(st(&[("auditd", Down), ("fail2ban", Active)])).is_empty());
+        // unknown rounds change nothing – neither confirm nor forget
+        for _ in 0..4 {
+            assert!(t.step(None).is_empty());
+        }
+        assert_eq!(t.step(st(&[("auditd", Down), ("fail2ban", Active)])), vec!["auditd".to_string()]);
+        // a hanging systemctl at the start must not report everything as stopped afterwards
+        let mut t = SvcTrack::default();
+        assert!(t.step(None).is_empty());
+        assert!(t.step(st(&[("auditd", Active)])).is_empty(), "baseline after the unknown round");
+    }
+
+    #[test]
+    fn unit_variants_of_one_guard() {
+        use State::*;
+        let units = crate::guards::watch_units();
+        let out: String = units.iter().map(|(u, _)| if u == "clamd@scan.service" { "active\n" } else { "inactive\n" }).collect();
+        let m = parse_states(&out, units).unwrap();
+        assert_eq!(m["clamav-daemon"], Active, "RHEL: only clamd@scan runs");
+        assert_eq!(m["auditd"], Down);
+        // a rename of the unit by an update is no stop: clamav-daemon first, clamd@scan later
+        let mut t = SvcTrack::default();
+        t.step(Some(parse_states(&units.iter().map(|(u, _)| if u == "clamav-daemon.service" { "active\n" } else { "inactive\n" }).collect::<String>(), units).unwrap()));
+        for _ in 0..3 {
+            assert!(t.step(Some(parse_states(&out, units).unwrap())).is_empty());
+        }
+        // all transitional words
+        for (w, s) in [("activating", Transitional), ("reloading", Transitional), ("deactivating", Transitional), ("failed", Down), ("inactive", Down), ("unknown", Down), ("", Down)] {
+            let o: String = units.iter().map(|(u, _)| if u == "auditd.service" { format!("{w}\n") } else { "inactive\n".to_string() }).collect();
+            assert_eq!(parse_states(&o, units).unwrap()["auditd"], s, "{w}");
+        }
+        // cut or broken output (fewer lines than units): unknown
+        assert!(parse_states("active\nactive\n", units).is_none());
+        assert!(parse_states("", units).is_none());
+    }
+
+    #[test]
+    fn process_fallback_reads_comm_and_script_names() {
+        let root = std::env::temp_dir().join(format!("a6proc-{}", std::process::id()));
+        let w = |p: &str, v: &str| {
+            let f = root.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, v).unwrap();
+        };
+        w("100/comm", "clamd\n");
+        w("200/comm", "python3\n");
+        w("200/cmdline", "/usr/bin/python3\0/usr/bin/fail2ban-server\0-xf\0start\0");
+        w("300/comm", "qualys-cloud-a\n");
+        w("self/comm", "x\n"); // not a pid
+        w("400/comm", "nginx\n");
+        w("500/comm", "systemd-journal\n"); // the kernel cuts comm at 15 characters
+        let p = process_names(&root);
+        let run = |id: &str| guard_running(crate::guards::find(id).unwrap(), &p);
+        assert!(run("clamav-daemon") && run("fail2ban") && run("qualys-cloud-agent") && run("systemd-journald"),"{p:?}");
+        assert!(!run("auditd") && !run("osqueryd") && !run("rsyslog"));
+        assert!(!p.contains("x"));
+        assert!(process_names(std::path::Path::new("/nonexistent/proc")).is_empty());
+        std::fs::remove_dir_all(&root).ok();
+        // the real /proc contains at least this test process
+        assert!(!process_names(std::path::Path::new("/proc")).is_empty());
     }
 
     #[test]

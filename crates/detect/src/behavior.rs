@@ -95,27 +95,21 @@ fn benign_signal(c: &str) -> bool {
 /// Switching off logging or a security service. Returns what was switched off.
 pub fn impairment(cmd: &str) -> Option<&'static str> {
     static AUDIT: OnceLock<Regex> = OnceLock::new();
-    static SVC: OnceLock<Regex> = OnceLock::new();
-    static OTHER: OnceLock<Regex> = OnceLock::new();
-    static KILL: OnceLock<Regex> = OnceLock::new();
     static VACUUM: OnceLock<Regex> = OnceLock::new();
     let c = cmd.trim();
     if re(&AUDIT, r"\bauditctl\s+(-D\b|-e\s*0\b)").is_match(c) {
         return Some("audit rules deleted or auditing switched off");
     }
-    if re(&SVC, r"\b(systemctl|service)\s+(\S+\s+)*?(stop|disable|mask|kill)\s+(\S+\s+)*?(auditd|systemd-journald|rsyslog|syslog-ng|syslog|ufw|firewalld|nftables|netfilter-persistent|fail2ban|crowdsec|apparmor|clamav-daemon|clamd|tyrosecd|wazuh-agent|falco|osqueryd)(\.service)?\b")
-        .find(c)
-        .is_some_and(|m| !benign_signal(m.as_str()))
-    {
+    // A6: the names come from the one guard list (`guards.rs`) – old names keep the old loose pattern, new ones a strict one
+    if [crate::guards::svc_loose(), crate::guards::svc_strict()].iter().any(|r| r.find(c).is_some_and(|m| !benign_signal(m.as_str()))) {
         return Some("logging or security service stopped");
     }
-    if re(&OTHER, r"\bservice\s+(auditd|rsyslog|ufw|firewalld|fail2ban|apparmor|tyrosecd)\s+stop\b").is_match(c) {
+    // `service X stop` (older format), OpenRC (`rc-service X stop`, `rc-update del X`), `/etc/init.d/X stop`
+    if crate::guards::init_stop().is_match(c) || crate::guards::rc_del().is_match(c) {
         return Some("logging or security service stopped");
     }
     // 0.9.8: killing a logging/security daemon by name (killall, pkill, kill $(pidof …)) – a reload signal is routine
-    if let Some(m) = re(&KILL, r"(?i)(^|[\s;&|(/])((killall|pkill)\s+((-s\s+\S+|--signal[= ]\S+|-\S+)\s+)*|kill\s+((-s\s+\S+|-\S+)\s+)*(\$\(|`)\s*(pidof|pgrep)\s+(-\S+\s+)*)['\x22]?(auditd|rsyslogd|syslog-ng|systemd-journald|journald|fail2ban-server|crowdsec|falco|wazuh\S*|ossec\S*|clamd|osqueryd|auditbeat|filebeat|tyrosecd)\b")
-        .find(c)
-    {
+    if let Some(m) = crate::guards::kill().find(c) {
         if !benign_signal(m.as_str()) {
             return Some("logging or security service killed");
         }
@@ -137,8 +131,7 @@ pub fn impairment(cmd: &str) -> Option<&'static str> {
 /// report key: one report per kind *and service* – stopping rsyslog must not hide stopping the firewall a minute later
 /// (purple test 2026-12-04: `systemctl stop ufw` was swallowed by an earlier `systemctl stop rsyslog`).
 pub fn impairment_target(cmd: &str) -> Option<String> {
-    static T: OnceLock<Regex> = OnceLock::new();
-    re(&T, r"\b(auditd|systemd-journald|journald|rsyslogd?|syslog-ng|syslog|ufw|firewalld|nftables|netfilter-persistent|fail2ban(-server)?|crowdsec|apparmor|clamav-daemon|clamd|tyrosecd|wazuh\S*|ossec\S*|falco|osqueryd|auditbeat|filebeat)\b")
+    crate::guards::target()
         .find(cmd)
         .map(|m| m.as_str().trim_end_matches(".service").to_string())
 }
@@ -227,6 +220,21 @@ const SECURITY_PRODUCTS: &[&str] = &["falcon", "crowdstrike", "sentinel", "cbage
     "wazuh", "ossec", "osquery", "auditd", "sysmon", "tyrosec", "clamav", "clamd", "falco", "aide", "tripwire", "rkhunter", "chkrootkit", "elastic-agent",
     "filebeat", "auditbeat", "crowdsec", "fail2ban", "lynis", "qualys", "tanium", "trend", "bitdefender", "avast", "avg", "comodo", "imunify"];
 
+/// Product tokens: the fixed list plus the additions of the guard list (A6). Logging and firewall plumbing (rsyslog,
+/// nftables …) is deliberately not part of it – listing those next to a security product is everyday admin work.
+fn products() -> &'static [&'static str] {
+    static P: OnceLock<Vec<&'static str>> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut v: Vec<&'static str> = SECURITY_PRODUCTS.to_vec();
+        for t in crate::guards::discovery_extra() {
+            if !v.contains(t) {
+                v.push(t);
+            }
+        }
+        v
+    })
+}
+
 /// Security software discovery without process context (strict: see `security_discovery_in`)
 pub fn security_discovery(cmd: &str) -> bool {
     security_discovery_in(cmd, &[], false)
@@ -243,7 +251,7 @@ pub fn security_discovery_in(cmd: &str, chain: &[String], web: bool) -> bool {
     let first = base(c.split_whitespace().next().unwrap_or(""));
     let exempt = first == "systemctl"
         && systemctl_state_units(&c).is_some_and(|units| {
-            !units.iter().any(|u| SECURITY_PRODUCTS.iter().any(|p| u.contains(p))) || (!web && scheduled_or_monitoring(chain))
+            !units.iter().any(|u| products().iter().any(|p| u.contains(p))) || (!web && scheduled_or_monitoring(chain))
         });
     let (c, first) = if exempt {
         match c.split_once('|') {
@@ -255,7 +263,7 @@ pub fn security_discovery_in(cmd: &str, chain: &[String], web: bool) -> bool {
     };
     let lister = matches!(first.as_str(), "grep" | "egrep" | "pgrep" | "ps" | "pidof" | "systemctl" | "ls" | "find" | "dpkg" | "rpm")
         || c.contains("| grep") || c.contains("|grep") || c.contains("| egrep");
-    lister && SECURITY_PRODUCTS.iter().filter(|p| c.contains(*p)).count() >= 2
+    lister && products().iter().filter(|p| c.contains(*p)).count() >= 2
 }
 
 /// Units of `systemctl [options] is-active|is-enabled|is-failed|status|show <unit> …` (at least one), else None
@@ -1048,6 +1056,97 @@ mod tests {
             "journalctl --vacuum-size=500M", "journalctl --vacuum-time=10s"] {
             assert!(impairment(c).is_none(), "{c}");
         }
+    }
+
+    /// A6: the regexes generated from the guard list must catch everything the hand-written ones caught (the old patterns
+    /// are kept here as the reference)
+    #[test]
+    fn generated_patterns_cover_the_old_ones() {
+        let old_svc = Regex::new(r"\b(systemctl|service)\s+(\S+\s+)*?(stop|disable|mask|kill)\s+(\S+\s+)*?(auditd|systemd-journald|rsyslog|syslog-ng|syslog|ufw|firewalld|nftables|netfilter-persistent|fail2ban|crowdsec|apparmor|clamav-daemon|clamd|tyrosecd|wazuh-agent|falco|osqueryd)(\.service)?\b").unwrap();
+        let old_other = Regex::new(r"\bservice\s+(auditd|rsyslog|ufw|firewalld|fail2ban|apparmor|tyrosecd)\s+stop\b").unwrap();
+        let old_kill = Regex::new(r"(?i)(^|[\s;&|(/])((killall|pkill)\s+((-s\s+\S+|--signal[= ]\S+|-\S+)\s+)*|kill\s+((-s\s+\S+|-\S+)\s+)*(\$\(|`)\s*(pidof|pgrep)\s+(-\S+\s+)*)['\x22]?(auditd|rsyslogd|syslog-ng|systemd-journald|journald|fail2ban-server|crowdsec|falco|wazuh\S*|ossec\S*|clamd|osqueryd|auditbeat|filebeat|tyrosecd)\b").unwrap();
+        let old_target = Regex::new(r"\b(auditd|systemd-journald|journald|rsyslogd?|syslog-ng|syslog|ufw|firewalld|nftables|netfilter-persistent|fail2ban(-server)?|crowdsec|apparmor|clamav-daemon|clamd|tyrosecd|wazuh\S*|ossec\S*|falco|osqueryd|auditbeat|filebeat)\b").unwrap();
+        let names = ["auditd", "systemd-journald", "rsyslog", "syslog-ng", "syslog", "ufw", "firewalld", "nftables", "netfilter-persistent", "fail2ban", "crowdsec",
+            "apparmor", "clamav-daemon", "clamd", "clamd@scan", "tyrosecd", "wazuh-agent", "falco", "osqueryd", "auditd.service", "rsyslog.service"];
+        let mut corpus: Vec<String> = Vec::new();
+        for n in names {
+            for v in ["stop", "disable", "mask", "kill", "disable --now", "stop -f", "-q stop", "status", "restart", "is-active", "kill -s HUP", "kill -s KILL", "stop nginx &&", "stop nginx;"] {
+                corpus.push(format!("systemctl {v} {n}"));
+                corpus.push(format!("sudo /usr/bin/systemctl {v} {n}"));
+                corpus.push(format!("sh -c systemctl {v} {n} ; echo"));
+                corpus.push(format!("service {n} {v}"));
+                corpus.push(format!("service {v} {n}"));
+            }
+            for k in ["killall", "pkill", "killall -9", "pkill -f", "pkill -HUP", "killall -s TERM", "kill -9 $(pidof", "kill $(pgrep -f", "sudo killall -SIGTERM"] {
+                for p in ["auditd", "rsyslogd", "syslog-ng", "systemd-journald", "journald", "fail2ban-server", "crowdsec", "falco", "wazuh-agentd", "wazuh-modulesd", "ossec-hids", "clamd", "osqueryd", "auditbeat", "filebeat", "tyrosecd", "nginx"] {
+                    corpus.push(format!("{k} {p}"));
+                    corpus.push(format!("{k} '{p}'"));
+                }
+            }
+        }
+        corpus.extend(["systemctl stop nginx rsyslog".to_string(), "systemctl stop --now nginx php8.3-fpm auditd".to_string(), "echo hi; systemctl stop ufw".to_string(),
+            "systemctl stop nginx && systemctl start ufw".to_string(), "systemctl mask --now syslog.socket".to_string()]);
+        // old pattern → new pattern
+        let new_svc = |c: &str| [crate::guards::svc_loose(), crate::guards::svc_strict()].iter().any(|r| r.is_match(c));
+        let mut n = 0;
+        for c in &corpus {
+            if old_svc.is_match(c) {
+                assert!(new_svc(c), "svc lost: {c}");
+                n += 1;
+            }
+            if old_other.is_match(c) {
+                assert!(crate::guards::init_stop().is_match(c), "init lost: {c}");
+                n += 1;
+            }
+            if old_kill.is_match(c) {
+                assert!(crate::guards::kill().is_match(c), "kill lost: {c}");
+                n += 1;
+            }
+            // the report key stays identical
+            if let Some(o) = old_target.find(c) {
+                assert_eq!(crate::guards::target().find(c).map(|m| m.as_str()), Some(o.as_str()), "target changed: {c}");
+                n += 1;
+            }
+        }
+        assert!(n > 500, "corpus too small: {n}");
+        // and the full result for old stop commands is unchanged where the old pattern matched
+        for c in &corpus {
+            if old_svc.find(c).is_some_and(|m| !benign_signal(m.as_str())) || old_other.is_match(c) || old_kill.find(c).is_some_and(|m| !benign_signal(m.as_str())) {
+                assert!(impairment(c).is_some(), "{c}");
+            }
+        }
+    }
+
+    #[test]
+    fn guard_list_new_names() {
+        // new guards (A6): stop, disable, mask, kill – including OpenRC and init.d
+        for c in ["systemctl stop osqueryd", "systemctl disable --now filebeat", "systemctl mask auditbeat.service", "service falcon-sensor stop", "systemctl stop clamd@scan",
+            "systemctl stop tetragon", "systemctl stop wazuh-agent", "pkill -9 osqueryd", "killall tetragon", "systemctl stop nftables", "systemctl stop falcon-sensor",
+            "systemctl stop sentinelone", "systemctl stop mdatp", "systemctl disable cbagentd", "systemctl stop ds_agent", "systemctl stop clamav-freshclam",
+            "systemctl stop falco-modern-bpf", "systemctl stop elastic-agent", "systemctl stop iptables", "systemctl stop csf lfd", "systemctl stop ossec", "systemctl stop imunify360",
+            "rc-service clamd stop", "rc-service fail2ban stop", "/etc/init.d/rsyslog stop", "/etc/init.d/auditd stop", "rc-update del auditd default", "rc-update delete fail2ban default",
+            "service filebeat stop", "killall auditbeat", "pkill -f tetragon", "pkill falcond", "killall elastic-agent", "pkill -9 wdavdaemon", "systemctl stop qualys-cloud-agent"] {
+            assert!(impairment(c).is_some(), "{c}");
+        }
+        for c in ["systemctl status filebeat", "systemctl restart auditbeat", "systemctl is-active tetragon", "tail -f /var/log/filebeat/filebeat", "ls /etc/osquery",
+            "dpkg -l | grep -E \"falco|tetragon\"", "echo stop falcon", "systemctl stop tor", "systemctl stop nginx", "systemctl start osqueryd", "systemctl enable filebeat",
+            "systemctl restart iptables", "systemctl stop myapp && iptables-restore /etc/iptables.rules", "systemctl stop app; csf -r", "service tor stop", "/etc/init.d/tor stop",
+            "rc-service nginx stop", "rc-update add auditd default", "rc-update del nginx default", "pkill -HUP filebeat", "killall -USR1 osqueryd", "pkill nginx", "kill -9 $(pidof nginx)",
+            "tail -n 20 /var/log/auditbeat/auditbeat.log", "cat /etc/filebeat/filebeat.yml", "grep tetragon /var/log/syslog", "apt install osquery"] {
+            assert!(impairment(c).is_none(), "{c}");
+        }
+        // report key: one per service
+        assert_eq!(impairment_target("systemctl stop osqueryd").as_deref(), Some("osqueryd"));
+        assert_eq!(impairment_target("systemctl stop falcon-sensor").as_deref(), Some("falcon-sensor"));
+        assert_eq!(impairment_target("systemctl stop clamd@scan").as_deref(), Some("clamd"));
+        assert_eq!(impairment_target("pkill -f fail2ban-server").as_deref(), Some("fail2ban-server"));
+        assert_eq!(impairment_target("systemctl stop wazuh-agent.service").as_deref(), Some("wazuh-agent"));
+        assert_ne!(impairment_target("systemctl stop filebeat"), impairment_target("systemctl stop auditbeat"));
+        // discovery: the extra tokens count, plumbing does not
+        assert!(security_discovery("ps aux | grep -E tetragon|falcon"));
+        assert!(security_discovery("pgrep -f ds_agent|freshclam"));
+        assert!(!security_discovery("ps aux | grep -E rsyslog|nftables"));
+        assert!(!security_discovery("ps aux | grep tetragon"));
     }
 
     #[test]

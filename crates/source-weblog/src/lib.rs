@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 use tyrosd_proto::{Detection, LoginEvent};
 
+pub mod outside;
 pub mod servers;
 pub mod share;
 
@@ -152,6 +153,17 @@ pub fn sensitive(path: &str) -> Option<&'static str> {
     if name == ".env" || name.starts_with(".env.") {
         return Some("Environment file with credentials (.env)");
     }
+    // copy of the environment file under another name (`env.txt`, `env-sicherung.txt`, `env_backup`, `env.production`):
+    // Laravel, Symfony and Shopware keep their secrets in `.env`; a copy in the webroot is as bad as the file itself. Not
+    // `env.js`/`env.php` (public front-end settings, Magento configuration) and not names such as `environment.txt`.
+    if let Some(rest) = name.trim_start_matches('.').strip_prefix("env").filter(|r| !r.is_empty() && r.starts_with(['.', '-', '_'])) {
+        let ext = rest.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        let word = ["backup", "sicherung", "kopie", "copy", "old", "bak"].iter().any(|w| rest.contains(w));
+        let kind = ["txt", "bak", "old", "orig", "save", "backup", "swp", "1", "local", "production", "prod", "staging", "dev", "copy"].contains(&ext);
+        if (kind || word) && !["js", "mjs", "json", "php", "css", "html"].contains(&ext) {
+            return Some("Environment file with credentials (.env)");
+        }
+    }
     if l.contains("/.git/") || l.ends_with("/.git") {
         return Some("Git directory (source code, credentials)");
     }
@@ -161,7 +173,7 @@ pub fn sensitive(path: &str) -> Option<&'static str> {
     if [".sql", ".sql.gz", ".sql.zip", ".sql.bz2", ".dump"].iter().any(|e| name.ends_with(e)) {
         return Some("Database dump");
     }
-    if ["wp-config", "config", "configuration", "env.php", "settings.php", "localsettings.php", "parameters"].iter().any(|b| name.starts_with(b))
+    if ["wp-config", "config", "configuration", "env.php", "settings.php", "localsettings.php", "parameters", "localconfiguration", "additionalconfiguration", "settings.local", "services.yml"].iter().any(|b| name.starts_with(b))
         && [".bak", ".old", ".orig", ".save", ".swp", "~", ".txt", ".backup", ".1"].iter().any(|e| name.ends_with(e))
     {
         return Some("Backup copy of a configuration file");
@@ -277,6 +289,9 @@ pub struct Analyzer {
     /// /wp-admin with 200 within `WP_CONFIRM`; otherwise it counts as an attempt (data check 29.11.2026: redirect
     /// plugins answer POST /wp-login.php with a short 302 on sites without WordPress)
     pending_wp: HashMap<String, (Instant, LoginEvent)>,
+    /// Login brute force (0.9.17): per IP the weighted attempts on login addresses in the current window, and whether the
+    /// IP was already reported in it. At most `BF_MAX_IPS` entries – a flood from outside never grows memory.
+    bf: HashMap<String, (Instant, u32, bool)>,
 }
 
 /// Probing requests of one IP after which the statistics go out early (default threshold of the measure "web scanner")
@@ -292,6 +307,8 @@ struct Probe {
     n: u32,
     /// unambiguous attack attempts (B8)
     sure: u32,
+    /// all requests with an attack pattern in this window (m1_att; `paths` keeps only 20 and the statistics send 8 of them)
+    att: u32,
     paths: HashMap<String, PathStat>,
 }
 
@@ -305,6 +322,10 @@ struct PathStat {
     /// smallest and largest response in bytes
     bytes: Option<(u64, u64)>,
     sure: bool,
+    /// answered request to a web installer (`/core/install.php`): the central server decides whether that is a break-in
+    inst: bool,
+    /// login brute force of this IP on this address (0.9.17, `note_login_attempt`): kept among the paths sent
+    bf: bool,
 }
 
 impl PathStat {
@@ -331,6 +352,9 @@ impl PathStat {
         if self.sure {
             v["sure"] = true.into();
         }
+        if self.inst {
+            v["inst"] = true.into();
+        }
         v
     }
 }
@@ -352,6 +376,78 @@ pub fn apache_handlers() -> (bool, bool) {
         }
     }
     h
+}
+
+/// Web installer of a CMS (Drupal `/core/install.php`, Drupal 7 `/install.php`, `…/install.php` in general). Installers of
+/// other well-known software are left out (WordPress `/wp-admin/install.php`, Joomla `/installation/`, phpMyAdmin).
+pub fn installer_path(path: &str) -> bool {
+    let l = path.split('?').next().unwrap_or("").to_ascii_lowercase();
+    (l.ends_with("/core/install.php") || l.ends_with("/install.php"))
+        && !["/wp-admin/", "/administrator/", "/installation/", "/phpmyadmin/"].iter().any(|x| l.contains(x))
+}
+
+/// Login brute force (0.9.17): attempts of one IP on login addresses within `BF_WINDOW` from which the IP is reported
+const BF_MIN: u32 = 15;
+const BF_WINDOW: Duration = Duration::from_secs(120);
+/// IPs tracked at the same time (a flood from outside never grows the memory beyond this)
+const BF_MAX_IPS: usize = 2000;
+/// A `system.multicall` with many passwords is one request: its answer (one fault entry per password) is far bigger than
+/// the answer to a normal call – such an answer counts as a whole series
+const BF_XMLRPC_BIG: u64 = 8000;
+
+/// Login address of a well-known application (path table, only method, path, status and size from the access log – no
+/// request bodies, no passwords). `Some(weight)` for a request that looks like a login attempt: a POST to the login form or
+/// token address of WordPress (`wp-login.php`, `xmlrpc.php`), Shopware (`/api/oauth/token`, `/account/login`), Nextcloud and
+/// Laravel (`/login`), Drupal (`/user/login`), TYPO3 (`/typo3/login`), Joomla (`/administrator`), Magento (`/admin`, REST
+/// token); for Nextcloud also a refused (401, throttled 429) request to `/remote.php/` or `/ocs/`. Addresses that do not exist (404) and
+/// requests for the form (GET) do not count.
+pub fn login_attempt(r: &Req) -> Option<u32> {
+    if matches!(r.status, 404 | 410) {
+        return None;
+    }
+    let l = r.path.to_ascii_lowercase();
+    let l = l.trim_end_matches('/');
+    if matches!(r.status, 401 | 429) && (l.contains("/remote.php/") || l.contains("/ocs/")) {
+        return Some(1);
+    }
+    if r.method != "POST" {
+        return None;
+    }
+    if l.ends_with("/xmlrpc.php") {
+        return Some(if r.status == 200 && r.size >= BF_XMLRPC_BIG { BF_MIN } else { 1 });
+    }
+    // forms that other pages of the same program also post to: only without a query (`/administrator/index.php?option=…`
+    // is the admin saving an article, `/wp-login.php?action=lostpassword` no login)
+    if l.ends_with("/wp-login.php") || l.ends_with("/administrator/index.php") {
+        return (r.query.is_empty() || r.query.contains("action=login")).then_some(1);
+    }
+    const PATHS: &[&str] = &[
+        "/api/oauth/token", "/account/login", "/user/login", "/typo3/login", "/administrator", "/admin", "/admin/login", "/admin/index/index", "/login",
+        "/index.php/login", "/index.php/admin", "/customer/account/loginpost", "/rest/v1/integration/admin/token",
+        "/rest/v1/integration/customer/token", "/wp-json/jwt-auth/v1/token", "/api/login", "/api/auth/login",
+    ];
+    PATHS.iter().any(|p| l.ends_with(p)).then_some(1)
+}
+
+/// Debug and administration tools of frameworks that must never answer a stranger (lab 10.12.2026, `debug-seite`): Laravel
+/// Ignition (remote code execution, CVE-2021-3129), debugbar, Symfony profiler and `app_dev.php`, Telescope and Horizon, the
+/// TYPO3 Install Tool. A 2xx answer to a request means the page is reachable. Returns (what, severity). Only the path.
+pub fn exposed_tool(path: &str) -> Option<(&'static str, &'static str)> {
+    let l = path.to_ascii_lowercase();
+    let seg = |s: &str| l.contains(&format!("/{s}/")) || l.ends_with(&format!("/{s}"));
+    if seg("_ignition") {
+        Some(("Laravel Ignition debug interface (code execution risk)", "high"))
+    } else if seg("_debugbar") || seg("_profiler") || seg("_wdt") {
+        Some(("Framework debug toolbar/profiler (configuration, queries, secrets)", "high"))
+    } else if l.ends_with("/app_dev.php") || l.contains("/app_dev.php/") || l.ends_with("/config.php") && l.contains("/web/config.php") {
+        Some(("Symfony development front controller (debug mode)", "high"))
+    } else if seg("telescope") || seg("horizon") {
+        Some(("Laravel Telescope/Horizon dashboard", "medium"))
+    } else if l.ends_with("/typo3/install.php") || l.contains("/typo3/sysext/install/") && !l.contains("/resources/") {
+        Some(("TYPO3 Install Tool", "high"))
+    } else {
+        None
+    }
 }
 
 /// Typical scanner targets that do not count as "sensitive file served" (admin tools, exploits of well-known software)
@@ -405,6 +501,11 @@ pub fn attack_pattern(r: &Req) -> Option<&'static str> {
         if plain.iter().chain(form.iter()).any(|p| re.is_match(p)) {
             return Some(k);
         }
+    }
+    // Nikto probes the 404 handling first with `PUT /nikto-test-<random>.html` – even with a forged user agent, seconds before its
+    // first plugin request (lab 10.12.2026: under load the scan reached its CGI paths only after 40 s)
+    if r.path.to_ascii_lowercase().contains("/nikto-test-") {
+        return Some("tool");
     }
     ua_tool().is_match(&r.ua).then_some("tool")
 }
@@ -547,6 +648,11 @@ pub fn attack_pattern_0912(r: &Req) -> Option<&'static str> {
     if let Some((k, _)) = rules.iter().find(|(_, re)| re.is_match(&text)) {
         return Some(k);
     }
+    // Nikto probes the 404 handling first with `PUT /nikto-test-<random>.html` – even with a forged user agent, seconds before its
+    // first plugin request (lab 10.12.2026: under load the scan reached its CGI paths only after 40 s)
+    if r.path.to_ascii_lowercase().contains("/nikto-test-") {
+        return Some("tool");
+    }
     ua_tool().is_match(&r.ua).then_some("tool")
 }
 
@@ -627,7 +733,7 @@ impl Analyzer {
     pub const MAX_PER_MIN: u32 = 60;
 
     pub fn new(recent: Arc<RecentPhp>) -> Self {
-        Analyzer { recent, probes: HashMap::new(), probes_since: Instant::now(), probes_urgent: false, probes_sure: false, handlers: apache_handlers(), fallback: HashMap::new(), redirects: HashMap::new(), fails: HashMap::new(), pending_wp: HashMap::new(), roots: Vec::new(), sites: HashMap::new(), logins: tyrosd_source_auth::Aggregator::new(Duration::from_secs(300)), seen: HashMap::new(), budget: (Instant::now(), 0) }
+        Analyzer { recent, probes: HashMap::new(), probes_since: Instant::now(), probes_urgent: false, probes_sure: false, handlers: apache_handlers(), fallback: HashMap::new(), redirects: HashMap::new(), fails: HashMap::new(), pending_wp: HashMap::new(), bf: HashMap::new(), roots: Vec::new(), sites: HashMap::new(), logins: tyrosd_source_auth::Aggregator::new(Duration::from_secs(300)), seen: HashMap::new(), budget: (Instant::now(), 0) }
     }
 
     fn once(&mut self, key: &str) -> bool {
@@ -680,6 +786,8 @@ impl Analyzer {
         let ok = (200..300).contains(&r.status);
         let site = if r.vhost.is_empty() { String::new() } else { format!(" on {}", r.vhost) };
         let who = format!("{} {} {}{site} → {} ({})", r.ip, r.method, r.path, r.status, log);
+        // request of the operator's own exposure check (fixed addresses, own User-Agent, GET): not scanner probing
+        let own_check = outside::outside_check(r, attack);
 
         // 0. Decoy: secret address requested (credentials from the decoy file used) or decoy file retrieved
         if let Some((d, secret)) = decoy_hit(&r.path) {
@@ -749,7 +857,9 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
                 let real = handler || file.is_some();
                 if !real && !self.roots.is_empty() {
                     self.note_fallback(r);
-                    self.probe(r); // not a real data leak: statistics only
+                    if !own_check {
+                        self.probe(r); // not a real data leak: statistics only
+                    }
                 }
                 if (real || self.roots.is_empty()) && self.once(&format!("sensitive|{}|{}", r.vhost, r.path)) {
                     let mut d = format!("{what}\n");
@@ -771,6 +881,9 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
                         None => {}
                     }
                     d.push_str(&format!("Request: {} {} → {}, {} bytes served\n", r.method, r.path, r.status, r.size));
+                    if own_check {
+                        d.push_str(&format!("Request of the tyrosec exposure check (User-Agent {}) – the file is really reachable from outside\n", r.ua));
+                    }
                     d.push_str(&format!("From: {}\nLog: {log}", r.ip));
                     out.push(Self::detection(
                         "web_sensitive_file_served",
@@ -782,10 +895,34 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
                 }
             }
         }
+        // 3b. debug/administration tool answers a request (2xx, not the site's fallback page): reachable by anyone
+        if ok && r.size > 0 && matches!(r.method.as_str(), "GET" | "HEAD" | "POST") && !self.is_fallback(r) {
+            if let Some((what, sev)) = exposed_tool(&r.path) {
+                if self.once(&format!("tool|{}|{what}", r.vhost)) {
+                    out.push(Self::detection(
+                        "web_sensitive_file_served",
+                        sev,
+                        "Debug or administration page reachable from outside",
+                        format!(
+                            "{what}\nRequest: {} {} → {}, {} bytes served\n{}From: {}\nLog: {log}",
+                            r.method,
+                            r.path,
+                            r.status,
+                            r.size,
+                            if own_check { format!("Request of the tyrosec exposure check (User-Agent {})\n", r.ua) } else { String::new() },
+                            r.ip
+                        ),
+                        format!("{}|{what}", r.vhost),
+                    ));
+                }
+            }
+        }
         // Probing: attack patterns (any status – an attack answered with 200 is still an attack), scanner paths and
         // non-existent PHP files (4xx) count only for the statistics
         if let Some(kind) = attack {
             self.probe_attack(r, kind);
+        } else if own_check {
+            // exposure check of the central server (outside.rs): neither statistics nor measure evidence
         } else if (400..500).contains(&r.status) && sensitive(&r.path).is_none() && (scanner_path(&r.path) || (r.status == 404 && is_php(&r.path))) {
             self.probe(r);
         } else if (400..500).contains(&r.status) && sensitive(&r.path).is_some() {
@@ -794,6 +931,12 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
             // the site redirects everything unknown (www redirect, 404-to-home plugin): scanner paths still count –
             // otherwise such scans stay invisible
             self.probe(r);
+        } else if ok && installer_path(&r.path) && matches!(r.method.as_str(), "GET" | "HEAD" | "POST") {
+            // answered (2xx) call of a web installer: the central server checks whether the site is already installed
+            self.probe_installer(r);
+        }
+        if !own_check {
+            self.note_login_attempt(r);
         }
         // 4. WordPress login: POST wp-login.php → 302 = success, 200 = wrong password; xmlrpc = attempt.
         // Exception: the website also redirects other requests with an equally sized 302 response – then the login's 302
@@ -930,6 +1073,79 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
         }
     }
 
+    /// Login brute force (0.9.17): `BF_MIN` weighted attempts of one IP on login addresses within `BF_WINDOW` → one mark
+    /// `[attack:bruteforce] <address>` in the probing statistics (the central server turns it into an alarm, at most once
+    /// an hour per IP; new rule: trial run first). The IP is then quiet for an hour.
+    fn note_login_attempt(&mut self, r: &Req) {
+        let Some(w) = login_attempt(r) else { return };
+        if !self.bf.contains_key(&r.ip) && self.bf.len() >= BF_MAX_IPS {
+            self.bf.retain(|_, (t, _, done)| t.elapsed() < if *done { Duration::from_secs(3600) } else { BF_WINDOW });
+            if self.bf.len() >= BF_MAX_IPS {
+                return;
+            }
+        }
+        let e = self.bf.entry(r.ip.clone()).or_insert_with(|| (Instant::now(), 0, false));
+        if e.2 {
+            if e.0.elapsed() < Duration::from_secs(3600) {
+                return;
+            }
+            *e = (Instant::now(), 0, false);
+        } else if e.0.elapsed() >= BF_WINDOW {
+            *e = (Instant::now(), 0, false);
+        }
+        e.1 = e.1.saturating_add(w);
+        if e.1 >= BF_MIN {
+            *e = (Instant::now(), e.1, true);
+            let n = e.1;
+            self.probe_bruteforce(r, n);
+        }
+    }
+
+    /// Mark for the statistics, kept even if the IP already has 20 paths (a path of a scanner makes room), not `sure`
+    fn probe_bruteforce(&mut self, r: &Req, n: u32) {
+        if self.probes.len() >= 5000 && !self.probes.contains_key(&r.ip) {
+            return;
+        }
+        let key: String = format!("[attack:bruteforce] {}", r.path).chars().take(120).collect();
+        let e = self.probes.entry(r.ip.clone()).or_default();
+        e.n = e.n.saturating_add(n);
+        if e.paths.len() >= 20 && !e.paths.contains_key(&key) {
+            if let Some(k) = e.paths.iter().filter(|(_, s)| !s.inst && !s.bf).min_by_key(|(_, s)| s.n).map(|(k, _)| k.clone()) {
+                e.paths.remove(&k);
+            }
+        }
+        if e.paths.len() < 20 || e.paths.contains_key(&key) {
+            let st = e.paths.entry(key).or_default();
+            st.note(r, false);
+            st.n = n;
+            st.bf = true;
+        }
+        self.probes_urgent = true;
+    }
+
+    /// Answered request to a web installer: counted like probing, but the path is kept even if the IP already has 20 paths
+    /// (the oldest, least frequent one makes room), marked `inst` (not `sure`: that would trigger the web-scanner measure)
+    /// and the statistics go out soon
+    fn probe_installer(&mut self, r: &Req) {
+        if self.probes.len() >= 5000 && !self.probes.contains_key(&r.ip) {
+            return;
+        }
+        let key: String = r.path.chars().take(120).collect();
+        let e = self.probes.entry(r.ip.clone()).or_default();
+        e.n += 1;
+        if e.paths.len() >= 20 && !e.paths.contains_key(&key) {
+            if let Some(k) = e.paths.iter().filter(|(_, s)| !s.inst).min_by_key(|(_, s)| s.n).map(|(k, _)| k.clone()) {
+                e.paths.remove(&k);
+            }
+        }
+        if e.paths.len() < 20 || e.paths.contains_key(&key) {
+            let st = e.paths.entry(key).or_default();
+            st.note(r, false);
+            st.inst = true;
+        }
+        self.probes_urgent = true;
+    }
+
     /// Attack attempt: counted like probing, path marked "[attack:<kind>] path?query" (the central server recognises the
     /// marker), statistics go out soon – at once for an unambiguous attempt (B8, `unambiguous_attack`)
     fn probe_attack(&mut self, r: &Req, kind: &str) {
@@ -942,6 +1158,13 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
         let e = self.probes.entry(r.ip.clone()).or_default();
         e.n += 1;
         e.sure += sure as u32;
+        e.att = e.att.saturating_add(1);
+        // an attack mark is never dropped because scanner paths already filled the 20 slots: the least frequent plain path makes room
+        if e.paths.len() >= 20 && !e.paths.contains_key(&key) {
+            if let Some(k) = e.paths.iter().filter(|(k, s)| !k.starts_with("[attack:") && !s.inst && !s.bf).min_by_key(|(_, s)| s.n).map(|(k, _)| k.clone()) {
+                e.paths.remove(&k);
+            }
+        }
         if e.paths.len() < 20 || e.paths.contains_key(&key) {
             e.paths.entry(key).or_default().note(r, sure);
         }
@@ -951,7 +1174,7 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
 
     /// Statistics of the last 10 minutes (severity "info": the server does not raise an alarm from it).
     /// Per path: `[path, count, {"st": {status: count}, "b": [min, max bytes], "sure": true}]` (B7/B8, 0.9.15 – readers of
-    /// older agents use the first two elements only); per IP `"sure"`: unambiguous attack attempts.
+    /// older agents use the first two elements only); per IP `"sure"`: unambiguous attack attempts, `"att"`: all attack requests (m1_att, optional).
     fn probe_stats(&mut self, force: bool) -> Option<Out> {
         let since = self.probes_since.elapsed();
         let due = since >= Duration::from_secs(600) || (self.probes_urgent && since >= PROBES_EARLY) || (self.probes_sure && since >= PROBES_SURE);
@@ -971,11 +1194,19 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
             .map(|(ip, pr)| {
                 let mut p: Vec<(String, PathStat)> = pr.paths.into_iter().collect();
                 // unambiguous attempts first, so they are among the 8 paths sent
-                p.sort_by(|a, b| b.1.sure.cmp(&a.1.sure).then(b.1.n.cmp(&a.1.n)));
+                // tie: an attack mark goes before plain scanner paths (HashMap order is random, equal counts used to decide by chance),
+                // then by key so the result never depends on the hash order
+                p.sort_by(|a, b| {
+                    (b.1.inst, b.1.bf).cmp(&(a.1.inst, a.1.bf)).then(b.1.sure.cmp(&a.1.sure)).then(b.0.starts_with("[attack:").cmp(&a.0.starts_with("[attack:"))).then(b.1.n.cmp(&a.1.n)).then_with(|| a.0.cmp(&b.0))
+                });
                 let paths: Vec<serde_json::Value> = p.into_iter().take(8).map(|(k, s)| serde_json::json!([k, s.n, s.json()])).collect();
                 let mut v = serde_json::json!({ "ip": ip, "n": pr.n, "paths": paths });
                 if pr.sure > 0 {
                     v["sure"] = pr.sure.into();
+                }
+                // m1_att: number of all attack requests of this IP in the window (the central server never counts less than the marks)
+                if pr.att > 0 {
+                    v["att"] = pr.att.into();
                 }
                 v
             })
@@ -1759,6 +1990,50 @@ mod tests {
     }
 
     #[test]
+    fn installer_path_table() {
+        for (p, want) in [
+            ("/core/install.php", true),
+            ("/sub/core/install.php?rewrite=ok", true),
+            ("/install.php", true),
+            ("/CORE/Install.php", true),
+            ("/wp-admin/install.php", false),
+            ("/administrator/install.php", false),
+            ("/installation/install.php", false),
+            ("/phpmyadmin/install.php", false),
+            ("/core/install.phpx", false),
+            ("/index.php", false),
+        ] {
+            assert_eq!(installer_path(p), want, "{p}");
+        }
+    }
+
+    #[test]
+    fn installer_call_is_reported_among_many_scanner_paths() {
+        let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+        let line = |m: &str, p: &str, st: u16| format!(r#"198.51.100.9 - - [23/Nov/2026:07:17:00 +0100] "{m} {p} HTTP/1.1" {st} 400 "-" "x""#);
+        for i in 0..25 {
+            let r = parse_line(&line("GET", &format!("/phpmyadmin{i}/index.php"), 404)).unwrap();
+            a.feed(&r, "l");
+        }
+        let r = parse_line(&line("GET", "/core/install.php?rewrite=ok", 200)).unwrap();
+        assert!(a.feed(&r, "l").is_empty());
+        assert!(a.probes_urgent, "reported soon");
+        assert!(!a.probes_sure, "no web-scanner measure");
+        let Some(Out::Detect(d)) = a.flush(true).into_iter().next() else { panic!("no statistics") };
+        let v: serde_json::Value = serde_json::from_str(&d.detail).unwrap();
+        let paths = v["ips"][0]["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 8);
+        assert_eq!(paths[0][0].as_str(), Some("/core/install.php"));
+        assert_eq!(paths[0][2]["st"], serde_json::json!({ "200": 1 }));
+        assert_eq!(paths[0][2]["inst"], serde_json::json!(true));
+        assert!(paths[0][2].get("sure").is_none());
+        // an installer answered with 403 (finished site) is not reported through this way
+        let mut b = Analyzer::new(Arc::new(RecentPhp::default()));
+        b.feed(&parse_line(&line("GET", "/core/install.php", 403)).unwrap(), "l");
+        assert!(b.flush(true).is_empty());
+    }
+
+    #[test]
     fn redirected_scanner_paths_count_as_probes() {
         let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
         for (p, st) in [("/.env", 301), ("/phpmyadmin/index.php", 302), ("/wp-config.php.save", 302), ("/about-us", 301)] {
@@ -1793,6 +2068,182 @@ mod tests {
         for p in ["/index.php", "/wp-config.php", "/environment.html", "/blog/.envelope", "/test.php"] {
             assert!(sensitive(p).is_none(), "{p}");
         }
+    }
+
+    #[test]
+    fn env_and_config_copies_are_sensitive() {
+        for p in ["/env.txt", "/env-sicherung.txt", "/env_backup", "/.env.local", "/env.production", "/sites/default/settings.php.bak", "/typo3conf/LocalConfiguration.php.bak",
+            "/config/LocalConfiguration.php~", "/sites/default/settings.local.php.old"] {
+            assert!(sensitive(p).is_some(), "{p}");
+        }
+        for p in ["/env.js", "/env-config.js", "/env.json", "/env.php", "/environment.txt", "/envelope.txt", "/env", "/assets/env.css", "/sites/default/settings.php"] {
+            assert!(sensitive(p).is_none(), "{p}");
+        }
+    }
+    #[test]
+    fn exposed_tools_are_reported_when_they_answer() {
+        for p in ["/_ignition/health-check", "/_ignition/execute-solution", "/_debugbar/open", "/_profiler/latest", "/app_dev.php/login", "/telescope/requests", "/horizon", "/typo3/install.php", "/index.php/_ignition/health-check"] {
+            assert!(exposed_tool(p).is_some(), "{p}");
+        }
+        for p in ["/", "/blog/ignition-switch", "/horizons-of-tech", "/telescopes.html", "/typo3/index.php", "/wp-login.php", "/profiler-tips", "/app_development.php"] {
+            assert!(exposed_tool(p).is_none(), "{p}");
+        }
+        let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+        let ok = a.feed(&bf_line("GET", "/_ignition/health-check", 200, 120, "198.51.100.7"), "l");
+        assert!(matches!(ok.as_slice(), [Out::Detect(d)] if d.rule == "web_sensitive_file_served" && d.severity == "high" && d.detail.contains("Ignition")), "{}", ok.len());
+        assert!(a.feed(&bf_line("GET", "/_ignition/health-check", 200, 120, "198.51.100.8"), "l").is_empty(), "once an hour per site and tool");
+        assert!(a.feed(&bf_line("GET", "/_debugbar/open", 404, 120, "198.51.100.7"), "l").is_empty(), "refused/not there: nothing");
+        assert!(a.feed(&bf_line("GET", "/telescope", 403, 120, "198.51.100.7"), "l").is_empty());
+    }
+
+
+    #[test]
+    fn nikto_404_probe_is_a_tool_even_with_forged_agent() {
+        let r = bf_line("PUT", "/nikto-test-jMRvB2MA.html", 404, 48233, "198.51.100.7");
+        assert_eq!(attack_pattern(&r), Some("tool"));
+        assert_eq!(attack_pattern_0912(&r), Some("tool"));
+        assert_eq!(attack_pattern(&bf_line("GET", "/blog/nikon-test.html", 404, 100, "198.51.100.7")), None);
+    }
+
+    #[test]
+    fn attack_mark_is_not_buried_by_scanner_paths() {
+        let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+        for i in 0..40 {
+            a.feed(&bf_line("GET", &format!("/backup{i}.sql"), 404, 100, "198.51.100.9"), "l");
+        }
+        a.feed(&bf_line("PUT", "/nikto-test-AbCd1234.html", 404, 100, "198.51.100.9"), "l");
+        let Some(Out::Detect(d)) = a.flush(true).into_iter().next() else { panic!("no statistics") };
+        let v: serde_json::Value = serde_json::from_str(&d.detail).unwrap();
+        assert!(v["ips"][0]["paths"].as_array().unwrap().iter().any(|p| p[0].as_str().unwrap().starts_with("[attack:tool] /nikto-test-")), "{v}");
+    }
+
+    /// The hash order of the path table is random per instance: repeat with many instances, the mark must always be there
+    /// (before: equal counts, the mark was among the 8 sent only by chance)
+    #[test]
+    fn attack_mark_is_sent_for_every_hash_order() {
+        for _ in 0..300 {
+            let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+            for i in 0..40 {
+                a.feed(&bf_line("GET", &format!("/backup{i}.sql"), 404, 100, "198.51.100.9"), "l");
+            }
+            a.feed(&bf_line("PUT", "/nikto-test-AbCd1234.html", 404, 100, "198.51.100.9"), "l");
+            let Some(Out::Detect(d)) = a.flush(true).into_iter().next() else { panic!("no statistics") };
+            let v: serde_json::Value = serde_json::from_str(&d.detail).unwrap();
+            let paths = v["ips"][0]["paths"].as_array().unwrap();
+            assert_eq!(paths.len(), 8);
+            assert!(paths[0][0].as_str().unwrap().starts_with("[attack:tool] /nikto-test-"), "{v}");
+        }
+    }
+
+    /// m1_att: the statistics carry the number of ALL attack requests of an IP (the 20 remembered / 8 sent paths no longer limit the count);
+    /// no field without an attack (output of existing tests unchanged), one request = one count
+    #[test]
+    fn attack_requests_are_counted_beyond_the_path_limits() {
+        // pentest-like load: 40 different attack paths x 25 requests, plus scanner paths without a pattern
+        let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+        for round in 0..25 {
+            for i in 0..40 {
+                a.feed(&bf_line("GET", &format!("/?file=../../../../etc/passwd&x={i}"), 200, 2048, "198.51.100.9"), "l");
+            }
+            a.feed(&bf_line("GET", &format!("/backup{round}.sql"), 404, 100, "198.51.100.9"), "l");
+        }
+        a.feed(&bf_line("GET", "/backup.sql", 404, 100, "198.51.100.10"), "l");
+        let Some(Out::Detect(d)) = a.flush(true).into_iter().next() else { panic!("no statistics") };
+        let v: serde_json::Value = serde_json::from_str(&d.detail).unwrap();
+        let ips = v["ips"].as_array().unwrap();
+        let attacker = ips.iter().find(|i| i["ip"] == "198.51.100.9").unwrap();
+        assert_eq!(attacker["att"].as_u64(), Some(1000));
+        assert!(attacker["paths"].as_array().unwrap().len() <= 8);
+        let marks: u64 = attacker["paths"].as_array().unwrap().iter().filter(|p| p[0].as_str().unwrap().starts_with("[attack:")).map(|p| p[1].as_u64().unwrap()).sum();
+        assert!(marks < 1000, "the sent marks alone undercount ({marks})");
+        // an IP that only probes has no field
+        let scanner = ips.iter().find(|i| i["ip"] == "198.51.100.10").unwrap();
+        assert!(scanner.get("att").is_none());
+        // the window starts anew
+        a.feed(&bf_line("GET", "/?file=../../../../etc/passwd", 200, 10, "198.51.100.9"), "l");
+        let Some(Out::Detect(d)) = a.flush(true).into_iter().next() else { panic!() };
+        let v: serde_json::Value = serde_json::from_str(&d.detail).unwrap();
+        assert_eq!(v["ips"][0]["att"].as_u64(), Some(1));
+    }
+
+    fn bf_line(m: &str, p: &str, st: u16, size: u64, ip: &str) -> Req {
+        parse_line(&format!(r#"{ip} - - [10/Dec/2026:12:00:00 +0100] "{m} {p} HTTP/1.1" {st} {size} "-" "Mozilla/5.0""#)).unwrap()
+    }
+
+    #[test]
+    fn login_attempt_table() {
+        let r = |m: &str, p: &str, st: u16| bf_line(m, p, st, 500, "198.51.100.7");
+        for (m, p, st, want) in [
+            ("POST", "/wp-login.php", 200, true), ("POST", "/blog/wp-login.php", 302, true), ("POST", "/xmlrpc.php", 200, true), ("POST", "/api/oauth/token", 400, true),
+            ("POST", "/login", 302, true), ("POST", "/index.php/login", 200, true), ("POST", "/user/login", 200, true), ("POST", "/typo3/login", 200, true),
+            ("POST", "/administrator/index.php", 303, true), ("POST", "/administrator/", 200, true), ("POST", "/admin", 302, true), ("POST", "/admin/admin/index/index/", 200, true), ("GET", "/admin/admin/index/index/", 200, false),
+            ("POST", "/rest/V1/integration/admin/token", 401, true), ("POST", "/account/login", 200, true), ("GET", "/remote.php/dav/", 401, true),
+            ("PROPFIND", "/remote.php/webdav/", 401, true), ("GET", "/remote.php/dav/files/x/", 429, true), ("GET", "/remote.php/dav/", 403, false),
+            ("GET", "/wp-login.php", 200, false), ("GET", "/login", 200, false), ("POST", "/wp-login.php", 404, false), ("POST", "/login", 404, false),
+            ("GET", "/remote.php/dav/", 200, false), ("POST", "/wp-login.php?action=lostpassword", 200, false),
+            ("POST", "/administrator/index.php?option=com_content&layout=edit&id=5", 303, false), ("POST", "/contact", 200, false), ("POST", "/blog/login-help", 200, false),
+        ] {
+            assert_eq!(login_attempt(&r(m, p, st)).is_some(), want, "{m} {p} {st}");
+        }
+        // a multicall answer (one fault per password) is a series by itself, a small answer is one attempt
+        assert_eq!(login_attempt(&bf_line("POST", "/xmlrpc.php", 200, 12_000, "198.51.100.7")), Some(BF_MIN));
+        assert_eq!(login_attempt(&bf_line("POST", "/xmlrpc.php", 200, 600, "198.51.100.7")), Some(1));
+    }
+
+    fn bf_marks(a: &mut Analyzer) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        for o in a.flush(true) {
+            if let Out::Detect(d) = o {
+                let v: serde_json::Value = serde_json::from_str(&d.detail).unwrap();
+                for ip in v["ips"].as_array().unwrap() {
+                    for p in ip["paths"].as_array().unwrap() {
+                        if let Some(rest) = p[0].as_str().unwrap().strip_prefix("[attack:bruteforce] ") {
+                            out.push((format!("{}|{rest}", ip["ip"].as_str().unwrap()), p[1].as_u64().unwrap()));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn login_bruteforce_is_marked_once_per_ip() {
+        let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+        for _ in 0..(BF_MIN - 1) {
+            a.feed(&bf_line("POST", "/user/login", 200, 5000, "198.51.100.7"), "l");
+        }
+        assert!(bf_marks(&mut a).is_empty(), "below the threshold");
+        for _ in 0..40 {
+            a.feed(&bf_line("POST", "/user/login", 200, 5000, "198.51.100.7"), "l");
+        }
+        assert!(a.probes_urgent && !a.probes_sure, "reported soon, no web-scanner measure");
+        let m = bf_marks(&mut a);
+        assert_eq!(m, vec![("198.51.100.7|/user/login".to_string(), u64::from(BF_MIN))], "once, not for every request after it");
+        for _ in 0..40 {
+            a.feed(&bf_line("POST", "/user/login", 200, 5000, "198.51.100.7"), "l");
+        }
+        assert!(bf_marks(&mut a).is_empty(), "the IP is quiet for an hour");
+        // other IPs are counted on their own; page views and a normal user logging in twice are no series
+        for _ in 0..30 {
+            a.feed(&bf_line("GET", "/user/login", 200, 5000, "198.51.100.8"), "l");
+        }
+        for _ in 0..3 {
+            a.feed(&bf_line("POST", "/user/login", 303, 0, "198.51.100.9"), "l");
+        }
+        assert!(bf_marks(&mut a).is_empty());
+        // a single multicall request
+        a.feed(&bf_line("POST", "/xmlrpc.php", 200, 15_000, "198.51.100.10"), "l");
+        assert_eq!(bf_marks(&mut a).len(), 1);
+    }
+
+    #[test]
+    fn login_bruteforce_memory_is_bounded() {
+        let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+        for i in 0..(BF_MAX_IPS + 500) {
+            a.feed(&bf_line("POST", "/login", 302, 0, &format!("203.0.{}.{}", i / 250, i % 250)), "l");
+        }
+        assert!(a.bf.len() <= BF_MAX_IPS);
     }
 
     #[test]
@@ -1908,7 +2359,7 @@ mod tests {
         assert!(!l.is_empty() && l.iter().all(|l| !l.success), "{l:?}");
         // GET on wp-login.php (form) does not count
         let get = parse_line(r#"203.0.113.9 - - [15/Nov/2026:10:00:00 +0100] "GET /wp-login.php HTTP/1.1" 200 4000 "-" "x""#).unwrap();
-        assert!(a.feed(&get, "l").is_empty() && a.flush(true).is_empty());
+        assert!(a.feed(&get, "l").is_empty() && !a.flush(true).iter().any(|o| matches!(o, Out::Login(_))));
     }
 
     #[test]

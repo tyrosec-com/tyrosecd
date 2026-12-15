@@ -16,6 +16,7 @@ pub mod backup;
 pub mod containers;
 pub mod dbconf;
 pub mod host;
+pub mod repos;
 pub mod shop;
 pub mod software;
 pub mod unpackaged;
@@ -33,6 +34,10 @@ pub struct Inventory {
     pub reboot: host::Reboot,
     /// USB mass storage drivers: available/loaded/blocked (0.9.7)
     pub usb_storage: host::UsbStorage,
+    /// time synchronization daemon (since 0.9.17): only for the instructions of the "clock is wrong" task
+    pub time_sync: host::TimeSync,
+    /// fail2ban jail state (B7/C3): is an SSH jail really active? Only booleans and counts
+    pub fail2ban: host::Fail2ban,
     /// detected shops (stage C1) and outgoing connections (stage C3)
     pub shops: Vec<shop::Shop>,
     pub egress: Vec<shop::Egress>,
@@ -132,6 +137,12 @@ pub struct Firewall {
     pub allowed_ports: Vec<u16>,
     pub rules: u32,
     pub detail: String,
+    /// incoming IPv6 (0.9.16): accept | drop | reject | unknown; empty: not determined (old agent)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub v6_policy: String,
+    /// global IPv6 addresses of the server (no ULA, no link-local), at most 4 – without one IPv6 is not reachable
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ipv6_global: Vec<String>,
 }
 
 /// Known applications based on program and command line.
@@ -165,6 +176,7 @@ fn app_name(comm: &str, exe: &str, cmd: &str) -> Option<&'static str> {
         _ if base == "mongod" => "MongoDB",
         _ if base == "sw-engine" || c.contains("psa") => "Plesk",
         _ if base == "crowdsec" => "CrowdSec",
+        _ if base == "sshguard" => "sshguard",
         _ if base == "fail2ban-server" => "fail2ban",
         _ if base == "tyrosd" || base == "tyrosecd" => "tyrosecd",
         _ => return None,
@@ -274,6 +286,89 @@ fn ports_in(s: &str, out: &mut BTreeSet<u16>) {
 }
 
 pub fn firewall() -> Firewall {
+    let mut fw = firewall_v4();
+    fw.ipv6_global = ipv6_global(&std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default());
+    // without a global IPv6 address nothing is reachable over IPv6 – no external tool needed
+    if !fw.ipv6_global.is_empty() {
+        fw.v6_policy = v6_policy(&fw);
+    }
+    fw
+}
+
+/// Global IPv6 addresses from /proc/net/if_inet6 (scope 00 = global, without fc00::/7 and fe80::/10)
+pub fn ipv6_global(if_inet6: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in if_inet6.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 6 || f[3] != "00" || f[0].len() != 32 {
+            continue;
+        }
+        let Ok(n) = u128::from_str_radix(f[0], 16) else { continue };
+        let a = std::net::Ipv6Addr::from(n);
+        let s0 = a.segments()[0];
+        if (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80 || a.is_loopback() {
+            continue;
+        }
+        let t = a.to_string();
+        if !out.contains(&t) {
+            out.push(t);
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+/// Incoming IPv6 policy for the backend found for IPv4
+fn v6_policy(fw: &Firewall) -> String {
+    match fw.backend.as_str() {
+        // ufw filters IPv6 only with IPV6=yes (default yes on current releases)
+        "ufw" => {
+            let def = std::fs::read_to_string("/etc/default/ufw").unwrap_or_default();
+            ufw_v6(&def, &fw.input_policy)
+        }
+        "firewalld" => fw.input_policy.clone(),
+        "nftables" => run("nft", &["list", "ruleset"]).map(|s| nft_v6_policy(&s)).unwrap_or_else(|| "unknown".into()),
+        "iptables" => run("ip6tables-save", &[]).map(|s| ip6tables_policy(&s)).unwrap_or_else(|| "unknown".into()),
+        // no IPv4 filter found: IPv6 may still have one (ip6tables only)
+        _ => run("ip6tables-save", &[]).map(|s| ip6tables_policy(&s)).unwrap_or_else(|| "unknown".into()),
+    }
+}
+
+pub fn ufw_v6(default_ufw: &str, v4_policy: &str) -> String {
+    let off = default_ufw.lines().any(|l| l.trim().trim_matches('"').eq_ignore_ascii_case("IPV6=no") || l.trim().eq_ignore_ascii_case("IPV6=\"no\""));
+    if off { "accept".into() } else { v4_policy.to_string() }
+}
+
+/// Input policy for IPv6 from `nft list ruleset`: input chains in `inet` or `ip6` tables count, `ip` tables do not
+pub fn nft_v6_policy(s: &str) -> String {
+    let mut family = "";
+    let mut best: Option<&str> = None;
+    for l in s.lines() {
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("table ") {
+            family = rest.split_whitespace().next().unwrap_or("");
+        } else if t.contains("hook input") && matches!(family, "inet" | "ip6") {
+            let p = if t.contains("policy drop") { "drop" } else if t.contains("policy reject") { "reject" } else { "accept" };
+            // several chains: a drop anywhere filters
+            if best != Some("drop") {
+                best = Some(p);
+            }
+        }
+    }
+    best.unwrap_or("accept").to_string()
+}
+
+pub fn ip6tables_policy(s: &str) -> String {
+    let rules = s.lines().filter(|l| l.starts_with("-A INPUT")).count();
+    let policy = s.lines().find_map(|l| l.strip_prefix(":INPUT ")).and_then(|l| l.split_whitespace().next()).unwrap_or("ACCEPT").to_ascii_lowercase();
+    // ACCEPT policy with a final DROP/REJECT rule filters as well
+    let final_drop = s.lines().filter(|l| l.starts_with("-A INPUT")).last().is_some_and(|l| (l.contains("-j DROP") || l.contains("-j REJECT")) && !l.contains("--dport") && !l.contains(" -s "));
+    if policy == "accept" && rules > 0 && final_drop { "drop".into() } else { policy }
+}
+
+fn firewall_v4() -> Firewall {
     let mut fw = Firewall { backend: "none".into(), input_policy: "unknown".into(), ..Default::default() };
     let mut allowed = BTreeSet::new();
     // ufw from the configuration files (also works in the hardened service without
@@ -415,6 +510,7 @@ fn ufw_from_files() -> Option<Firewall> {
         allowed_ports: allowed.into_iter().collect(),
         rules,
         detail: "read from /etc/ufw".into(),
+        ..Default::default()
     })
 }
 
@@ -426,6 +522,78 @@ fn scope(addr: &str, public: bool) -> &'static str {
     } else {
         "private"
     }
+}
+
+/// Host firewall verdict for one listener. IPv6 sockets (`::`, a v6 address) on a server with a global IPv6 address
+/// are judged by the IPv6 policy too; a dual-stack `::` socket gets the worse of IPv4 and IPv6 (0.9.16, plan 2b).
+pub fn listener_firewall(scope: &str, addr: &str, port: u16, fw: &Firewall) -> &'static str {
+    if scope != "public" {
+        return "-";
+    }
+    let judge = |active: bool, policy: &str| -> &'static str {
+        if !active || policy == "accept" || fw.allowed_ports.contains(&port) {
+            "allowed"
+        } else if policy == "drop" || policy == "reject" {
+            "blocked"
+        } else {
+            "unknown"
+        }
+    };
+    let v4 = judge(fw.active, &fw.input_policy);
+    let v6_socket = addr.contains(':');
+    if !v6_socket || fw.ipv6_global.is_empty() || fw.v6_policy.is_empty() {
+        return v4;
+    }
+    let v6 = judge(fw.active || fw.v6_policy != "accept", &fw.v6_policy);
+    // "::" also accepts IPv4 (dual stack); a specific v6 address only IPv6
+    let rank = |x: &str| match x { "allowed" => 2, "unknown" => 1, _ => 0 };
+    if addr == "::" {
+        if rank(v6) > rank(v4) { v6 } else { v4 }
+    } else {
+        v6
+    }
+}
+
+/// Docker publishes container ports via DNAT in PREROUTING/FORWARD – the INPUT chain that ufw, firewalld or a plain
+/// iptables/nftables policy filters never sees these packets (0.9.16, plan point 2a). A published public port the
+/// host firewall would block is therefore marked "bypassed"; with `docker-proxy` off (`userland-proxy: false`) there
+/// is no listener at all, so one is added for the container (process `docker:<name>`, pid 0). Rules in the
+/// DOCKER-USER chain may filter such traffic: then "docker-user" (not rated). `user_rules` is only called when needed.
+pub fn docker_bypass(listeners: &mut Vec<Listener>, fw: &Firewall, published: &[tyrosd_check::docker::Published], user_rules: impl Fn() -> Option<bool>) {
+    let filtering = fw.active && matches!(fw.input_policy.as_str(), "drop" | "reject");
+    let open: Vec<_> = published.iter().filter(|p| !fw.allowed_ports.contains(&p.host_port)).collect();
+    if !filtering || open.is_empty() {
+        return;
+    }
+    let mark = if user_rules() == Some(true) { "docker-user" } else { "bypassed" };
+    for p in open {
+        let v6 = p.host_ip.contains(':');
+        let addr = if p.host_ip.is_empty() { if v6 { "::".to_string() } else { "0.0.0.0".to_string() } } else { p.host_ip.clone() };
+        let public = addr.parse::<std::net::IpAddr>().map(|ip| match ip {
+            std::net::IpAddr::V4(a) => !(a.is_loopback() || a.is_private() || a.is_link_local()),
+            std::net::IpAddr::V6(a) => !(a.is_loopback() || (a.segments()[0] & 0xfe00) == 0xfc00 || (a.segments()[0] & 0xffc0) == 0xfe80),
+        }).unwrap_or(false);
+        if !public {
+            continue;
+        }
+        let mut hit = false;
+        for l in listeners.iter_mut().filter(|l| l.port == p.host_port && l.proto.starts_with(&p.proto) && l.scope == "public") {
+            hit = true;
+            if l.firewall == "blocked" || l.firewall == "unknown" {
+                l.firewall = mark.into();
+            }
+        }
+        if !hit {
+            let proto = if v6 { format!("{}6", p.proto) } else { p.proto.clone() };
+            listeners.push(Listener { proto, addr, port: p.host_port, scope: "public".into(), process: format!("docker:{}", p.container), pid: 0, firewall: mark.into() });
+        }
+    }
+}
+
+/// Own rules in the DOCKER-USER chain (anything but the default RETURN)? None: unknown (no iptables-save)
+fn docker_user_rules() -> Option<bool> {
+    let s = run("iptables-save", &["-t", "filter"])?;
+    Some(s.lines().any(|l| l.starts_with("-A DOCKER-USER") && !l.trim_end().ends_with("-j RETURN")))
 }
 
 pub fn collect() -> Inventory {
@@ -452,19 +620,10 @@ pub fn collect_in(webroots: Vec<String>) -> Inventory {
         }
         let (pid, comm) = owners.get(&l.inode).cloned().unwrap_or((0, "?".into()));
         let sc = scope(&l.addr, l.public);
-        let firewall = if sc != "public" {
-            "-"
-        } else if !fw.active || fw.input_policy == "accept" {
-            "allowed"
-        } else if fw.allowed_ports.contains(&l.port) {
-            "allowed"
-        } else if fw.input_policy == "drop" || fw.input_policy == "reject" {
-            "blocked"
-        } else {
-            "unknown"
-        };
+        let firewall = listener_firewall(sc, &l.addr, l.port, &fw);
         listeners.push(Listener { proto: l.proto.into(), addr: l.addr, port: l.port, scope: sc.into(), process: comm, pid, firewall: firewall.into() });
     }
+    docker_bypass(&mut listeners, &fw, &tyrosd_check::docker::published_ports(""), docker_user_rules);
     listeners.sort_by(|a, b| a.port.cmp(&b.port).then(a.proto.cmp(&b.proto)));
     let ports: Vec<u16> = listeners.iter().map(|l| l.port).collect();
     let (cts, ct_pkgs) = containers::detect();
@@ -484,6 +643,8 @@ pub fn collect_in(webroots: Vec<String>) -> Inventory {
         ssh: host::ssh("/"),
         reboot: host::reboot(),
         usb_storage: host::usb_storage(""),
+        time_sync: host::time_sync(""),
+        fail2ban: host::fail2ban("/"),
         shops: shop::from_apps(&apps),
         backups: backup::detect("/"),
         sites: sites(),
@@ -542,6 +703,7 @@ pub fn fingerprint(inv: &Inventory) -> String {
     }
     s.push_str(&format!("\nssh:{:?}\nreboot:{}:{}:{}", inv.ssh, inv.reboot.required, inv.reboot.running_kernel, inv.reboot.newest_kernel));
     s.push_str(&format!("\nusb:{:?}", inv.usb_storage));
+    s.push_str(&format!("\ntimesync:{}:{}", inv.time_sync.daemon, inv.time_sync.running));
     for x in &inv.shops {
         s.push_str(&format!("\nshop:{}:{}:{}", x.kind, x.root, x.version));
     }
@@ -609,5 +771,78 @@ mod tests {
     fn collects() {
         let inv = collect();
         assert!(!inv.processes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod docker_bypass_tests {
+    use super::*;
+    use tyrosd_check::docker::Published;
+
+    fn l(port: u16, fw: &str) -> Listener {
+        Listener { proto: "tcp".into(), addr: "0.0.0.0".into(), port, scope: "public".into(), process: "docker-proxy".into(), pid: 1, firewall: fw.into() }
+    }
+    fn p(port: u16, ip: &str) -> Published {
+        Published { container: "web".into(), host_ip: ip.into(), host_port: port, proto: "tcp".into() }
+    }
+
+    #[test]
+    fn marks_and_adds() {
+        let fw = Firewall { backend: "ufw".into(), active: true, input_policy: "drop".into(), allowed_ports: vec![22, 80], ..Default::default() };
+        let mut v = vec![l(8080, "blocked"), l(80, "allowed")];
+        docker_bypass(&mut v, &fw, &[p(8080, "0.0.0.0"), p(80, ""), p(6379, "")], || Some(false));
+        assert_eq!(v[0].firewall, "bypassed");
+        assert_eq!(v[1].firewall, "allowed", "deliberately allowed port stays");
+        let added = v.iter().find(|x| x.port == 6379).expect("userland-proxy off: synthetic listener");
+        assert_eq!((added.process.as_str(), added.pid, added.firewall.as_str()), ("docker:web", 0, "bypassed"));
+        // DOCKER-USER rules → not rated
+        let mut v = vec![l(8080, "blocked")];
+        docker_bypass(&mut v, &fw, &[p(8080, "")], || Some(true));
+        assert_eq!(v[0].firewall, "docker-user");
+        // firewall off or accept: the existing logic already says "allowed"; private binding: nothing
+        let off = Firewall { active: false, input_policy: "accept".into(), ..Default::default() };
+        let mut v = vec![l(8080, "allowed")];
+        docker_bypass(&mut v, &off, &[p(8080, "")], || panic!("not needed"));
+        assert_eq!(v[0].firewall, "allowed");
+        let mut v = Vec::new();
+        docker_bypass(&mut v, &fw, &[p(8080, "10.0.0.5")], || Some(false));
+        assert!(v.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ipv6_tests {
+    use super::*;
+
+    #[test]
+    fn addresses_and_policies() {
+        let inet6 = "20010db8016031a30000000000000002 02 40 00 80     eth0\nfe80000000000000020c29fffe123456 02 40 20 80     eth0\nfd000000000000000000000000000001 03 40 00 80 docker0\n00000000000000000000000000000001 01 80 10 80       lo\n";
+        assert_eq!(ipv6_global(inet6), vec!["2001:db8:160:31a3::2".to_string()]);
+        assert_eq!(ufw_v6("IPV6=no\n", "drop"), "accept");
+        assert_eq!(ufw_v6("IPV6=yes\n", "drop"), "drop");
+        assert_eq!(ufw_v6("", "drop"), "drop");
+        let only_ip = "table ip filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n";
+        assert_eq!(nft_v6_policy(only_ip), "accept", "table ip filters only IPv4");
+        let inet = "table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t}\n}\n";
+        assert_eq!(nft_v6_policy(inet), "drop");
+        assert_eq!(ip6tables_policy(":INPUT ACCEPT [0:0]\n"), "accept");
+        assert_eq!(ip6tables_policy(":INPUT DROP [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT\n"), "drop");
+        assert_eq!(ip6tables_policy(":INPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT\n-A INPUT -j DROP\n"), "drop");
+    }
+
+    #[test]
+    fn listener_verdicts() {
+        let fw = |v6: &str, global: bool| Firewall {
+            backend: "ufw".into(), active: true, input_policy: "drop".into(), allowed_ports: vec![22], v6_policy: v6.into(),
+            ipv6_global: if global { vec!["2001:db8::2".into()] } else { vec![] }, ..Default::default()
+        };
+        assert_eq!(listener_firewall("public", "::", 8090, &fw("accept", true)), "allowed", "ufw IPV6=no: v6 open");
+        assert_eq!(listener_firewall("public", "::", 8090, &fw("drop", true)), "blocked");
+        assert_eq!(listener_firewall("public", "::", 8090, &fw("accept", false)), "blocked", "no global v6 address");
+        assert_eq!(listener_firewall("public", "0.0.0.0", 8090, &fw("accept", true)), "blocked", "IPv4 socket");
+        assert_eq!(listener_firewall("public", "::", 22, &fw("accept", true)), "allowed");
+        assert_eq!(listener_firewall("local", "::1", 8090, &fw("accept", true)), "-");
+        // old agent / unknown v6: unchanged behaviour
+        assert_eq!(listener_firewall("public", "::", 8090, &fw("", true)), "blocked");
     }
 }

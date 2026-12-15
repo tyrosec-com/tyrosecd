@@ -27,9 +27,10 @@ pub fn check(ctx: &mut Ctx, apps: &[App]) {
     if apps.iter().any(|a| !matches!(a.kind.as_str(), "Next.js" | "Nuxt")) && ctx.cfg.sysroot == "/" {
         for (check, sev, title, path, detail) in crate::harden::php_ini() {
             match check {
-                "php_display_errors" => ctx.add(sev, Category::Web, "php_display_errors", title, Some(path), Some(detail)),
-                "php_expose" => ctx.add(sev, Category::Web, "php_expose", title, Some(path), Some(detail)),
-                _ => ctx.add(sev, Category::Web, "php_exec_functions", title, Some(path), Some(detail)),
+                "php_display_errors" => ctx.add(sev, Category::Hardening, "php_display_errors", title, Some(path), Some(detail)),
+                "php_expose" => ctx.add(sev, Category::Hardening, "php_expose", title, Some(path), Some(detail)),
+                "php_xdebug" => ctx.add(sev, Category::Hardening, "php_xdebug", title, Some(path), Some(detail)),
+                _ => ctx.add(sev, Category::Hardening, "php_exec_functions", title, Some(path), Some(detail)),
             }
         }
     }
@@ -41,9 +42,20 @@ pub fn check(ctx: &mut Ctx, apps: &[App]) {
         for f in findings(a).into_iter().chain(crate::harden::findings(a, &conf)) {
             // WordPress and WooCommerce share root and configuration: report each file once
             if done.insert(format!("{}|{}", f.check, f.path)) {
-                ctx.add(f.severity, Category::Web, f.check, f.title, Some(f.path), Some(f.detail));
+                ctx.add(f.severity, category_of(f.check), f.check, f.title, Some(f.path), Some(f.detail));
             }
         }
+    }
+}
+
+/// Category of an application finding (plan 0.9.17, table 2.5): hardening recommendations never count as a compromise
+/// and never raise an alert; reachable credentials count as exposure; everything else stays web code.
+pub fn category_of(check: &str) -> Category {
+    match check {
+        "wp_file_edit_enabled" | "uploads_php_allowed" | "magento_admin_default_path" | "app_config_writable" | "app_debug_mode" => Category::Hardening,
+        "env_in_webroot" | "nextcloud_config_readable" | "roundcube_config_readable" => Category::Exposure,
+        "roundcube_default_key" => Category::Hardening,
+        _ => Category::Web,
     }
 }
 
@@ -63,6 +75,9 @@ pub fn findings(a: &App) -> Vec<AppFinding> {
     debug_mode(a, root, &mut out);
     install_tool(a, root, &mut out);
     config_writable(a, root, &mut out);
+    if a.kind == "Roundcube" {
+        roundcube(a, root, &mut out);
+    }
     if let Some(f) = vendor_changed(a, root, VENDOR_MAX_FILES) {
         out.push(f);
     }
@@ -260,10 +275,22 @@ fn debug_mode(a: &App, root: &Path, out: &mut Vec<AppFinding>) {
                 out.push(debug_finding(a, &p, "debug=true"));
             }
         }
-        "Nextcloud" => {
+        "Nextcloud" | "ownCloud" => {
             let p = root.join("config/config.php");
             if read_small(&p, SMALL).and_then(|s| php_kv(&strip_php_comments(&s), "debug")).map(|v| truthy(&v)).unwrap_or(false) {
                 out.push(debug_finding(a, &p, "debug=true"));
+            }
+        }
+        "Roundcube" => {
+            let Some(conf) = rc_config(root) else { return };
+            let Some(php) = rc_php(&conf) else { return };
+            let on: Vec<String> = RC_DEBUG_SWITCHES.iter().filter(|k| rc_value(&php, k) == Some(RcVal::Bool(true))).map(|k| format!("{k}=true")).collect();
+            if !on.is_empty() {
+                let mut f = debug_finding(a, &conf, &on.join(", "));
+                if on.iter().any(|k| k.starts_with("imap_debug") || k.starts_with("smtp_debug")) {
+                    f.detail.push_str("\nimap_debug/smtp_debug log the conversation with the mail server including the login – the log then holds passwords.");
+                }
+                out.push(f);
             }
         }
         _ => {}
@@ -350,7 +377,109 @@ fn install_tool(a: &App, root: &Path, out: &mut Vec<AppFinding>) {
                 out.push(install_finding(a, &rec, "Installer file"));
             }
         }
+        "Roundcube" => {
+            // only the switch counts: `installer/` is part of every tarball and answers nothing while `enable_installer` is false
+            if let Some(conf) = rc_config(root) {
+                if rc_php(&conf).and_then(|php| rc_value(&php, "enable_installer")) == Some(RcVal::Bool(true)) {
+                    out.push(AppFinding {
+                        severity: Severity::High,
+                        check: "app_install_tool",
+                        title: format!("Installation tool accessible: {}", a.kind),
+                        path: s(&conf),
+                        detail: format!("enable_installer=true in {} – the web installer can show and change the configuration.", conf.display()),
+                    });
+                }
+            }
+        }
         _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Roundcube (B5.3): configuration `config/config.inc.php` (Debian/EPEL: `config` points to `/etc/roundcube[mail]`)
+
+/// Public default of `des_key` (`config/defaults.inc.php` and `config.inc.php.sample`, Roundcube 1.3–1.7)
+const RC_DEFAULT_DES_KEY: &str = "rcmail-!24ByteDESkey*Str";
+
+/// Debug switches of Roundcube (`false` in the defaults; `debug_level`/`devel_mode` do not exist in 1.4+)
+const RC_DEBUG_SWITCHES: &[&str] =
+    &["sql_debug", "imap_debug", "smtp_debug", "ldap_debug", "memcache_debug", "redis_debug", "session_debug", "apc_debug", "apcu_debug", "oauth_debug"];
+
+/// Value of a `$config['key'] = …;` assignment
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RcVal {
+    Str(String),
+    Bool(bool),
+    /// anything that is no plain literal (expression, `getenv()`, interpolated string, array): no statement possible
+    Other,
+}
+
+/// Last assignment of `$config['key']` in comment-free PHP (PHP: the last one wins)
+pub fn rc_value(php: &str, key: &str) -> Option<RcVal> {
+    let re = Regex::new(&format!(r#"\$config\s*\[\s*['"]{}['"]\s*\]\s*=\s*([^;=>][^;]*);"#, regex::escape(key))).ok()?;
+    let c = re.captures_iter(php).last()?;
+    let v = c[1].trim();
+    let bytes = v.as_bytes();
+    Some(if v.eq_ignore_ascii_case("true") {
+        RcVal::Bool(true)
+    } else if v.eq_ignore_ascii_case("false") {
+        RcVal::Bool(false)
+    } else if v.len() >= 2 && bytes[0] == b'\'' && bytes[v.len() - 1] == b'\'' && !v[1..v.len() - 1].contains('\'') {
+        RcVal::Str(v[1..v.len() - 1].to_string())
+    } else if v.len() >= 2 && bytes[0] == b'"' && bytes[v.len() - 1] == b'"' && !v[1..v.len() - 1].contains(['"', '$', '{']) {
+        RcVal::Str(v[1..v.len() - 1].to_string())
+    } else {
+        RcVal::Other
+    })
+}
+
+/// Configuration file of a Roundcube installation: `<root>/config/config.inc.php` (a link is followed to a regular
+/// file); for package roots (`/usr/share`, `/usr/lib`) additionally `/etc/roundcube`, `/etc/roundcubemail`
+fn rc_config(root: &Path) -> Option<PathBuf> {
+    let pkg = root.starts_with("/usr/share") || root.starts_with("/usr/lib");
+    rc_config_in(root, if pkg { &["/etc/roundcube", "/etc/roundcubemail"] } else { &[] })
+}
+
+fn rc_config_in(root: &Path, etc: &[&str]) -> Option<PathBuf> {
+    std::iter::once(root.join("config/config.inc.php")).chain(etc.iter().map(|e| Path::new(e).join("config.inc.php"))).find(|p| file(p))
+}
+
+fn rc_php(conf: &Path) -> Option<String> {
+    read_small(conf, SMALL).map(|t| strip_php_comments(&t))
+}
+
+fn roundcube(a: &App, root: &Path, out: &mut Vec<AppFinding>) {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(conf) = rc_config(root) else { return };
+    // R4: the file holds the database password, des_key and the mail server access
+    if let Ok(m) = std::fs::metadata(&conf) {
+        let mode = m.permissions().mode() & 0o7777;
+        if m.is_file() && mode & 0o004 != 0 {
+            out.push(AppFinding {
+                severity: Severity::Medium,
+                check: "roundcube_config_readable",
+                title: format!("{} configuration readable by all users", a.kind),
+                path: s(&conf),
+                detail: format!("Mode {mode:04o} on {} – every user and every process on the server can read the database password and the secret key.\nFix: chmod 0640 {} (owner: web server user)", conf.display(), conf.display()),
+            });
+        }
+    }
+    // R2: the default `des_key` is public; it protects the mail password kept in the session
+    let Some(php) = rc_php(&conf) else { return };
+    let includes = php.contains("include") || php.contains("require");
+    let default_key = match rc_value(&php, "des_key") {
+        Some(RcVal::Str(k)) => k == RC_DEFAULT_DES_KEY,
+        Some(_) => false,
+        None => !includes, // not set: the default applies (an included file may set it: then no statement)
+    };
+    if default_key {
+        out.push(AppFinding {
+            severity: Severity::Medium,
+            check: "roundcube_default_key",
+            title: format!("{} uses the public default encryption key", a.kind),
+            path: s(&conf),
+            detail: format!("des_key in {} is the default value of Roundcube (or not set) – the key that protects the mail password stored in the session is publicly known.\nFix: set a random 24-character des_key and restart the sessions.", conf.display()),
+        });
     }
 }
 
@@ -365,7 +494,8 @@ fn config_files(kind: &str) -> &'static [&'static str] {
         "TYPO3" => &["typo3conf/LocalConfiguration.php", "public/typo3conf/LocalConfiguration.php", "config/system/settings.php", "typo3conf/system/settings.php"],
         "Joomla" => &["configuration.php"],
         "Drupal" => &["sites/default/settings.php"],
-        "Nextcloud" => &["config/config.php"],
+        "Nextcloud" | "ownCloud" => &["config/config.php"],
+        "Roundcube" => &["config/config.inc.php"],
         "PrestaShop" => &["app/config/parameters.php", "config/settings.inc.php"],
         "Shopware 5" => &["config.php"],
         "JTL-Shop" => &["includes/config.JTL-Shop.ini.php"],
@@ -697,5 +827,165 @@ mod tests {
         assert_eq!(php_kv("\"MAGE_MODE\"=>\"default\"", "MAGE_MODE").as_deref(), Some("default"));
         assert_eq!(php_kv("'MAGE_MODE'", "MAGE_MODE"), None);
         assert_eq!(strip_php_comments("a\n/* x\n y */b\n  // c\n# d\ne"), "a\nb\ne");
+    }
+
+    // ---- B5.3 Roundcube ----
+
+    fn rc_app(root: &Path, conf: &str, mode: u32) -> App {
+        let p = w(root, "config/config.inc.php", conf);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        w(root, "program/include/iniset.php", "<?php define('RCMAIL_VERSION', '1.6.9');");
+        std::fs::create_dir_all(root.join("program/lib/Roundcube")).unwrap();
+        crate::app::detect_dir(root).into_iter().find(|a| a.kind == "Roundcube").unwrap()
+    }
+    const RC_OK: &str = "<?php\n$config = [];\n$config['db_dsnw'] = 'mysql://roundcube:CANARY-DB-PW@localhost/roundcubemail';\n$config['des_key'] = 'CANARY-OWN-KEY-24-chars!';\n$config['imap_host'] = 'localhost:143';\n";
+
+    #[test]
+    fn roundcube_value_parser() {
+        let p = strip_php_comments("<?php\n$config['a'] = true;\n$config[\"b\"]=FALSE;\n$config['c'] = 'x y';\n$config['d'] = getenv('K');\n$config['e'] = \"in$ter\";\n$config['f'] = 'p';\n$config['f'] = 'q';\n$config['g'] == 1;\n// $config['h'] = true;\n$config['i'] = [1,2];\n");
+        assert_eq!(rc_value(&p, "a"), Some(RcVal::Bool(true)));
+        assert_eq!(rc_value(&p, "b"), Some(RcVal::Bool(false)));
+        assert_eq!(rc_value(&p, "c"), Some(RcVal::Str("x y".into())));
+        assert_eq!(rc_value(&p, "d"), Some(RcVal::Other));
+        assert_eq!(rc_value(&p, "e"), Some(RcVal::Other));
+        assert_eq!(rc_value(&p, "f"), Some(RcVal::Str("q".into())), "last assignment wins");
+        assert_eq!(rc_value(&p, "g"), None);
+        assert_eq!(rc_value(&p, "h"), None);
+        assert_eq!(rc_value(&p, "i"), Some(RcVal::Other));
+        assert_eq!(rc_value(&p, "zzz"), None);
+    }
+
+    #[test]
+    fn roundcube_clean_installation_has_no_finding() {
+        let t = tempfile::tempdir().unwrap();
+        let a = rc_app(t.path(), RC_OK, 0o640);
+        std::fs::create_dir_all(t.path().join("installer")).unwrap();
+        std::fs::write(t.path().join("installer/index.php"), "<?php").unwrap();
+        assert!(findings(&a).is_empty(), "{:?}", findings(&a));
+        let t = tempfile::tempdir().unwrap();
+        let a = rc_app(t.path(), RC_OK, 0o600);
+        assert!(findings(&a).is_empty());
+    }
+
+    #[test]
+    fn roundcube_installer_switch() {
+        for (conf, hit) in [
+            ("$config['enable_installer'] = true;", true),
+            ("$config['enable_installer'] = TRUE;", true),
+            ("$config['enable_installer'] = false;", false),
+            ("// $config['enable_installer'] = true;", false),
+            ("/* $config['enable_installer'] = true; */", false),
+            ("$config['enable_installer'] = true;\n$config['enable_installer'] = false;", false),
+            ("$config['enable_installer'] = env('X');", false),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let a = rc_app(t.path(), &format!("<?php\n$config['des_key'] = 'CANARY-OWN-KEY-24-chars!';\n{conf}\n"), 0o640);
+            let f = findings(&a);
+            assert_eq!(checks(&f).contains(&"app_install_tool"), hit, "{conf}: {f:?}");
+            if hit {
+                assert_eq!(f[0].severity, Severity::High);
+                assert_eq!(f[0].title, "Installation tool accessible: Roundcube");
+            }
+        }
+    }
+
+    #[test]
+    fn roundcube_default_key() {
+        let hit = |conf: &str| {
+            let t = tempfile::tempdir().unwrap();
+            let a = rc_app(t.path(), conf, 0o640);
+            findings(&a).into_iter().filter(|f| f.check == "roundcube_default_key").collect::<Vec<_>>()
+        };
+        let f = hit("<?php\n$config['des_key'] = 'rcmail-!24ByteDESkey*Str';\n");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].severity, Severity::Medium);
+        assert!(!f[0].detail.contains("rcmail-!24"), "the value never appears in the detail");
+        assert_eq!(category_of("roundcube_default_key"), Category::Hardening);
+        assert_eq!(hit("<?php\n$config['db_dsnw'] = 'x';\n").len(), 1, "not set = default applies");
+        assert!(hit("<?php\n$config['des_key'] = 'CANARY-OWN-KEY-24-chars!';\n").is_empty());
+        assert!(hit("<?php\n$config['des_key'] = getenv('RC_KEY');\n").is_empty(), "not judgeable");
+        assert!(hit("<?php\ninclude_once('/etc/roundcube/secret.php');\n").is_empty(), "key may come from an included file");
+        assert!(hit("<?php\n// $config['des_key'] = 'rcmail-!24ByteDESkey*Str';\n$config['des_key'] = 'CANARY-OWN-KEY-24-chars!';\n").is_empty());
+    }
+
+    #[test]
+    fn roundcube_debug_switches() {
+        for k in ["sql_debug", "imap_debug", "smtp_debug", "ldap_debug", "memcache_debug", "redis_debug", "session_debug"] {
+            let t = tempfile::tempdir().unwrap();
+            let a = rc_app(t.path(), &format!("<?php\n$config['des_key'] = 'CANARY-OWN-KEY-24-chars!';\n$config['{k}'] = true;\n"), 0o640);
+            let f = findings(&a);
+            assert_eq!(checks(&f), vec!["app_debug_mode"], "{k}");
+            assert!(f[0].detail.contains(&format!("{k}=true in ")), "{}", f[0].detail);
+            assert_eq!(f[0].detail.contains("passwords"), k == "imap_debug" || k == "smtp_debug", "{k}");
+            assert_eq!(category_of("app_debug_mode"), Category::Hardening);
+        }
+        let t = tempfile::tempdir().unwrap();
+        let a = rc_app(t.path(), "<?php\n$config['des_key'] = 'CANARY-OWN-KEY-24-chars!';\n$config['imap_debug'] = false;\n$config['sql_debug'] = 0;\n", 0o640);
+        assert!(findings(&a).is_empty());
+    }
+
+    #[test]
+    fn roundcube_config_permissions_and_canaries() {
+        for (mode, readable, writable) in [(0o644, true, false), (0o640, false, false), (0o600, false, false), (0o660, false, false), (0o666, true, true)] {
+            let t = tempfile::tempdir().unwrap();
+            let a = rc_app(t.path(), RC_OK, mode);
+            let f = findings(&a);
+            assert_eq!(checks(&f).contains(&"roundcube_config_readable"), readable, "{mode:o}");
+            assert_eq!(checks(&f).contains(&"app_config_writable"), writable, "{mode:o}");
+            for x in &f {
+                let all = format!("{} {} {}", x.title, x.path, x.detail);
+                assert!(!all.contains("CANARY"), "secret value in finding: {all}");
+            }
+        }
+        assert_eq!(category_of("roundcube_config_readable"), Category::Exposure);
+        // the finding names the file, severity medium
+        let t = tempfile::tempdir().unwrap();
+        let a = rc_app(t.path(), RC_OK, 0o644);
+        let f = findings(&a);
+        let r = f.iter().find(|f| f.check == "roundcube_config_readable").unwrap();
+        assert_eq!(r.severity, Severity::Medium);
+        assert!(r.path.ends_with("config/config.inc.php"));
+    }
+
+    #[test]
+    fn roundcube_package_config_lookup() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("share");
+        std::fs::create_dir_all(&root).unwrap();
+        let etc = t.path().join("etc");
+        w(&etc, "config.inc.php", RC_OK);
+        assert_eq!(rc_config_in(&root, &[]), None, "ordinary installations never look into /etc");
+        assert_eq!(rc_config_in(&root, &[etc.to_str().unwrap()]), Some(etc.join("config.inc.php")));
+        // a link to the config directory (Debian layout) is followed
+        std::os::unix::fs::symlink(&etc, root.join("config")).unwrap();
+        assert_eq!(rc_config_in(&root, &[]), Some(root.join("config/config.inc.php")));
+        // no config at all (fresh tarball): no finding, no error
+        let t2 = tempfile::tempdir().unwrap();
+        w(t2.path(), "program/include/iniset.php", "<?php define('RCMAIL_VERSION', '1.6.9');");
+        std::fs::create_dir_all(t2.path().join("program/lib/Roundcube")).unwrap();
+        let a = crate::app::detect_dir(t2.path()).remove(0);
+        assert!(findings(&a).is_empty());
+        // FIFO as configuration: nothing read, nothing blocks
+        let t3 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t3.path().join("config")).unwrap();
+        let c = std::ffi::CString::new(t3.path().join("config/config.inc.php").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        assert_eq!(rc_config_in(t3.path(), &[]), None);
+    }
+
+    /// Lab (manual, in a throw-away container with a real Roundcube tarball): `RC_LAB_ROOT=/var/www/rc cargo test -- --ignored rc_lab --nocapture`
+    #[test]
+    #[ignore]
+    fn rc_lab() {
+        let Ok(root) = std::env::var("RC_LAB_ROOT") else { return };
+        let apps = crate::app::detect(&[std::env::var("RC_LAB_WEBROOT").unwrap_or_else(|_| root.clone())]);
+        println!("LAB apps: {:?}", apps.iter().map(|a| (a.kind.clone(), a.version.clone(), a.root.clone(), a.cache.clone())).collect::<Vec<_>>());
+        for a in &apps {
+            let f = findings(a);
+            println!("LAB findings: {}", f.len());
+            for x in f {
+                println!("LAB finding: {} {:?} {} | {}", x.check, x.severity, x.title, x.detail.lines().next().unwrap_or(""));
+            }
+        }
     }
 }

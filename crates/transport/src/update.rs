@@ -291,28 +291,97 @@ pub fn apply(base: &str, m: &Manifest, data_dir: &str) -> Result<()> {
         bail!("checksum of {name} does not match – update rejected");
     }
     let exe = std::env::current_exe()?.canonicalize()?;
+    install(&exe, &bin, &m.version, data_dir)
+}
+
+/// Free space (bytes) available to non-root users on the file system of `dir`; `None` if unknown
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: st is filled by the kernel, c is a valid C string
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+fn sha256_file(p: &std::path::Path) -> Result<String> {
+    let mut f = std::fs::File::open(p)?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Put the verified program `bin` (version `version`) in place of `exe`. A failure (disk full, aborted write, program does
+/// not report the version) leaves no files of this update behind (`tyrosecd.new`, `tyrosecd.prev.tmp`), the running program and
+/// an existing complete `tyrosecd.prev` stay untouched; `tyrosecd.prev` is only replaced by a copy that was verified (size and
+/// checksum equal to the running program). Only our own names in the program folder are touched. (A2-6, E1 finding 2)
+pub(crate) fn install(exe: &std::path::Path, bin: &[u8], version: &str, data_dir: &str) -> Result<()> {
     let dir = exe.parent().ok_or_else(|| anyhow!("program directory"))?;
     let new = dir.join("tyrosecd.new");
     let prev = dir.join("tyrosecd.prev");
-    std::fs::write(&new, &bin)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+    let prev_tmp = dir.join("tyrosecd.prev.tmp");
+    let marker_path = format!("{data_dir}/update.json");
+    // leftovers of an earlier aborted attempt (older versions did not clean up)
+    let _ = std::fs::remove_file(&new);
+    let _ = std::fs::remove_file(&prev_tmp);
+    let exe_len = std::fs::metadata(exe)?.len();
+    // not enough room for the new program plus the safety copy: do nothing (and say why)
+    if let Some(free) = free_space(dir) {
+        let need = bin.len() as u64 + exe_len + (1 << 20);
+        if free < need {
+            bail!("not enough free space in {} ({} KiB free, {} KiB needed) – update postponed", dir.display(), free / 1024, need / 1024);
+        }
     }
-    // the program must itself report the manifest's version (no old program under a new version number)
-    if let Err(e) = binary_version_matches(&new, &m.version) {
+    let cleanup = || {
         let _ = std::fs::remove_file(&new);
+        let _ = std::fs::remove_file(&prev_tmp);
+    };
+    let staged = (|| -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&new, bin)?;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+        if std::fs::metadata(&new)?.len() != bin.len() as u64 {
+            bail!("new program was written incompletely – update rejected");
+        }
+        // the program must itself report the manifest's version (no old program under a new version number)
+        binary_version_matches(&new, version)?;
+        // safety copy of the running program, complete or not at all
+        std::fs::copy(exe, &prev_tmp)?;
+        if std::fs::metadata(&prev_tmp)?.len() != exe_len || sha256_file(&prev_tmp)? != sha256_file(exe)? {
+            bail!("copy of the running program is incomplete – update postponed");
+        }
+        std::fs::rename(&prev_tmp, &prev)?;
+        let marker = Marker {
+            from: AGENT_VERSION.into(),
+            to: version.to_string(),
+            ts: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            attempts: 0,
+        };
+        if let Err(e) = std::fs::write(&marker_path, serde_json::to_vec(&marker)?) {
+            let _ = std::fs::remove_file(&marker_path); // partial marker
+            return Err(e.into());
+        }
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        cleanup();
         return Err(e);
     }
-    std::fs::copy(&exe, &prev)?;
-    let marker = Marker {
-        from: AGENT_VERSION.into(),
-        to: m.version.clone(),
-        ts: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-        attempts: 0,
-    };
-    std::fs::write(format!("{data_dir}/update.json"), serde_json::to_vec(&marker)?)?;
-    std::fs::rename(&new, &exe)?; // atomic within the same directory
+    if let Err(e) = std::fs::rename(&new, exe) {
+        // atomic within the same directory
+        cleanup();
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -435,6 +504,94 @@ mod tests {
         let fail = script("fail", "exit 1");
         assert!(binary_version_matches(&fail, "0.4.10").is_err());
         assert!(binary_version_matches(&d.path().join("missing"), "0.4.10").is_err());
+    }
+
+    fn prog(version: &str) -> Vec<u8> {
+        format!("#!/bin/sh
+[ \"$1\" = \"--version\" ] && echo \"tyrosecd {version}\"
+").into_bytes()
+    }
+    fn names(d: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    /// A2-6: normal update leaves exactly program + verified safety copy; failures leave nothing of themselves behind
+    #[test]
+    fn install_cleans_up_and_keeps_a_complete_prev() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let bindir = t.path().join("bin");
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&bindir).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let exe = bindir.join("tyrosecd");
+        std::fs::write(&exe, prog("0.9.15")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dd = data.to_str().unwrap();
+        // leftovers of an earlier failed update (old versions): .new and a truncated .prev
+        std::fs::write(bindir.join("tyrosecd.new"), b"half").unwrap();
+        std::fs::write(bindir.join("tyrosecd.prev"), b"#!/bi").unwrap();
+        // a program that reports another version: rejected, no .new left, the old (even if odd) .prev is not overwritten
+        let e = install(&exe, &prog("0.9.99"), "0.9.16", dd).unwrap_err().to_string();
+        assert!(e.contains("update rejected"), "{e}");
+        assert_eq!(names(&bindir), vec!["tyrosecd", "tyrosecd.prev"]);
+        assert_eq!(std::fs::read(bindir.join("tyrosecd.prev")).unwrap(), b"#!/bi", "prev untouched on failure");
+        assert_eq!(std::fs::read(&exe).unwrap(), prog("0.9.15"));
+        assert!(!data.join("update.json").exists());
+        // success: program replaced, complete prev = the old program, marker written, no temp files
+        install(&exe, &prog("0.9.16"), "0.9.16", dd).unwrap();
+        assert_eq!(names(&bindir), vec!["tyrosecd", "tyrosecd.prev"]);
+        assert_eq!(std::fs::read(&exe).unwrap(), prog("0.9.16"));
+        assert_eq!(std::fs::read(bindir.join("tyrosecd.prev")).unwrap(), prog("0.9.15"));
+        let mk: Marker = serde_json::from_slice(&std::fs::read(data.join("update.json")).unwrap()).unwrap();
+        assert_eq!(mk.to, "0.9.16");
+        // a failing second update keeps the complete prev of the first
+        std::fs::remove_file(data.join("update.json")).unwrap();
+        assert!(install(&exe, b"#!/bin/sh
+exit 1
+", "0.9.17", dd).is_err());
+        assert_eq!(names(&bindir), vec!["tyrosecd", "tyrosecd.prev"]);
+        assert_eq!(std::fs::read(bindir.join("tyrosecd.prev")).unwrap(), prog("0.9.15"));
+        assert_eq!(std::fs::read(&exe).unwrap(), prog("0.9.16"));
+        // other files in the program folder are never touched
+        std::fs::write(bindir.join("tyrosecd.keep"), b"x").unwrap();
+        let _ = install(&exe, b"junk", "0.9.17", dd);
+        assert!(bindir.join("tyrosecd.keep").exists());
+    }
+
+    /// A2-6 on a real small file system (set `A2_SMALLFS` to a directory on a tiny tmpfs; the Docker test does that)
+    #[test]
+    fn install_on_a_full_disk_leaves_nothing_behind() {
+        let Ok(base) = std::env::var("A2_SMALLFS") else { return };
+        use std::os::unix::fs::PermissionsExt;
+        let bindir = std::path::PathBuf::from(&base).join(format!("bin-{}", std::process::id()));
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&bindir).unwrap();
+        let exe = bindir.join("tyrosecd");
+        // the running program is large (like the real one); the tmpfs holds it but not a second program plus a copy
+        let mut old = prog("0.9.15");
+        old.extend(std::iter::repeat(b'#').take(400 * 1024));
+        std::fs::write(&exe, &old).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let free = free_space(&bindir).unwrap();
+        // fill the disk until about 600 KiB are left: new (400 KiB) fits, the safety copy (400 KiB) does not
+        let filler = bindir.join("filler");
+        std::fs::write(&filler, vec![0u8; free.saturating_sub(600 * 1024) as usize]).unwrap();
+        let mut newbin = prog("0.9.16");
+        newbin.extend(std::iter::repeat(b'#').take(400 * 1024));
+        let before = names(&bindir);
+        let e = install(&exe, &newbin, "0.9.16", data.path().to_str().unwrap()).unwrap_err().to_string();
+        assert!(e.contains("not enough free space") || e.contains("No space"), "{e}");
+        assert_eq!(names(&bindir), before, "no .new / .prev.tmp / .prev left on the full disk");
+        assert_eq!(std::fs::read(&exe).unwrap(), old);
+        // without the pre-check a write error in the middle must clean up as well: shrink the filler so the check passes but the copy fails
+        std::fs::write(&filler, vec![0u8; free.saturating_sub(900 * 1024) as usize]).unwrap();
+        let _ = install(&exe, &newbin, "0.9.16", data.path().to_str().unwrap());
+        let after = names(&bindir);
+        assert!(!after.iter().any(|n| n.ends_with(".new") || n.ends_with(".tmp")), "{after:?}");
+        let _ = std::fs::remove_dir_all(&bindir);
     }
 }
 

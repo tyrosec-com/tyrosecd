@@ -28,6 +28,23 @@ pub fn in_isolation() -> bool {
     DEPTH.with(|d| d.get() > 0)
 }
 
+/// Run `f` on behalf of another thread: a panic is caught (the hook stays quiet) and returned as text; the caller raises it
+/// again in its own context, where `isolated` or the abort hook decide as usual.
+pub fn catching<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    DEPTH.with(|d| d.set(d.get() + 1));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    match r {
+        Ok(v) => Ok(v),
+        Err(payload) => {
+            let msg = LAST.with(|l| std::mem::take(&mut *l.borrow_mut()));
+            let msg = if msg.is_empty() { payload_text(payload.as_ref()) } else { msg };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+            Err(msg)
+        }
+    }
+}
+
 /// Run `f`; if it panics, count it, log it (rate limited) and return `None` instead of ending the agent.
 /// Only for processing of a single untrusted item – the closure must not leave shared state half-changed.
 pub fn isolated<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {

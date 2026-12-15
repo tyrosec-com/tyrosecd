@@ -1458,6 +1458,50 @@ mod tests {
         assert!(p.process(Input { op: Op::Create, ..input(&l.to_string_lossy()) }));
         assert!(out.lock().unwrap().pop().unwrap().content.is_none());
     }
+    /// A1 (F2): a diff base made with the old redaction rules must never leave the host as a patch after an update
+    #[test]
+    fn old_base_is_not_used_after_a_rule_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = dir.path().join("s.redb").to_string_lossy().into_owned();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let f = root.join("conf.yml");
+        let path = f.to_string_lossy().into_owned();
+        let old = b"name: shop
+legacy_line: kanarie-plain-77
+";
+        {
+            let st = State::open(&sp, 4, 1 << 20).unwrap();
+            let h = hash_from_hex(&hash::hash_bytes(Algo::Sha256, old));
+            assert!(st.blob_put(&h, old));
+            let meta = FileMeta { size: old.len() as u64, mode: 0o100644, uid: 0, gid: 0, ino: 1, mtime_ns: 1, ctime_ns: 1, caps: None };
+            st.put(&path, Entry { hash: h, stored: Some(h), meta });
+            st.flush(true).unwrap();
+            st.test_set_rules_version(1);
+        }
+        let st = State::open(&sp, 4, 1 << 20).unwrap();
+        let glob = format!("{}/**", root.display());
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let p = Processor::new(Arc::new(Policy::new(&[(glob, ContentMode::Full)])), st, Box::new(Collect(out.clone())), Algo::Sha256);
+        std::fs::write(&f, b"name: shop
+new: 1
+").unwrap();
+        assert!(p.process(input(&path)));
+        let ev = out.lock().unwrap().pop().unwrap();
+        assert!(ev.patch.is_none(), "no patch against the old base");
+        assert!(ev.note.clone().unwrap_or_default().contains("no_base"), "{:?}", ev.note);
+        assert_eq!(String::from_utf8(ev.content.clone().unwrap()).unwrap(), "name: shop
+new: 1
+");
+        assert!(!ev.diff.clone().unwrap_or_default().contains("kanarie-plain-77"));
+        // the next change is a normal diff again (base is new)
+        std::fs::write(&f, b"name: shop
+new: 2
+").unwrap();
+        assert!(p.process(input(&path)));
+        let ev = out.lock().unwrap().pop().unwrap();
+        assert!(ev.patch.is_some() && ev.content.is_none());
+    }
     #[test]
     fn short_lived_temp_files_not_reported() {
         assert!(is_temp_path("/tmp/tmp.abc123"));

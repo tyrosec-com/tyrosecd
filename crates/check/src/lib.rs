@@ -2,18 +2,33 @@
 //! Runs without the central server; compares against external references (WordPress.org)
 //! plus a local inventory. Result: findings with severity + a "please confirm" list.
 
+pub mod acctfiles;
 pub mod app;
+pub mod appextra;
+pub mod certage;
+pub mod ci;
 pub mod apphard;
 pub mod composer;
 pub mod docker;
+pub mod exposure;
 pub mod gitindex;
+pub mod ocirt;
 pub mod harden;
+pub mod k8s;
+pub mod mailexim;
 pub mod pkg;
 pub mod persistence;
 pub mod plugins;
+pub mod protect;
+pub mod rootexec;
+pub mod scriptsec;
+pub mod secrets;
+pub mod svcconf;
 pub mod system;
 pub mod timeline;
 pub mod web;
+pub mod webconf;
+pub mod webhard;
 pub mod wordpress;
 pub mod wpthemes;
 /// Safe reading under foreign roots (containers) – for crates without a direct dependency on tyrosd-core
@@ -40,6 +55,10 @@ pub enum Category {
     Runtime,
     Network,
     History,
+    /// Recommendations (PHP settings, web server, …) – never an alert, traffic light at most yellow
+    Hardening,
+    /// Things reachable that should not be: admin interfaces, services without a password, debug ports, readable secrets
+    Exposure,
 }
 
 impl Category {
@@ -51,10 +70,12 @@ impl Category {
             Category::Runtime => "Running state",
             Category::Network => "Network",
             Category::History => "History",
+            Category::Hardening => "Hardening",
+            Category::Exposure => "Exposure",
         }
     }
-    pub fn all() -> [Category; 6] {
-        [Category::Web, Category::Persistence, Category::Binaries, Category::Runtime, Category::Network, Category::History]
+    pub fn all() -> [Category; 8] {
+        [Category::Web, Category::Persistence, Category::Binaries, Category::Runtime, Category::Network, Category::History, Category::Hardening, Category::Exposure]
     }
 }
 
@@ -170,10 +191,13 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn add(&mut self, severity: Severity, category: Category, check: &'static str, title: impl Into<String>, path: Option<String>, detail: Option<String>) {
+        // K0: no secret value in a report, whatever the check passes in (cron lines, unit lines, command lines)
+        let detail = detail.map(|d| secrets::mask_text(&d));
         self.report.findings.push(Finding { severity, category, check, title: title.into(), path, detail });
     }
     pub fn confirm(&mut self, kind: &'static str, path: impl Into<String>, value: impl Into<String>) {
-        self.report.confirm.push(ConfirmItem { kind, path: path.into(), value: value.into() });
+        let value: String = value.into();
+        self.report.confirm.push(ConfirmItem { kind, path: path.into(), value: secrets::mask_text(&value) });
     }
     pub fn stat(&mut self, k: &str, v: impl Into<serde_json::Value>) {
         self.report.stats.insert(k.to_string(), v.into());
@@ -264,7 +288,17 @@ pub fn run(mut cfg: CheckConfig) -> Report {
     }
     web::check(&mut ctx);
     persistence::check(&mut ctx);
+    rootexec::check(&mut ctx);
     system::check(&mut ctx);
+    webhard::check_all(&mut ctx);
+    exposure::check_tools(&mut ctx);
+    let pw_files = scriptsec::check(&mut ctx);
+    secrets::check(&mut ctx, &apps, &pw_files);
+    ci::check(&mut ctx);
+    ocirt::check(&mut ctx);
+    acctfiles::check(&mut ctx);
+    certage::check(&mut ctx);
+    protect::check(&mut ctx);
     timeline::check(&mut ctx);
 
     // sort: most severe first
@@ -277,9 +311,10 @@ pub fn run(mut cfg: CheckConfig) -> Report {
                 counts[f.severity as usize] += 1;
             }
             // traffic light; the central stores it as before (it maps red/yellow/green)
-            let light = if counts[4] + counts[3] > 0 {
+            // hardening recommendations never turn the light red
+            let light = if counts[4] + counts[3] > 0 && *c != Category::Hardening {
                 "red"
-            } else if counts[2] > 0 {
+            } else if counts[2] > 0 || (*c == Category::Hardening && counts[4] + counts[3] > 0) {
                 "yellow"
             } else {
                 "green"
@@ -309,7 +344,7 @@ pub fn render_text(r: &Report, max_findings: usize) -> String {
             c.label, c.counts[4], c.counts[3], c.counts[2], c.counts[1]
         );
     }
-    let relevant: Vec<&Finding> = r.findings.iter().filter(|f| f.severity >= Severity::Medium).collect();
+    let relevant: Vec<&Finding> = r.findings.iter().filter(|f| f.severity >= Severity::Medium && f.category != Category::Hardening).collect();
     let _ = writeln!(s, "\nFindings (medium and above): {}", relevant.len());
     for f in relevant.iter().take(max_findings) {
         let sev = match f.severity {
@@ -327,6 +362,16 @@ pub fn render_text(r: &Report, max_findings: usize) -> String {
     if relevant.len() > max_findings {
         let _ = writeln!(s, "  … {} more (see JSON)", relevant.len() - max_findings);
     }
+    let hard: Vec<&Finding> = r.findings.iter().filter(|f| f.category == Category::Hardening).collect();
+    if !hard.is_empty() {
+        let _ = writeln!(s, "\nHardening ({} recommendations)", hard.len());
+        for f in hard.iter().take(max_findings) {
+            let _ = writeln!(s, "  {:<6} {}{}", format!("{:?}", f.severity).to_lowercase(), f.title, f.path.as_ref().map(|p| format!(" — {p}")).unwrap_or_default());
+        }
+        if hard.len() > max_findings {
+            let _ = writeln!(s, "  … {} more (see JSON)", hard.len() - max_findings);
+        }
+    }
     let _ = writeln!(s, "\nPlease confirm: {} entries (SSH keys, cron jobs, services, open ports …)", r.confirm.len());
     let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
     for c in &r.confirm {
@@ -339,4 +384,65 @@ pub fn render_text(r: &Report, max_findings: usize) -> String {
         let _ = writeln!(s, "Note: {n}");
     }
     s
+}
+
+#[cfg(test)]
+mod category_tests {
+    use super::*;
+
+    #[test]
+    fn hardening_and_exposure_categories() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(Category::all().len(), 8);
+        assert_eq!(serde_json::to_string(&Category::Hardening).unwrap(), "\"hardening\"");
+        assert_eq!(serde_json::to_string(&Category::Exposure).unwrap(), "\"exposure\"");
+        for c in ["wp_file_edit_enabled", "uploads_php_allowed", "magento_admin_default_path", "app_config_writable", "app_debug_mode"] {
+            assert_eq!(apphard::category_of(c), Category::Hardening, "{c}");
+        }
+        for c in ["env_in_webroot", "nextcloud_config_readable", "roundcube_config_readable"] {
+            assert_eq!(apphard::category_of(c), Category::Exposure, "{c}");
+        }
+        assert_eq!(apphard::category_of("roundcube_default_key"), Category::Hardening);
+        assert_eq!(apphard::category_of("vendor_changed"), Category::Web);
+        // end to end below a test root: a readable .env, a dump and Adminer in the web root
+        let root = std::env::temp_dir().join(format!("cat-{}", std::process::id()));
+        let web = root.join("var/www");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::write(root.join("etc/passwd"), "root:x:0:0::/root:/bin/bash\n").unwrap();
+        for (f, body) in [(".env", "A=1"), ("dump.sql", "x"), ("adminer.php", "<?php")] {
+            std::fs::write(web.join(f), body).unwrap();
+            std::fs::set_permissions(web.join(f), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for d in [&root, &root.join("var"), &root.join("var/www"), &web] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rep = run(CheckConfig { sysroot: root.to_string_lossy().into_owned(), offline: true, skip_suid_scan: true, skip_dpkg_verify: true, ..Default::default() });
+        let of = |c: &str| rep.findings.iter().filter(|f| f.check == c).collect::<Vec<_>>();
+        assert_eq!(rep.summary.len(), 8);
+        assert!(!of("exposed_file").is_empty() && of("exposed_file").iter().all(|f| f.category == Category::Exposure));
+        assert!(of("exposed_file").iter().all(|f| !f.title.contains("Adminer")), "Adminer is reported once, as admin_tool_web");
+        assert_eq!(of("admin_tool_web").len(), 1);
+        assert_eq!(of("admin_tool_web")[0].category, Category::Exposure);
+        assert!(of("secret_file_readable").iter().all(|f| f.category == Category::Exposure));
+        assert!(!of("secret_file_readable").is_empty());
+        // hardening: its own section in the text, never in the compromise list
+        let mut r = Report::default();
+        r.findings.push(Finding { severity: Severity::High, category: Category::Hardening, check: "app_debug_mode", title: "Debug mode enabled in production: Laravel".into(), path: None, detail: None });
+        let text = render_text(&r, 10);
+        assert!(text.contains("Hardening (1 recommendations)"), "{text}");
+        assert!(text.contains("Findings (medium and above): 0"), "{text}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn hardening_light_is_never_red() {
+        let root = std::env::temp_dir().join(format!("cathl-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let rep = run(CheckConfig { sysroot: root.to_string_lossy().into_owned(), offline: true, skip_suid_scan: true, skip_dpkg_verify: true, ..Default::default() });
+        // all clean: every light green, including the two new categories
+        assert!(rep.summary.iter().any(|c| c.category == Category::Hardening && c.light == "green"));
+        assert!(rep.summary.iter().any(|c| c.category == Category::Exposure && c.light == "green"));
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

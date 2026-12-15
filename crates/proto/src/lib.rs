@@ -479,6 +479,10 @@ pub struct Heartbeat {
     pub sensor_restarts: u64,
     #[prost(string, tag = "22")]
     pub sensors_stalled: String,
+    /// wall clock of the agent in Unix milliseconds when the heartbeat was built (since 0.9.17; 0 = not sent). The ingest
+    /// compares it with its own clock: the deviation shows a clock that is not synchronized, without any system call.
+    #[prost(uint64, tag = "23")]
+    pub clock_ms: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

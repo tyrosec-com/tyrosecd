@@ -17,7 +17,8 @@ pub fn check(ctx: &mut Ctx) {
     if ctx.cfg.sysroot == "/" {
         processes(ctx);
         sysv_shm(ctx);
-        ports(ctx);
+        let (ls, owners) = ports(ctx);
+        crate::exposure::check(ctx, &ls, &owners);
         crate::docker::check(ctx);
     }
 }
@@ -185,7 +186,9 @@ fn suid_caps(ctx: &mut Ctx) {
             let in_tmp = TMP_DIRS.iter().any(|t| r.starts_with(&format!("{t}/"))) || r.starts_with("/home/") || r.starts_with("/var/www/");
             if m.mode() & 0o6000 != 0 {
                 n_suid += 1;
-                if !ctx.pkgs.owns(&r) {
+                // A2-7: without a readable package database (unknown distributions) "no package" proves nothing – only files in
+                // places where users write (tmp, home, web) stay a finding
+                if !ctx.pkgs.owns(&r) && (ctx.pkgs.available() || in_tmp) {
                     let sev = if in_tmp { Severity::Critical } else { Severity::High };
                     let what = if m.mode() & 0o4000 != 0 { "SUID" } else { "SGID" };
                     ctx.add(sev, Category::Binaries, "suid_unowned", format!("{what} program without package"), Some(p.clone()), Some(format!("Mode {:o}, owner uid {}", m.mode() & 0o7777, m.uid())));
@@ -194,7 +197,7 @@ fn suid_caps(ctx: &mut Ctx) {
             if m.mode() & 0o111 != 0 || m.len() > 0 {
                 if let Some(caps) = tyrosd_core::event::read_caps(&p) {
                     n_caps += 1;
-                    if !ctx.pkgs.owns(&r) {
+                    if !ctx.pkgs.owns(&r) && (ctx.pkgs.available() || in_tmp) {
                         ctx.add(Severity::High, Category::Binaries, "caps_unowned", "Program with file capabilities without package", Some(p.clone()), Some(format!("security.capability={caps}")));
                     } else {
                         ctx.confirm("file_caps", p.clone(), caps);
@@ -384,6 +387,9 @@ fn binaries_rpm(ctx: &mut Ctx) {
     let mut bad = 0;
     let entries: Vec<(String, crate::pkg::RpmFile)> =
         ctx.pkgs.rpm.iter().filter(|(p, f)| watched_binary(p) && !f.sha256.is_empty()).map(|(a, b)| (a.clone(), b.clone())).collect();
+    // fixed order: which of two paths to the same file is hashed first must not depend on the hash-map order
+    let mut entries = entries;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut done = std::collections::HashSet::new();
     for (p, f) in entries {
         let full = ctx.p(&p);
@@ -678,13 +684,124 @@ pub fn socket_owners() -> HashMap<u64, (i32, String)> {
     m
 }
 
-fn ports(ctx: &mut Ctx) {
-    let dangerous: HashMap<u16, &str> = [
-        (3306, "MySQL/MariaDB"), (5432, "PostgreSQL"), (6379, "Redis"), (11211, "Memcached"), (27017, "MongoDB"),
-        (9200, "Elasticsearch"), (9300, "Elasticsearch"), (2375, "Docker API without TLS"), (2376, "Docker API"),
-        (5984, "CouchDB"), (8086, "InfluxDB"), (9000, "PHP-FPM/FastCGI"), (5601, "Kibana"), (15672, "RabbitMQ management"),
-        (6443, "Kubernetes API"), (10250, "Kubelet"), (2049, "NFS"), (111, "rpcbind"), (873, "rsync daemon"), (8983, "Solr"),
-    ].into_iter().collect();
+/// One entry of the list of ports that do not belong on the internet (public TCP listeners only).
+/// `gate`: for ambiguous ports the process name (`comm`, lower case) must contain one of the strings (a leading `^` means
+/// prefix); an unknown owner (`?`) or `docker-proxy` never satisfies a gate (conservative: no finding).
+/// The same list lives in the central server (`SecurityScore::RISKY_PORTS`); keep both in step (consistency test there).
+pub struct Risk {
+    pub port: u16,
+    pub svc: &'static str,
+    pub sev: Severity,
+    pub gate: &'static [&'static str],
+    pub note: &'static str,
+}
+
+const fn r(port: u16, svc: &'static str, sev: Severity, gate: &'static [&'static str], note: &'static str) -> Risk {
+    Risk { port, svc, sev, gate, note }
+}
+
+pub const RISKY: &[Risk] = &[
+    r(3306, "MySQL/MariaDB", Severity::High, &[], ""), r(5432, "PostgreSQL", Severity::High, &[], ""), r(6379, "Redis", Severity::High, &[], ""),
+    r(11211, "Memcached", Severity::High, &[], ""), r(27017, "MongoDB", Severity::High, &[], ""),
+    r(9200, "Elasticsearch", Severity::High, &[], ""), r(9300, "Elasticsearch", Severity::High, &[], ""),
+    r(2375, "Docker API without TLS", Severity::High, &[], ""), r(2376, "Docker API", Severity::High, &[], ""),
+    r(5984, "CouchDB", Severity::High, &[], ""), r(8086, "InfluxDB", Severity::High, &[], ""), r(9000, "PHP-FPM/FastCGI", Severity::High, &[], ""),
+    r(5601, "Kibana", Severity::High, &[], ""), r(15672, "RabbitMQ management", Severity::High, &[], ""),
+    r(6443, "Kubernetes API", Severity::High, &[], ""), r(10250, "Kubelet", Severity::High, &[], ""), r(2049, "NFS", Severity::High, &[], ""),
+    r(111, "rpcbind", Severity::High, &[], ""), r(873, "rsync daemon", Severity::High, &[], ""), r(8983, "Solr", Severity::High, &[], ""),
+    // configuration plan A1: file sharing, configuration management, proxies, log/metric collectors
+    r(445, "Samba", Severity::High, &[], ""), r(139, "NetBIOS/Samba", Severity::High, &[], ""), r(4505, "Salt master", Severity::High, &[], ""),
+    r(4506, "Salt master", Severity::High, &[], ""), r(8140, "Puppet server", Severity::Medium, &[], ""), r(3128, "Squid proxy", Severity::High, &[], ""),
+    r(8009, "Tomcat AJP", Severity::High, &[], ""), r(9100, "Node Exporter", Severity::Medium, &[], ""), r(3100, "Loki", Severity::High, &[], ""),
+    r(16686, "Jaeger UI", Severity::High, &[], ""), r(24224, "Fluentd", Severity::Medium, &[], ""),
+    // coverage plan A2: further services (TCP only; FTP 21 deliberately not listed, see the FTP configuration reader)
+    r(23, "Telnet", Severity::High, &[], "sends passwords unencrypted"),
+    r(631, "CUPS/IPP", Severity::Medium, &[], ""),
+    r(1433, "Microsoft SQL Server", Severity::High, &[], ""),
+    r(1521, "Oracle TNS listener", Severity::High, &[], ""),
+    r(1883, "MQTT", Severity::Medium, &[], ""),
+    r(2181, "ZooKeeper", Severity::High, &[], ""),
+    r(2379, "etcd", Severity::High, &["etcd"], ""),
+    r(2380, "etcd", Severity::High, &["etcd"], ""),
+    r(3260, "iSCSI target", Severity::High, &[], ""),
+    r(3389, "RDP", Severity::Medium, &[], ""),
+    r(4317, "OpenTelemetry collector", Severity::Medium, &[], ""),
+    r(4318, "OpenTelemetry collector", Severity::Medium, &[], ""),
+    r(4369, "Erlang port mapper (epmd)", Severity::High, &[], ""),
+    r(5666, "Nagios NRPE", Severity::Medium, &[], ""),
+    r(5672, "RabbitMQ", Severity::High, &[], ""),
+    r(5701, "Hazelcast", Severity::High, &[], ""),
+    r(5900, "VNC", Severity::High, &[], "remote desktop, weak authentication"),
+    r(5901, "VNC", Severity::High, &[], "remote desktop, weak authentication"),
+    r(6000, "X11 server", Severity::High, &["^x"], ""),
+    r(6556, "Checkmk agent", Severity::Medium, &[], ""),
+    r(7199, "Cassandra JMX", Severity::High, &[], ""),
+    r(7474, "Neo4j", Severity::High, &[], ""),
+    r(7687, "Neo4j", Severity::High, &[], ""),
+    r(7700, "Meilisearch", Severity::Medium, &[], ""),
+    r(8500, "Consul", Severity::High, &["consul"], ""),
+    r(9042, "Cassandra/ScyllaDB", Severity::High, &[], ""),
+    r(9092, "Apache Kafka", Severity::High, &["java", "kafka"], ""),
+    r(10050, "Zabbix agent", Severity::Medium, &[], ""),
+    r(10051, "Zabbix server", Severity::Medium, &[], ""),
+    r(61616, "ActiveMQ", Severity::High, &[], ""),
+];
+
+pub fn risk_of(port: u16) -> Option<&'static Risk> {
+    RISKY.iter().find(|x| x.port == port)
+}
+
+/// Does the owning process satisfy the gate of an ambiguous port? (no gate: always)
+fn gate_ok(gate: &[&str], comm: &str) -> bool {
+    if gate.is_empty() {
+        return true;
+    }
+    let c = comm.to_ascii_lowercase();
+    if c.is_empty() || c == "?" || c == "docker-proxy" {
+        return false;
+    }
+    gate.iter().any(|g| match g.strip_prefix('^') {
+        Some(p) => c.starts_with(p),
+        None => c.contains(g),
+    })
+}
+
+/// Label and severity of a dangerous public port. Port 9000 is PHP-FPM only for a PHP process (ClickHouse and others
+/// use it too); Node Exporter, Fluentd and the Puppet server are often published deliberately → medium.
+pub fn dangerous_label(port: u16, svc: &str, comm: &str) -> (String, Severity) {
+    let c = comm.to_ascii_lowercase();
+    if port == 9000 {
+        if c.contains("clickhouse") {
+            return ("ClickHouse native port".into(), Severity::High);
+        }
+        if !c.contains("php") && !c.contains("fpm") && c != "?" && !c.is_empty() {
+            return (format!("Service {comm} on port 9000"), Severity::High);
+        }
+    }
+    if port == 6379 {
+        for (k, name) in [("dragonfly", "Dragonfly (Redis protocol)"), ("keydb", "KeyDB (Redis protocol)"), ("valkey", "Valkey (Redis protocol)")] {
+            if c.contains(k) {
+                return (name.into(), Severity::High);
+            }
+        }
+    }
+    let sev = risk_of(port).map(|x| x.sev).unwrap_or(Severity::High);
+    (svc.to_string(), sev)
+}
+
+/// Finding for a public TCP listener on a listed port: (label, severity, note); `None` when the port is not listed or
+/// the gate of an ambiguous port is not met.
+pub fn assess_port(port: u16, comm: &str) -> Option<(String, Severity, &'static str)> {
+    let x = risk_of(port)?;
+    if !gate_ok(x.gate, comm) {
+        return None;
+    }
+    let (label, sev) = dangerous_label(port, x.svc, comm);
+    Some((label, sev, x.note))
+}
+
+/// Reports dangerous public ports; returns the listeners and their owners for the exposure check (read once)
+fn ports(ctx: &mut Ctx) -> (Vec<Listener>, HashMap<u64, (i32, String)>) {
     let owners = socket_owners();
     let ls = listeners();
     let mut seen = std::collections::HashSet::new();
@@ -697,10 +814,11 @@ fn ports(ctx: &mut Ctx) {
         if l.public {
             ctx.confirm("listener", format!("{}:{}/{}", l.addr, l.port, l.proto), format!("{comm} (PID {pid}), {bind}"));
         }
-        if let Some(svc) = dangerous.get(&l.port) {
-            if l.public && l.proto.starts_with("tcp") {
-                ctx.add(Severity::High, Category::Network, "dangerous_service_public", format!("{svc} bound to a public address ({}:{})", l.addr, l.port), None,
-                    Some(format!("{comm} (PID {pid}); hosting provider firewall not visible from here")));
+        if l.public && l.proto.starts_with("tcp") {
+            if let Some((svc, sev, note)) = assess_port(l.port, &comm) {
+                let note = if note.is_empty() { String::new() } else { format!("; {note}") };
+                ctx.add(sev, Category::Network, "dangerous_service_public", format!("{svc} bound to a public address ({}:{})", l.addr, l.port), None,
+                    Some(format!("{comm} (PID {pid}){note}; hosting provider firewall not visible from here")));
             }
         }
         let exe = if pid > 0 { tyrosd_core::procinfo::exe(pid).unwrap_or_default() } else { String::new() };
@@ -710,11 +828,94 @@ fn ports(ctx: &mut Ctx) {
     }
     ctx.stat("listeners", ls.len());
     ctx.stat("listeners_public", ls.iter().filter(|l| l.public).count());
+    (ls, owners)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_labels_by_process() {
+        assert_eq!(dangerous_label(9000, "PHP-FPM/FastCGI", "php-fpm8.2"), ("PHP-FPM/FastCGI".to_string(), Severity::High));
+        assert_eq!(dangerous_label(9000, "PHP-FPM/FastCGI", "clickhouse-serv").0, "ClickHouse native port");
+        assert_eq!(dangerous_label(9100, "Node Exporter", "node_exporter").1, Severity::Medium);
+        assert_eq!(dangerous_label(445, "Samba", "smbd").1, Severity::High);
+    }
+
+    fn sev(port: u16, comm: &str) -> Option<Severity> {
+        assess_port(port, comm).map(|x| x.1)
+    }
+
+    #[test]
+    fn a2_new_ports_positive() {
+        assert_eq!(sev(23, "in.telnetd"), Some(Severity::High));
+        assert!(assess_port(23, "telnetd").unwrap().2.contains("unencrypted"));
+        assert_eq!(sev(631, "cupsd"), Some(Severity::Medium));
+        assert_eq!(sev(10050, "zabbix_agentd"), Some(Severity::Medium));
+        assert_eq!(sev(1433, "sqlservr"), Some(Severity::High));
+        assert_eq!(assess_port(7687, "java").unwrap().0, "Neo4j");
+        assert_eq!(sev(5672, "beam.smp"), Some(Severity::High));
+        for p in [1521, 2181, 3260, 4369, 5701, 5900, 5901, 7199, 7474, 9042, 61616] {
+            assert_eq!(sev(p, "x-any"), Some(Severity::High), "port {p}");
+        }
+        for p in [1883, 3389, 4317, 4318, 5666, 6556, 7700, 10051] {
+            assert_eq!(sev(p, "any"), Some(Severity::Medium), "port {p}");
+        }
+    }
+
+    #[test]
+    fn a2_gated_ports() {
+        assert_eq!(sev(8500, "consul"), Some(Severity::High));
+        assert_eq!(sev(8500, "coldfusion"), None);
+        assert_eq!(sev(8500, "docker-proxy"), None);
+        assert_eq!(sev(8500, "?"), None);
+        assert_eq!(sev(9092, "java"), Some(Severity::High));
+        assert_eq!(sev(9092, "nginx"), None);
+        assert_eq!(sev(6000, "Xorg"), Some(Severity::High));
+        assert_eq!(sev(6000, "Xvfb"), Some(Severity::High));
+        assert_eq!(sev(6000, "python3"), None);
+        assert_eq!(sev(2379, "etcd"), Some(Severity::High));
+        assert_eq!(sev(2380, "python3"), None);
+        assert_eq!(sev(2379, "docker-proxy"), None);
+    }
+
+    #[test]
+    fn a2_regression_existing_entries() {
+        // the 31 original entries keep severity and label
+        assert_eq!(assess_port(9000, "php-fpm8.2").unwrap(), ("PHP-FPM/FastCGI".to_string(), Severity::High, ""));
+        assert_eq!(assess_port(9000, "clickhouse-serv").unwrap().0, "ClickHouse native port");
+        assert_eq!(assess_port(9000, "?").unwrap().0, "PHP-FPM/FastCGI");
+        assert_eq!(sev(9100, "node_exporter"), Some(Severity::Medium));
+        assert_eq!(sev(24224, "fluentd"), Some(Severity::Medium));
+        assert_eq!(sev(8140, "puppetserver"), Some(Severity::Medium));
+        for p in [3306, 5432, 6379, 11211, 27017, 9200, 9300, 2375, 2376, 5984, 8086, 5601, 15672, 6443, 10250, 2049, 111, 873, 8983, 445, 139, 4505, 4506, 3128, 8009, 3100, 16686] {
+            assert_eq!(sev(p, "?"), Some(Severity::High), "port {p}");
+        }
+        // FTP and the ports of other plans stay out of the list
+        for p in [21, 990, 389, 8200, 4222, 19999, 9093, 69, 5353] {
+            assert!(risk_of(p).is_none(), "port {p}");
+        }
+        // no duplicate port
+        let mut ports: Vec<u16> = RISKY.iter().map(|x| x.port).collect();
+        ports.sort();
+        ports.dedup();
+        assert_eq!(ports.len(), RISKY.len());
+    }
+
+
+    #[test]
+    fn a2_keycloak_management_port_stays_a_finding() {
+        // Keycloak >= 25 serves health/metrics on 9000; public = reported as the java service on port 9000 (intended, B10)
+        assert_eq!(assess_port(9000, "java").unwrap(), ("Service java on port 9000".to_string(), Severity::High, ""));
+    }
+    #[test]
+    fn a2_redis_compatible_labels() {
+        assert_eq!(assess_port(6379, "dragonfly").unwrap().0, "Dragonfly (Redis protocol)");
+        assert_eq!(assess_port(6379, "keydb-server").unwrap().0, "KeyDB (Redis protocol)");
+        assert_eq!(assess_port(6379, "valkey-server").unwrap().0, "Valkey (Redis protocol)");
+        assert_eq!(assess_port(6379, "redis-server").unwrap().0, "Redis");
+    }
 
     #[test]
     fn package_manager_activity_skips_binary_check() {
@@ -868,6 +1069,45 @@ Uid:	{uid}	{uid}	{uid}	{uid}
         assert!(hits[0].path.as_deref().unwrap().ends_with("/var/lib/machines/app/usr/bin/rootme"));
         assert_eq!(hits[0].severity, Severity::High);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A2-7: without a package database (Arch before the reader, unknown distribution) normal SUID programs are no finding;
+    /// SUID programs in tmp/home stay critical. With the pacman database the files are owned; a foreign one is reported.
+    #[test]
+    fn suid_without_package_database_and_with_pacman() {
+        use std::os::unix::fs::PermissionsExt;
+        let mk = |tag: &str| {
+            let root = std::env::temp_dir().join(format!("suid-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+            std::fs::create_dir_all(root.join("tmp")).unwrap();
+            for f in ["usr/bin/su", "usr/bin/mount", "usr/bin/rootme", "tmp/x"] {
+                std::fs::write(root.join(f), "x").unwrap();
+                std::fs::set_permissions(root.join(f), std::fs::Permissions::from_mode(0o4755)).unwrap();
+            }
+            root
+        };
+        let run = |root: &std::path::Path| {
+            let rep = crate::run(crate::CheckConfig { sysroot: root.to_string_lossy().into_owned(), offline: true, ..Default::default() });
+            let mut v: Vec<(String, Severity)> = rep.findings.iter().filter(|f| f.check == "suid_unowned").map(|f| (f.path.clone().unwrap_or_default().replace(&*root.to_string_lossy(), ""), f.severity)).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let none = mk("none");
+        assert_eq!(run(&none), vec![("/tmp/x".to_string(), Severity::Critical)], "no database: only the tmp program");
+        std::fs::remove_dir_all(&none).ok();
+        let arch = mk("arch");
+        std::fs::create_dir_all(arch.join("var/lib/pacman/local/shadow-4.16-1")).unwrap();
+        std::fs::write(arch.join("var/lib/pacman/local/shadow-4.16-1/files"), "%FILES%
+usr/bin/su
+").unwrap();
+        std::fs::create_dir_all(arch.join("var/lib/pacman/local/util-linux-2.40-1")).unwrap();
+        std::fs::write(arch.join("var/lib/pacman/local/util-linux-2.40-1/files"), "%FILES%
+usr/bin/mount
+").unwrap();
+        let got = run(&arch);
+        assert_eq!(got, vec![("/tmp/x".to_string(), Severity::Critical), ("/usr/bin/rootme".to_string(), Severity::High)], "with the database the foreign SUID program is found");
+        std::fs::remove_dir_all(&arch).ok();
     }
 
     #[test]

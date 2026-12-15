@@ -3,6 +3,50 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.16
+- Security: the persistence check no longer follows a symlinked `~/.ssh/authorized_keys` into foreign files for
+  anything but key lines. A regular key file is opened with `O_NOFOLLOW`; lines that are not keys are shown with their
+  content only for a regular, single-linked file owned by the account or root, otherwise as "unreadable line N". A key
+  file that links outside the home directory is reported (`authorized_keys_symlink`, medium). Files over 1 MiB are skipped.
+- IP blocking on installations from before 0.5.5: their service unit lacks `CAP_NET_RAW`, which classic iptables
+  (iptables-legacy) needs for its raw socket, so every block failed. `tyrosecd actions enable|refresh` (local, as root)
+  now adds `CapabilityBoundingSet=CAP_NET_RAW` to the actions drop-in when IP blocking is enabled and the unit has
+  exactly that old set; any other capability set is left alone. The failure diagnosis names the cause and the unit view
+  reports `caps_missing`, so the control center can show the exact command.
+- New check `root_exec_writable` / `root_path_writable`: programs that run as root (root crontab, `/etc/crontab`,
+  `/etc/cron.d`, anacron, run-parts folders, systemd services without `User=`, rc.local, init.d) and folders in
+  root's PATH that another account can change – the file itself, a parent folder, or a missing program in a folder
+  others may write to. High when everyone or a web server account can write (a web shell becomes root at the next
+  run, e.g. `php artisan schedule:run` in root's crontab while the app belongs to www-data), otherwise medium.
+  Commands that switch the user (`sudo -u`, `runuser -u`, `su user -c`, `setpriv --reuid`, `User=`) are skipped;
+  groups without members do not count (old Debian `/usr/local` root:staff). Read only: configuration files and
+  `stat`, no process is started, at most 2000 paths and 50 findings; ACLs are not evaluated.
+- Inventory: container ports published by Docker (`-p`, compose `ports:`) bypass ufw, firewalld and INPUT rules
+  (Docker forwards them via DNAT before the INPUT chain). A public published port the host firewall would block is now
+  marked `bypassed` instead of `blocked`; with `userland-proxy: false` (no listener) a listener `docker:<name>` is
+  added. Own rules in the DOCKER-USER chain mark it `docker-user` (not rated; `iptables-save` only runs in that case),
+  `"iptables": false` in daemon.json and loopback bindings are left alone. Read only from the container configuration.
+- Inventory: IPv6 in the firewall view. `firewall.v6_policy` (ufw `IPV6=`, nftables `inet`/`ip6` tables vs. `ip`
+  only, `ip6tables-save`, firewalld) and `firewall.ipv6_global` (global addresses from /proc/net/if_inet6, no ULA or
+  link-local). A listener on `::` or an IPv6 address is judged by the IPv6 policy as well (dual-stack `::`: the worse
+  of both), so "blocked" no longer hides a port that is open over IPv6. Without a global IPv6 address nothing changes
+  and no extra tool runs; a missing tool gives `unknown`.
+- Self-protection: "service disabled" now accepts an activation link for any target (`*.wants/` or `*.requires/` in
+  `/etc`, `/usr/lib` or `/lib/systemd/system`), so a unit installed with `WantedBy=default.target` is no longer reported
+  as disabled. The links found are sent as `enabled_via` in the unit view.
+- Process starts are now seen when the agent runs in a container with its own PID namespace (for example a systemd
+  container started without `--pid=host`). The kernel ignores proc connector subscriptions from such a namespace, and
+  the messages that still arrive when another program on the host listens carry host PIDs, which point to a different
+  process – or none – in the container's `/proc`. In that case the agent now detects the namespace (`/proc/self/ns/pid`
+  is not the initial one) and uses a separate fanotify group with `FAN_OPEN_EXEC` on every file system that can hold
+  programs instead (kernel ≥ 5.0, `CAP_SYS_ADMIN`). fanotify reports PIDs in the agent's own namespace. The event comes
+  before the exec is done, so a process is taken up once its program or command line has changed from before the exec
+  and its arguments are in place (checked at once, then for up to ~33 ms); the recorded command line is the new one.
+  Lab measurement: 400 short commands (`id`, `uname`, `sudo -u www-data sh -c 'id; whoami'`), 5 without command line
+  (1.2 %; proc connector on the same machine 0.3 %). Exits are noticed by a `/proc` check every 5 s; changes of the user
+  (setuid) are not reported in this mode. On a normal host (initial PID namespace) nothing changes: the proc connector
+  is used as before.
+
 ## 0.9.15
 - Exceptions by program name now need the program path. The process name (`comm`) is chosen by whoever starts a
   program (`ln -s /bin/bash /tmp/csf`), and the agent's lists are public. Ransomware exemptions (rsync, tar, restic,

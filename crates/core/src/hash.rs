@@ -28,7 +28,8 @@ pub fn hash_bytes(algo: Algo, data: &[u8]) -> String {
 
 /// Hash of a file, streaming. Returns (hash, bytes read).
 pub fn hash_file(algo: Algo, path: &str) -> std::io::Result<(String, u64)> {
-    hash_reader(algo, std::fs::File::open(path)?)
+    // A2-5: regular files only, never blocks on a FIFO
+    hash_reader(algo, crate::fsutil::open_regular_any(std::path::Path::new(path))?)
 }
 
 /// Like `hash_file`, but without following a symlink, regular files only (see `content::open_regular`).
@@ -72,7 +73,8 @@ fn hash_reader(algo: Algo, mut f: std::fs::File) -> std::io::Result<(String, u64
 
 /// MD5 of a file (for WordPress checksums and dpkg md5sums).
 pub fn md5_file(path: &str) -> std::io::Result<String> {
-    let mut f = std::fs::File::open(path)?;
+    // A2-5: never blocks on a FIFO/device, never reads an endless device (regular files only)
+    let mut f = crate::fsutil::open_regular_any(std::path::Path::new(path))?;
     let mut h = md5::Md5::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {

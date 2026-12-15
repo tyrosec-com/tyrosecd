@@ -76,6 +76,8 @@ pub fn default_rules() -> Vec<(&'static str, ContentMode)> {
         // Configuration, persistence, SSH
         ("/etc/**", Full),
         ("/var/spool/cron/**", Full),
+        ("/var/spool/at/**", Full),
+        ("/var/spool/incron/**", Full),
         ("/root/.ssh/**", Full),
         ("/home/*/.ssh/**", Full),
         ("/root/.*rc", Full),
@@ -155,6 +157,11 @@ pub fn default_rules() -> Vec<(&'static str, ContentMode)> {
         ("/var/lib/crowdsec/**", Ignore),
         ("/var/spool/postfix/**", Ignore),
         ("/var/spool/exim4/**", Ignore),
+        // B5.1: queues of the other MTAs get the same treatment as Postfix/Exim4 (churn of thousands of files in a spam wave)
+        ("/var/spool/exim/**", Ignore),
+        ("/var/spool/mqueue/**", Ignore),
+        ("/var/spool/clientmqueue/**", Ignore),
+        ("/var/spool/smtpd/**", Ignore),
         ("/var/lib/snapd/**", Ignore),
         ("/var/lib/tyrosec-ingest/**", Ignore),
         ("/var/lib/tyrosd-ingest/**", Ignore),
@@ -276,6 +283,12 @@ pub fn hard_caps() -> Vec<(&'static str, ContentMode)> {
         ("**/*.kubeconfig", Hash),
         ("/etc/rancher/**", Hash),
         ("/var/lib/kubelet/**", Hash),
+        // plan B6/T1: cluster tokens, CA keys and the cluster database (K3s, etcd) – never content
+        ("/var/lib/rancher/**", Hash),
+        ("/var/lib/etcd/**", Hash),
+        // plan B6/T4: registry login of Podman/Skopeo/CRI-O (rootful, /run, user homes) – never content
+        ("**/containers/auth.json", Hash),
+        ("/run/containers/*/auth.json", Hash),
         ("**/*.sql", Hash),
         ("**/.htpasswd", Hash),
         ("**/*.htpasswd", Hash),
@@ -533,5 +546,36 @@ mod tests {
             assert_eq!(p.mode_for(f), Hash, "{f}");
         }
         assert_eq!(p.mode_for("/var/www/html/index.php"), Full);
+    }
+
+    /// B5.1: spools of all MTAs are ignored; cron spool and a web root stay watched
+    #[test]
+    fn mail_spools_ignored_b5() {
+        let p = Policy::default_policy();
+        for x in ["/var/spool/postfix/deferred/0/ABC123DEF", "/var/spool/exim4/input/1abc-000-H", "/var/spool/exim/input/a/1abc-000-H",
+            "/var/spool/mqueue/qfABC", "/var/spool/clientmqueue/dfABC", "/var/spool/smtpd/queue/1234/5678"] {
+            assert_eq!(p.mode_for(x), Ignore, "{x}");
+        }
+        assert_eq!(p.mode_for("/var/spool/cron/crontabs/root"), Full);
+        assert_ne!(p.mode_for("/var/spool/mqueue-evil/x.php"), Ignore);
+        assert_eq!(p.mode_for("/var/www/html/index.php"), Full);
+    }
+
+    /// B6/T1: K3s tokens/keys and etcd data never leave as content, also not on a request of the central server
+    #[test]
+    fn cluster_files_only_hash_b6() {
+        let p = Policy::default_policy();
+        for f in ["/var/lib/rancher/k3s/server/token", "/var/lib/rancher/k3s/server/tls/server-ca.key", "/var/lib/etcd/member/snap/db", "/etc/rancher/k3s/config.yaml"] {
+            assert_eq!(p.mode_for(f), Hash, "{f}");
+        }
+        let mut r: Vec<(String, ContentMode)> = default_rules().into_iter().map(|(g, m)| (g.to_string(), m)).collect();
+        r.push(("**".into(), Full));
+        let p = Policy::new(&r);
+        assert_eq!(p.mode_for("/var/lib/rancher/k3s/server/token"), Hash);
+        assert_eq!(p.mode_for("/var/lib/etcd/member/wal/0.wal"), Hash);
+        for f in ["/run/containers/0/auth.json", "/home/a/.config/containers/auth.json", "/etc/containers/auth.json"] {
+            // `/run` is not watched at all (Ignore); anywhere else only the hash – never content
+            assert!(p.mode_for(f) <= Hash, "{f}");
+        }
     }
 }

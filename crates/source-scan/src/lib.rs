@@ -362,6 +362,31 @@ mod tests {
         assert_eq!(evs.lock().unwrap().len(), 20);
     }
 
+    /// Stop during the first capture (0.9.16, found in the lab): an aborted baseline must report `aborted`, must not
+    /// complete the state and must not raise events; the next start captures again instead of treating files as new.
+    #[test]
+    fn aborted_baseline_does_not_complete_the_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("r");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..10 {
+            std::fs::write(root.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let evs = Arc::new(Mutex::new(Vec::new()));
+        let st = State::open(&tmp.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();
+        let proc = Processor::new(Arc::new(Policy::default_policy()), st, Box::new(Collect(evs.clone())), Algo::Sha256);
+        assert!(!proc.state.is_complete());
+        static STOPPED: AtomicBool = AtomicBool::new(true);
+        let c = ScanConfig { max_depth: None, note: None, pace: Pace { duty_pct: None, stop: Some(&STOPPED), deletes: true }, ..cfg(&root.to_string_lossy(), None) };
+        let r = scan(&c, &proc).unwrap();
+        assert!(r.aborted && r.baseline);
+        assert!(!proc.state.is_complete(), "aborted baseline must stay incomplete");
+        assert_eq!(evs.lock().unwrap().len(), 0);
+        // an undisturbed first scan then completes it
+        let r = scan(&ScanConfig { pace: Pace::default(), ..c }, &proc).unwrap();
+        assert!(!r.aborted && proc.state.is_complete());
+    }
+
     fn setup(tmp: &tempfile::TempDir) -> (Processor, Arc<Mutex<Vec<Event>>>) {
         let evs = Arc::new(Mutex::new(Vec::new()));
         let st = State::open(&tmp.path().join("s.redb").to_string_lossy(), 4, 1 << 20).unwrap();

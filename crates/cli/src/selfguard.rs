@@ -37,8 +37,14 @@ pub struct UnitView {
     pub tasks_max: Option<u64>,
     /// None: not installed by install.sh (no unit file in /etc/systemd/system)
     pub enabled: Option<bool>,
+    /// activation links found (`<target>.wants|requires/tyrosecd.service`)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub enabled_via: Vec<String>,
     pub masked: bool,
     pub foreign_dropins: Vec<String>,
+    /// capabilities the service is missing compared with the current install.sh (bounding set of this process)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub caps_missing: Vec<String>,
     /// longest stretch the agent was frozen since the start (seconds) and when it ended (Unix seconds)
     pub suspended_s: u64,
     pub suspended_at: i64,
@@ -128,6 +134,28 @@ pub fn limits(cg_root: &str, proc_cgroup: &str, v: &mut UnitView) {
     }
 }
 
+/// Every `*.wants/` or `*.requires/` entry for the unit (any target, /etc and the vendor dirs).
+/// Only directory listings, no systemctl call.
+fn activation_links(root: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for base in ["/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"] {
+        let Ok(rd) = std::fs::read_dir(format!("{root}{base}")) else { continue };
+        for e in rd.flatten().take(1000) {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if !(n.ends_with(".wants") || n.ends_with(".requires")) {
+                continue;
+            }
+            let link = format!("{base}/{n}/tyrosecd.service");
+            if std::fs::symlink_metadata(format!("{root}{link}")).is_ok() {
+                out.push(link);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Enabled/masked state and foreign drop-ins below `root` ("" = live system)
 pub fn unit_files(root: &str, v: &mut UnitView) {
     let p = |s: &str| format!("{root}{s}");
@@ -135,7 +163,8 @@ pub fn unit_files(root: &str, v: &mut UnitView) {
     let is_null = |f: &str| std::fs::read_link(f).is_ok_and(|t| t == Path::new("/dev/null"));
     v.masked = is_null(&unit) || is_null(&p("/run/systemd/system/tyrosecd.service"));
     if std::fs::symlink_metadata(&unit).is_ok_and(|m| m.is_file()) {
-        v.enabled = Some(std::fs::symlink_metadata(p("/etc/systemd/system/multi-user.target.wants/tyrosecd.service")).is_ok());
+        v.enabled_via = activation_links(root);
+        v.enabled = Some(!v.enabled_via.is_empty());
     }
     let mut foreign = Vec::new();
     let list = |dir: &str| -> Vec<String> {
@@ -165,10 +194,24 @@ pub fn unit_files(root: &str, v: &mut UnitView) {
     v.foreign_dropins = foreign;
 }
 
+/// Capabilities of the current unit (install.sh) missing from the bounding set (`CapBnd` in /proc/self/status).
+/// Only CAP_NET_RAW (13) is checked: it is the one older installations lack and blocking depends on.
+pub fn caps_missing(status: &str) -> Vec<String> {
+    let Some(bnd) = status.lines().find_map(|l| l.strip_prefix("CapBnd:")).and_then(|h| u64::from_str_radix(h.trim(), 16).ok()) else { return Vec::new() };
+    let mut out = Vec::new();
+    if bnd & (1 << 13) == 0 && bnd & (1 << 12) != 0 {
+        out.push("CAP_NET_RAW".to_string());
+    }
+    out
+}
+
 pub fn view() -> UnitView {
     let mut v = UnitView::default();
     limits("/sys/fs/cgroup", &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(), &mut v);
     unit_files("", &mut v);
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        v.caps_missing = caps_missing(&std::fs::read_to_string("/proc/self/status").unwrap_or_default());
+    }
     let s = SUSPENDED.lock().unwrap_or_else(|e| e.into_inner());
     (v.suspended_s, v.suspended_at) = *s;
     v
@@ -332,6 +375,15 @@ mod tests {
     }
 
     #[test]
+    fn missing_net_raw_from_the_bounding_set() {
+        // old unit: …NET_ADMIN (12) without NET_RAW (13)
+        assert_eq!(caps_missing("CapBnd: 0000000000281000\n"), vec!["CAP_NET_RAW".to_string()]);
+        assert!(caps_missing("CapBnd: 0000000000283000\n").is_empty());
+        assert!(caps_missing("CapBnd: 000001ffffffffff\n").is_empty(), "root shell / unrestricted");
+        assert!(caps_missing("").is_empty());
+    }
+
+    #[test]
     fn disabled_masked_and_foreign_dropins() {
         let d = Tmp::new("units");
         let r = d.path().to_str().unwrap();
@@ -365,6 +417,21 @@ mod tests {
         assert!(f.iter().any(|x| x.contains("/run/systemd/system.control/tyrosecd.service.d/50-CPUQuota.conf")));
         assert!(f.iter().any(|x| x.contains("zz-override.conf")));
         assert!(f.iter().any(|x| x.contains("/run/systemd/system/service.d/limit.conf")));
+
+        // enabled through another target (WantedBy=default.target) or a vendor wants dir
+        std::fs::create_dir_all(format!("{r}/etc/systemd/system/default.target.wants")).unwrap();
+        std::os::unix::fs::symlink("/etc/systemd/system/tyrosecd.service", format!("{r}/etc/systemd/system/default.target.wants/tyrosecd.service")).unwrap();
+        let mut v = UnitView::default();
+        unit_files(r, &mut v);
+        assert_eq!(v.enabled, Some(true));
+        assert_eq!(v.enabled_via, vec!["/etc/systemd/system/default.target.wants/tyrosecd.service".to_string()]);
+        std::fs::remove_file(format!("{r}/etc/systemd/system/default.target.wants/tyrosecd.service")).unwrap();
+        std::fs::create_dir_all(format!("{r}/usr/lib/systemd/system/multi-user.target.wants")).unwrap();
+        std::os::unix::fs::symlink("../tyrosecd.service", format!("{r}/usr/lib/systemd/system/multi-user.target.wants/tyrosecd.service")).unwrap();
+        let mut v = UnitView::default();
+        unit_files(r, &mut v);
+        assert_eq!(v.enabled, Some(true));
+        std::fs::remove_file(format!("{r}/usr/lib/systemd/system/multi-user.target.wants/tyrosecd.service")).unwrap();
 
         // runtime mask
         std::fs::create_dir_all(format!("{r}/run/systemd/system")).unwrap();

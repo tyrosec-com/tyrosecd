@@ -28,6 +28,10 @@ pub const MAX_HASH_SIZE: u64 = 5 << 20;
 pub const MAX_HASH_JSON: usize = 5 << 20;
 /// Resend unchanged projects after this many seconds
 pub const RESEND_S: u64 = 7 * 86400;
+/// A2-4: a project whose `composer.lock` / `installed.json` changed within this many seconds is not hashed yet: a Composer run or
+/// deploy is (probably) still writing `vendor/`, and half-written packages would be reported as modified. The hashes follow
+/// as soon as the files have been quiet for this long – a real manipulation is only delayed, never dropped.
+pub const QUIET_S: u64 = 30 * 60;
 /// Size limit for installed.json / autoload files
 const BIG: u64 = 32 << 20;
 
@@ -227,6 +231,9 @@ pub struct ComposerProject {
     /// true if the file or size limit was reached (not all files listed)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Seconds since `composer.lock` / `installed.json` last changed (only when it was within a day: maintenance context for the central)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_age_s: Option<u64>,
 }
 
 #[derive(Serialize, Debug, Clone, Default)]
@@ -257,6 +264,17 @@ fn fingerprint(croot: &Path) -> String {
         .map(|p| std::fs::metadata(p).map(|m| format!("{}.{}:{}", m.mtime(), m.mtime_nsec(), m.size())).unwrap_or_else(|_| "-".into()))
         .collect::<Vec<_>>()
         .join("|")
+}
+
+/// Seconds since the newer of `composer.lock` and `vendor/composer/installed.json` changed (`None`: neither exists / unreadable).
+/// A modification time in the future (clock jump) counts as 0 seconds only up to 5 minutes ahead, beyond that as unknown.
+fn lock_age(croot: &Path, now: u64) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    [croot.join("composer.lock"), croot.join("vendor/composer/installed.json")]
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.mtime().max(0) as u64))
+        .max()
+        .and_then(|t| if t > now + 300 { None } else { Some(now.saturating_sub(t)) })
 }
 
 fn now_s() -> u64 {
@@ -332,6 +350,10 @@ impl SentState {
     pub fn due(&self, key: &str, fp: &str) -> bool {
         self.map.get(key).map(|s| s.fp != fp || self.now.saturating_sub(s.ts) >= RESEND_S).unwrap_or(true)
     }
+    /// Seconds since the last report of this project (`None`: never)
+    pub fn age(&self, key: &str) -> Option<u64> {
+        self.map.get(key).map(|s| self.now.saturating_sub(s.ts))
+    }
     pub fn mark(&mut self, key: &str, fp: String) {
         self.map.insert(key.to_string(), Sent { fp, ts: self.now });
         self.changed = true;
@@ -355,6 +377,11 @@ impl SentState {
 /// older than 7 days according to the state file `state`). The state file is updated for the returned
 /// projects. `force`: ignore the state (manual run).
 pub fn hashes(apps: &[App], state: &Path, force: bool) -> Vec<ComposerProject> {
+    hashes_with(apps, state, force, QUIET_S)
+}
+
+/// `hashes` with an explicit quiet time (0 = hash at once; tests)
+pub fn hashes_with(apps: &[App], state: &Path, force: bool, quiet_s: u64) -> Vec<ComposerProject> {
     let mut st = SentState::load(state);
     let mut roots: Vec<(PathBuf, Vec<String>)> = Vec::new();
     for a in apps {
@@ -379,8 +406,13 @@ pub fn hashes(apps: &[App], state: &Path, force: bool) -> Vec<ComposerProject> {
         if !force && !st.due(&key, &fp) {
             continue;
         }
+        // A2-4: Composer run / deploy in progress → wait until the files are quiet (not for a project last reported over a week ago)
+        let age = lock_age(&croot, st.now);
+        if !force && quiet_s > 0 && age.is_some_and(|a| a < quiet_s) && st.age(&key).is_none_or(|a| a < RESEND_S) {
+            continue;
+        }
         let Some(pkgs) = installed(&croot) else { continue };
-        let mut proj = ComposerProject { root: key.clone(), apps: kinds, ..Default::default() };
+        let mut proj = ComposerProject { root: key.clone(), apps: kinds, lock_age_s: age.filter(|a| *a < 86400), ..Default::default() };
         for p in pkgs {
             let path = p.dir.strip_prefix(&croot).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
             let mut pf = PackageFiles { name: p.name, version: p.version, path, ..Default::default() };
@@ -482,7 +514,7 @@ mod tests {
         std::os::unix::fs::symlink("/etc/hostname", r.join("vendor/monolog/monolog/link")).unwrap();
         let state = t.path().join("composer_sent.json");
         let apps = vec![app_of("WordPress", &r), app_of("WooCommerce", &r)];
-        let v = hashes(&apps, &state, false);
+        let v = hashes_with(&apps, &state, false, 0);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].apps, vec!["WordPress", "WooCommerce"]);
         assert!(!v[0].truncated);
@@ -495,11 +527,88 @@ mod tests {
         let js = serde_json::to_value(&v[0]).unwrap();
         assert!(js.get("truncated").is_none());
         // unchanged: not sent again; changed installed.json: sent again
-        assert!(hashes(&apps, &state, false).is_empty());
+        assert!(hashes_with(&apps, &state, false, 0).is_empty());
         std::thread::sleep(std::time::Duration::from_millis(20));
         w(&r, "vendor/composer/installed.json", &format!("{INSTALLED_V2} "));
+        assert_eq!(hashes_with(&apps, &state, false, 0).len(), 1);
+        assert_eq!(hashes_with(&apps, &state, true, 0).len(), 1);
+    }
+
+    /// A2-4: right after a Composer run / deploy (lock changed within 30 minutes) nothing is hashed; after the quiet time it is
+    #[test]
+    fn hashes_wait_for_a_quiet_lock_and_never_drop_a_manipulation() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("app");
+        project(&r);
+        let state = t.path().join("composer_sent.json");
+        let apps = vec![app_of("WordPress", &r)];
+        // fresh files (just written): deferred, state untouched
+        assert!(hashes(&apps, &state, false).is_empty(), "lock changed just now → wait");
+        assert!(!state.exists());
+        // a manual run does not wait
+        let m = hashes(&apps, &state, true);
+        assert_eq!(m.len(), 1);
+        assert!(m[0].lock_age_s.unwrap() < 60);
+        let _ = std::fs::remove_file(&state);
+        // lock quiet for 31 minutes: hashed (real manipulation of a file in vendor/ without a lock change is reported)
+        let old = (std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 60)).duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+        for f in ["composer.lock", "vendor/composer/installed.json"] {
+            let c = std::ffi::CString::new(r.join(f).to_str().unwrap()).unwrap();
+            let tv = [libc::timeval { tv_sec: old, tv_usec: 0 }, libc::timeval { tv_sec: old, tv_usec: 0 }];
+            assert_eq!(unsafe { libc::utimes(c.as_ptr(), tv.as_ptr()) }, 0);
+        }
+        assert!(std::fs::metadata(r.join("composer.lock")).unwrap().mtime() < old as i64 + 5);
+        let v = hashes(&apps, &state, false);
+        assert_eq!(v.len(), 1, "quiet for 31 minutes → hashed");
+        assert!(v[0].lock_age_s.unwrap() >= 31 * 60);
+        // tampering with a vendor file (lock untouched): the fingerprint is unchanged, the weekly resend (or the next full hash) sees it
+        w(&r, "vendor/monolog/monolog/src/Logger.php", "<?php system($_GET['c']);");
+        let again = hashes_with(&apps, &state, true, 0);
+        let h = &again[0].packages[0].files["src/Logger.php"];
+        assert_ne!(h, &v[0].packages[0].files["src/Logger.php"], "the changed content is visible in the hashes");
+        // a project last reported over a week ago is hashed even while its lock keeps changing
+        let _ = std::fs::remove_file(&state);
+        std::fs::write(&state, format!("{{\"{}\":{{\"fp\":\"x\",\"ts\":1}}}}", r.to_string_lossy())).unwrap();
+        w(&r, "composer.lock", "{ }");
         assert_eq!(hashes(&apps, &state, false).len(), 1);
-        assert_eq!(hashes(&apps, &state, true).len(), 1);
+    }
+
+    /// A2-4 with a real project made by `composer` (Docker test sets `A2_COMPOSER_PROJECT`; otherwise skipped)
+    #[test]
+    fn real_composer_project_waits_then_hashes() {
+        let Ok(p) = std::env::var("A2_COMPOSER_PROJECT") else { return };
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("proj");
+        let st = std::process::Command::new("cp").args(["-a", &p, r.to_str().unwrap()]).status().unwrap();
+        assert!(st.success());
+        let state = t.path().join("composer_sent.json");
+        let apps = vec![app_of("Laravel", &r)];
+        // the files were written by the composer run a moment ago
+        assert!(hashes(&apps, &state, false).is_empty(), "composer run just finished: wait");
+        let old = (std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 60)).duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+        for f in ["composer.lock", "vendor/composer/installed.json"] {
+            let c = std::ffi::CString::new(r.join(f).to_str().unwrap()).unwrap();
+            let tv = [libc::timeval { tv_sec: old, tv_usec: 0 }, libc::timeval { tv_sec: old, tv_usec: 0 }];
+            assert_eq!(unsafe { libc::utimes(c.as_ptr(), tv.as_ptr()) }, 0);
+        }
+        let v = hashes(&apps, &state, false);
+        assert_eq!(v.len(), 1);
+        let names: Vec<&str> = v[0].packages.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"monolog/monolog"), "{names:?}");
+        let n: usize = v[0].packages.iter().map(|p| p.files.len()).sum();
+        eprintln!("real composer project: {} packages, {} files hashed, lock_age_s {:?}", v[0].packages.len(), n, v[0].lock_age_s);
+        // real manipulation: a vendor file changed, lock untouched → visible in the next (full) hash, no delay involved
+        let f = r.join("vendor/monolog/monolog/src/Monolog/Logger.php");
+        let before = v[0].packages.iter().find(|p| p.name == "monolog/monolog").unwrap().files["src/Monolog/Logger.php"].clone();
+        std::fs::write(&f, "<?php // backdoor
+").unwrap();
+        let after = hashes_with(&apps, &state, true, 0);
+        assert_ne!(after[0].packages.iter().find(|p| p.name == "monolog/monolog").unwrap().files["src/Monolog/Logger.php"], before);
+        // `composer update` again (lock rewritten now) → waits again
+        std::fs::write(r.join("composer.lock"), std::fs::read(r.join("composer.lock")).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&state);
+        assert!(hashes(&apps, &state, false).is_empty());
     }
 
     #[test]

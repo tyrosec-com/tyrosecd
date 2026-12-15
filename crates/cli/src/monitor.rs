@@ -390,7 +390,7 @@ impl Monitor {
                         log(format!("Re-scan after downgrade: {}", due.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", ")));
                         for (dir, since) in due {
                             let cfg = rescan_cfg(&self.opts.scan, dir, since);
-                            match tyrosd_source_scan::scan(&cfg, &self.proc) {
+                            match scan_guarded(&cfg, &self.proc) {
                                 Ok(r) => log(format!("Re-scan done ({}): {}", cfg.roots[0], serde_json::to_string(&r)?)),
                                 Err(e) => log(format!("Re-scan error ({}): {e:#}", cfg.roots[0])),
                             }
@@ -451,9 +451,14 @@ impl Monitor {
             if !self.proc.state.is_complete() {
                 log(format!("Scan ({reason}) …"));
                 // also after an overflow: no `unknown_since` here – see `rescan_cfg`
-                match tyrosd_source_scan::scan(&self.opts.scan, &self.proc) {
+                match scan_guarded(&self.opts.scan, &self.proc) {
                     Ok(r) => {
-                        scans_done += 1;
+                        // an aborted baseline (stop/restart during the first scan) must not count as a finished one:
+                        // otherwise the stop path marks the state complete and the next start reports every file that was
+                        // not yet captured as new (0.9.16 regression found in the lab: critical `agent_tampered`)
+                        if !r.aborted {
+                            scans_done += 1;
+                        }
                         log(format!("Scan done: {}", serde_json::to_string(&r)?))
                     }
                     Err(e) => log(format!("Scan error: {e:#}")),
@@ -462,7 +467,7 @@ impl Monitor {
                 let (prio, rest) = split_scan(&self.opts.scan, &home_dirs());
                 log(format!("Scan ({reason}, priority roots) …"));
                 for c in &prio {
-                    match tyrosd_source_scan::scan(c, &self.proc) {
+                    match scan_guarded(c, &self.proc) {
                         Ok(r) => log(format!("Scan done ({}): {}", c.roots.join(" "), serde_json::to_string(&r)?)),
                         Err(e) => log(format!("Scan error ({}): {e:#}", c.roots.join(" "))),
                     }
@@ -503,6 +508,40 @@ impl Monitor {
             running.store(false, Ordering::Relaxed);
         }
         true
+    }
+}
+
+
+/// How long a running scan may take to end after STOP before the monitor loop gives up on it (0.9.16)
+const SCAN_STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Runs a scan so that it can never hold up the stop: the walk runs in its own thread with the stop flag set (ends between
+/// two entries); if a single file-system call hangs (dead NFS/FUSE mount), the loop waits at most `SCAN_STOP_GRACE` after
+/// STOP, then leaves the thread behind. An abandoned scan reports no deletions and never completes the baseline.
+fn scan_guarded(cfg: &ScanConfig, proc: &Arc<Processor>) -> Result<tyrosd_source_scan::ScanReport> {
+    let mut cfg = cfg.clone();
+    if cfg.pace.stop.is_none() {
+        cfg.pace.stop = Some(&STOP);
+    }
+    let (tx, rx) = mpsc::channel();
+    let p = proc.clone();
+    std::thread::Builder::new().name("scan".into()).spawn(move || {
+        let _ = tx.send(tyrosd_source_scan::scan(&cfg, &p));
+    })?;
+    let mut stop_seen: Option<Instant> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(r) => return r,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if STOP.load(Ordering::Relaxed) {
+                    let t = *stop_seen.get_or_insert_with(Instant::now);
+                    if t.elapsed() >= SCAN_STOP_GRACE {
+                        anyhow::bail!("scan abandoned at stop (file-system call did not return)");
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("scan thread ended without result"),
+        }
     }
 }
 

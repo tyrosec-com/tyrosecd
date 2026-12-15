@@ -55,7 +55,7 @@ const HANDLE_CACHE_MAX: usize = 200_000;
 /// pre-resolve at most this many directories at startup (important places first, see PREWARM_FIRST)
 const PREWARM_MAX: usize = 100_000;
 /// Pre-resolve these places first: mapping deleted directories matters there (webshells, payload download, persistence)
-const PREWARM_FIRST: &[&str] = &["/etc", "/var/www", "/srv", "/root", "/tmp", "/var/tmp", "/dev/shm", "/opt", "/usr/local",
+const PREWARM_FIRST: &[&str] = &["/etc", "/var/www", "/srv", "/root", "/home", "/tmp", "/var/tmp", "/dev/shm", "/opt", "/usr/local",
     "/var/spool/cron", "/usr/lib/systemd", "/lib/systemd"];
 /// Directory names whose contents are not pre-resolved (caches, packages, version control) – on events they are
 /// still resolved normally, just not in advance
@@ -113,6 +113,8 @@ const FS_TYPES: &[&str] =
 #[derive(Debug, Clone)]
 pub struct MountInfo {
     pub mount_point: String,
+    /// directory of the file system that is mounted here (field 4, "/" unless bind mount or subvolume)
+    pub root: String,
     pub fstype: String,
     pub dev: String,
 }
@@ -126,6 +128,7 @@ pub fn mounts() -> Vec<MountInfo> {
             let sep = f.iter().position(|x| *x == "-")?;
             Some(MountInfo {
                 dev: f.get(2)?.to_string(),
+                root: unescape(f.get(3)?),
                 mount_point: unescape(f.get(4)?),
                 fstype: f.get(sep + 1)?.to_string(),
             })
@@ -231,8 +234,12 @@ pub struct MarkResult {
 
 pub struct FanotifySource {
     fd: OwnedFd,
-    /// fsid → open directory on the file system (for open_by_handle_at)
-    mount_fds: HashMap<[i32; 2], OwnedFd>,
+    /// fsid → open directory of every relevant mount of the file system (for open_by_handle_at; first = marked mount).
+    /// Several when one file system is bind-mounted several times (/etc, /home, /var/www from one disk): a handle is
+    /// only resolvable through a mount whose subtree contains it.
+    mount_fds: HashMap<[i32; 2], Vec<OwnedFd>>,
+    /// fsid → (root in the file system, mount point) of every relevant mount, longest root first (see `remap`)
+    fs_mounts: HashMap<[i32; 2], Vec<(String, String)>>,
     roots: Vec<String>,
     policy: Arc<Policy>,
     handle_cache: PathCache,
@@ -276,6 +283,7 @@ impl FanotifySource {
         let mut s = FanotifySource {
             fd,
             mount_fds: HashMap::new(),
+            fs_mounts: HashMap::new(),
             roots: roots.to_vec(),
             policy,
             handle_cache: PathCache::new(HANDLE_CACHE_MAX),
@@ -299,17 +307,18 @@ impl FanotifySource {
                 continue;
             }
             let Some(fsid) = fsid_of(&m.mount_point) else { continue };
+            s.fs_mounts.entry(fsid).or_default().push((m.root.clone(), m.mount_point.clone()));
             if !seen_dev.insert((m.dev.clone(), fsid)) {
-                continue; // bind mount of the same file system
+                // bind mount of the same file system: already marked, but keep a directory for resolving handles
+                if let (Some(v), Some(fd)) = (s.mount_fds.get_mut(&fsid), open_dir(&m.mount_point)) {
+                    v.push(fd);
+                }
+                continue;
             }
             let r = fanotify_mark(s.fd.as_raw_fd(), FAN_MARK_ADD | FAN_MARK_FILESYSTEM, mask, &m.mount_point);
             if r.is_ok() && !s.mount_fds.contains_key(&fsid) {
-                let c = CString::new(m.mount_point.clone()).unwrap();
-                // SAFETY: valid path
-                let mfd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-                if mfd >= 0 {
-                    // SAFETY: fresh fd
-                    s.mount_fds.insert(fsid, unsafe { OwnedFd::from_raw_fd(mfd) });
+                if let Some(fd) = open_dir(&m.mount_point) {
+                    s.mount_fds.insert(fsid, vec![fd]);
                 }
             }
             s.marks.push(MarkResult {
@@ -321,6 +330,9 @@ impl FanotifySource {
         }
         if !s.marks.iter().any(|m| m.ok) {
             bail!("no file system marked");
+        }
+        for v in s.fs_mounts.values_mut() {
+            v.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         }
         s.prewarm();
         Ok(s)
@@ -381,33 +393,57 @@ impl FanotifySource {
         if let Some(p) = self.handle_cache.get(key) {
             return Some(p.to_string());
         }
-        let mfd = self.mount_fds.get(&fsid)?.as_raw_fd();
+        let fds = self.mount_fds.get(&fsid)?;
         // copy file_handle with 4-byte alignment
         let mut buf = vec![0u32; handle.len().div_ceil(4) + 1];
         // SAFETY: buf is large enough for handle.len() bytes
         unsafe { std::ptr::copy_nonoverlapping(handle.as_ptr(), buf.as_mut_ptr() as *mut u8, handle.len()) };
-        // SAFETY: buf contains a valid struct file_handle
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_open_by_handle_at,
-                mfd as libc::c_long,
-                buf.as_ptr(),
-                (libc::O_PATH | libc::O_CLOEXEC) as libc::c_long,
-            )
-        };
-        if fd < 0 {
+        let mut opened = false;
+        let mut found: Option<String> = None;
+        for mfd in fds {
+            // SAFETY: buf contains a valid struct file_handle
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_open_by_handle_at,
+                    mfd.as_raw_fd() as libc::c_long,
+                    buf.as_ptr(),
+                    (libc::O_PATH | libc::O_CLOEXEC) as libc::c_long,
+                )
+            };
+            if fd < 0 {
+                continue;
+            }
+            opened = true;
+            // SAFETY: fresh fd
+            let owned = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            let Ok(p) = std::fs::read_link(format!("/proc/self/fd/{}", owned.as_raw_fd())) else { continue };
+            let p = p.to_string_lossy().into_owned();
+            if p.ends_with(" (deleted)") {
+                found = Some(p);
+                break;
+            }
+            // If the directory is outside the subtree of this mount (another bind mount of the same file system,
+            // container tmpfs, mount only in a service's namespace), readlink gives a path relative to the root of the
+            // file system ("/log.json", "/docker/volumes/x/_data/ubuntu"). Cross-check: the path must point to exactly
+            // this object for us – else try the mount roots (remap), then the next mount (pentest lab 10.12.2026: every
+            // event under /home and in new directories under /root was dropped as "foreign").
+            if same_object(owned.as_raw_fd(), &p) {
+                found = Some(p);
+                break;
+            }
+            if let Some(c) = remap(self.fs_mounts.get(&fsid).map(|v| v.as_slice()).unwrap_or(&[]), &p)
+                .into_iter()
+                .find(|c| same_object(owned.as_raw_fd(), c))
+            {
+                found = Some(c);
+                break;
+            }
+        }
+        if !opened {
             return None;
         }
-        // SAFETY: fresh fd
-        let owned = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        let p = std::fs::read_link(format!("/proc/self/fd/{}", owned.as_raw_fd())).ok()?;
-        let mut p = p.to_string_lossy().into_owned();
-        // If the directory is outside what our mount namespace sees (container tmpfs, mount only in the namespace
-        // of a service), readlink returns a path relative to the root of that file system ("/log.json" instead of the real
-        // location). Cross-check: the path must point to exactly this object for us – otherwise "foreign" (empty path).
-        if !p.ends_with(" (deleted)") && !same_object(owned.as_raw_fd(), &p) {
-            p = String::new();
-        }
+        // opened, but not visible in our namespace → "foreign" (empty path)
+        let p = found.unwrap_or_default();
         self.handle_cache.insert(key, &p);
         Some(p)
     }
@@ -599,6 +635,29 @@ impl FanotifySource {
     }
 }
 
+fn open_dir(path: &str) -> Option<OwnedFd> {
+    let c = CString::new(path).ok()?;
+    // SAFETY: valid path
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    // SAFETY: fresh fd
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Candidate paths in our namespace for `p`, a path relative to the root of the file system: for every mount whose
+/// root contains `p`, its mount point plus the rest (mounts sorted by longest root first).
+fn remap(mounts: &[(String, String)], p: &str) -> Vec<String> {
+    mounts
+        .iter()
+        .filter_map(|(root, mp)| {
+            let rest = if root == "/" { Some(p) } else if p == root { Some("") } else { p.strip_prefix(root.as_str()).filter(|r| r.starts_with('/')) }?;
+            Some(match (mp.trim_end_matches('/'), rest) {
+                ("", "") => "/".to_string(),
+                (m, r) => format!("{m}{r}"),
+            })
+        })
+        .collect()
+}
+
 /// Does `path` in our namespace point to the same object as `fd` (device + inode)?
 fn same_object(fd: i32, path: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -644,6 +703,20 @@ fn name_to_handle(path: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod path_cache_tests {
     use super::PathCache;
+
+    #[test]
+    fn remap_bind_mounts() {
+        use super::remap;
+        let v: Vec<(String, String)> = [("/docker/volumes/lab-home/_data", "/home"), ("/docker/volumes/lab-etc/_data", "/etc"), ("/", "/")]
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        assert_eq!(remap(&v, "/docker/volumes/lab-home/_data/ubuntu/.ssh"), vec!["/home/ubuntu/.ssh", "/docker/volumes/lab-home/_data/ubuntu/.ssh"]);
+        assert_eq!(remap(&v, "/docker/volumes/lab-home/_data")[0], "/home");
+        // only whole path components: _data2 is not below _data
+        assert_eq!(remap(&v, "/docker/volumes/lab-home/_data2/x"), vec!["/docker/volumes/lab-home/_data2/x"]);
+        assert!(remap(&v[..2], "/srv/x").is_empty());
+    }
 
     #[test]
     fn keys_differ_and_cache_is_bounded() {

@@ -808,7 +808,8 @@ impl Sink for RansomSink {
         let key = ransom::proc_key(e.pid.unwrap_or(0), comm, &e.proc_chain);
         // 0.9.15 (V4-06, T1490): backups deleted – also by the exempt programs (rsync --delete, restic, borg): only a
         // scheduled job (cron, systemd timer) rotates backups; checked once the threshold is reached
-        if e.op == tyrosd_core::Op::Delete {
+        // A2-4: rsync's temporary files (`.name.Ab12Cd`) removed by a transfer are no deleted backups
+        if e.op == tyrosd_core::Op::Delete && !tyrosd_detect::ransom::rsync_temp_delete(&e.path, comm, &e.proc_chain) {
             let found = self.det.lock().unwrap().backup_delete(&key, now, &e.path);
             if let Some(f) = found {
                 let pid = e.pid.unwrap_or(0).max(0) as u32;
@@ -839,7 +840,7 @@ impl Sink for RansomSink {
         let found = match e.op {
             tyrosd_core::Op::Rename => e.old_path.as_deref().and_then(|old| self.det.lock().unwrap().rename(&key, now, old, &e.path)),
             tyrosd_core::Op::Create => self.det.lock().unwrap().create(&key, now, &e.path),
-            tyrosd_core::Op::Delete => self.det.lock().unwrap().delete(&key, now, &e.path),
+            tyrosd_core::Op::Delete => self.det.lock().unwrap().delete(&key, now, &e.path, !comm.is_empty()),
             _ => {
                 if !ransom::textlike(&e.path) {
                     return;
@@ -1973,5 +1974,65 @@ mod eicar_tests {
         std::fs::remove_dir_all(&dir).ok();
         assert!(web_dir("/var/www/html/wp-content/uploads/x.txt") && !web_code("/var/www/html/wp-content/uploads/x.txt"));
         assert!(web_code("/var/www/html/x.PHP") && !web_dir("/home/u/x.txt"));
+    }
+}
+
+#[cfg(test)]
+mod backup_delete_tests {
+    use super::*;
+    use tyrosd_core::{Backend, Event, Op};
+
+    fn del(path: &str, comm: &str, chain: &[&str]) -> Event {
+        Event {
+            ts_ns: 1,
+            first_ts_ns: 1,
+            backend: Backend::Inotify,
+            op: Op::Delete,
+            path: path.into(),
+            old_path: None,
+            pid: Some(0),
+            exe: Some(format!("/usr/bin/{comm}")),
+            comm: Some(comm.into()),
+            proc_chain: chain.iter().map(|c| c.to_string()).collect(),
+            mode: None,
+            base_hash: None,
+            new_hash: None,
+            diff_lines: None,
+            diff_bytes: None,
+            meta: None,
+            note: None,
+            diff: None,
+            patch: None,
+            content: None,
+            stored_hash: None,
+        }
+    }
+
+    /// A2-4: rsync's temporary files in a backup folder are no deleted backups; real backup files deleted by rsync --delete still are
+    #[test]
+    fn rsync_temp_files_do_not_raise_backup_deleted() {
+        let d = std::env::temp_dir().join(format!("a2-backup-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let spool = Arc::new(Spool::open(d.join("s.redb").to_str().unwrap(), 1 << 20).unwrap());
+        let sink = RansomSink::new(spool.clone());
+        for i in 0..40 {
+            sink.emit(&del(&format!("/srv/backup/daily/.site-{i}.tar.gz.Ab12C{}", i % 10), "rsync", &["rsync", "sshd"]));
+        }
+        assert_eq!(spool.stats().items, 0, "temporary files removed by a transfer: no detection");
+        // the same names deleted by a shell: still counted
+        let sink2 = RansomSink::new(spool.clone());
+        for i in 0..40 {
+            sink2.emit(&del(&format!("/srv/backup/daily/.site-{i}.tar.gz.Ab12C{}", i % 10), "rm", &["rm", "bash"]));
+        }
+        assert!(spool.stats().items >= 1, "deleted by rm (not a transfer): reported");
+        // real backup archives removed by rsync --delete: still reported
+        let spool2 = Arc::new(Spool::open(d.join("s2.redb").to_str().unwrap(), 1 << 20).unwrap());
+        let sink3 = RansomSink::new(spool2.clone());
+        for i in 0..40 {
+            sink3.emit(&del(&format!("/srv/backup/daily/site-{i}.tar.gz"), "rsync", &["rsync", "sshd"]));
+        }
+        assert!(spool2.stats().items >= 1, "real backups deleted by rsync --delete outside a job: reported");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

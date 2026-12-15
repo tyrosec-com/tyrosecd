@@ -150,6 +150,24 @@ pub fn on_exit(pid: i32) {
     });
 }
 
+/// Without exit messages (agent in its own PID namespace, `execns`): mark entries whose process no longer runs (gone
+/// from /proc or another start time under the PID) as exited. Returns how many were marked.
+pub fn sweep_exited() -> usize {
+    let alive: Vec<(i32, Option<u64>)> = with(|t| t.map.values().filter(|(e, _)| e.exited.is_none()).map(|(e, _)| (e.pid, e.start)).collect());
+    let gone: Vec<i32> = alive.into_iter().filter(|(pid, start)| !runs(*pid, *start)).map(|(pid, _)| pid).collect();
+    for pid in &gone {
+        on_exit(*pid);
+    }
+    gone.len()
+}
+
+/// Does a process with this PID (and, if known, this start time) run?
+fn runs(pid: i32, start: Option<u64>) -> bool {
+    let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    let now = s.rfind(')').and_then(|r| s.get(r + 2..)).and_then(|r| r.split_whitespace().nth(19)).and_then(|x| x.parse::<u64>().ok());
+    start.is_none() || now == start
+}
+
 /// Entry for a PID. `start_now`: start time of the process currently running under this PID (None = no process)
 /// – an entry with a different known start time belongs to an earlier process and is not returned.
 pub fn get(pid: i32, start_now: Option<u64>) -> Option<Entry> {
@@ -371,6 +389,22 @@ mod tests {
         }
         assert!(t.map.len() <= MAX_ENTRIES);
         assert!(t.map.contains_key(&5));
+    }
+
+    #[test]
+    fn sweep_marks_ended_processes() {
+        // PIDs above the kernel limit (4194304) never run; the test process itself runs
+        insert(e(2_000_000_001, 1, "gone", Some(1)));
+        let me = read(std::process::id() as i32).unwrap();
+        let mut other = me.clone();
+        other.start = me.start.map(|s| s + 1); // same PID, other start time: an earlier process
+        insert(e(2_000_000_002, 1, "x", None));
+        sweep_exited();
+        assert!(with(|t| t.map[&2_000_000_001].0.exited.is_some()));
+        assert!(with(|t| t.map[&2_000_000_002].0.exited.is_some()));
+        assert!(runs(me.pid, me.start));
+        assert!(!runs(other.pid, other.start));
+        assert!(runs(me.pid, None));
     }
 
     #[test]

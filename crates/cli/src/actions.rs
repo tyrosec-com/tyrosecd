@@ -92,6 +92,31 @@ pub fn dropin_path_ok(p: &str) -> bool {
 /// Content of the drop-in for the enabled actions – `None` if no file is needed (neither restore nor
 /// quarantine). `paths`: webroots (and other locally specified folders) in which restoring is allowed.
 pub fn dropin_content(kinds: &[String], paths: &[String]) -> Result<Option<String>, String> {
+    dropin_content_with(kinds, paths, false)
+}
+
+/// Service unit written by install.sh before agent 0.5.5: `CapabilityBoundingSet` with CAP_NET_ADMIN but without
+/// CAP_NET_RAW – classic iptables (iptables-legacy) then cannot open its raw socket and every block fails. The unit
+/// cannot change itself (ProtectSystem=strict), so `tyrosecd actions enable|refresh` (local, as root) adds the
+/// capability in the actions drop-in when IP blocking is enabled. Any other set (chosen by the administrator, or the
+/// even older one without CAP_NET_ADMIN) is left alone; `~` (deny list) lines are not touched either.
+pub fn unit_lacks_net_raw(unit: &str) -> bool {
+    let sets: Vec<&str> = unit
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("CapabilityBoundingSet="))
+        .map(str::trim)
+        .collect();
+    if sets.is_empty() || sets.iter().any(|v| v.starts_with('~') || v.is_empty()) {
+        return false;
+    }
+    let has = |c: &str| sets.iter().any(|v| v.split_whitespace().any(|x| x.eq_ignore_ascii_case(c)));
+    has("CAP_NET_ADMIN") && !has("CAP_NET_RAW")
+}
+
+/// Like `dropin_content`; `net_raw`: the unit lacks CAP_NET_RAW (`unit_lacks_net_raw`) – added when IP blocking is on
+pub fn dropin_content_with(kinds: &[String], paths: &[String], net_raw: bool) -> Result<Option<String>, String> {
+    let net_raw = net_raw && kinds.iter().any(|k| k == "block_ip");
     let restore = kinds.iter().any(|k| k == "restore");
     let quarantine = kinds.iter().any(|k| k == "quarantine");
     // Decoys: create new files in webroots – the same write permission as restore (webroots only)
@@ -101,7 +126,7 @@ pub fn dropin_content(kinds: &[String], paths: &[String]) -> Result<Option<Strin
     // Holding processes: other users' processes (www-data, a webshell) need CAP_KILL – the unit itself does not grant
     // it (test report F9)
     let procs = kinds.iter().any(|k| k == "procs");
-    if !restore && !quarantine && !decoy && !harden && !procs {
+    if !restore && !quarantine && !decoy && !harden && !procs && !net_raw {
         return Ok(None);
     }
     let files = restore || quarantine || decoy || harden;
@@ -137,13 +162,18 @@ pub fn dropin_content(kinds: &[String], paths: &[String]) -> Result<Option<Strin
     if procs {
         s.push_str("# procs: freeze/continue/kill processes of other users (only on an action from the control center)\nCapabilityBoundingSet=CAP_KILL\n");
     }
+    if net_raw {
+        s.push_str("# block_ip: the unit of this installation predates CAP_NET_RAW (installer before 0.5.5); classic iptables needs it\nCapabilityBoundingSet=CAP_NET_RAW\n");
+    }
     Ok(Some(s))
 }
 
 /// Write or remove the drop-in, then `systemctl daemon-reload` (and restart the service if requested).
 /// Runs only via the local command line. `dropin` is `DROPIN` in production.
 pub fn write_dropin(dropin: &str, kinds: &[String], paths: &[String], restart: bool) -> Result<String, String> {
-    let content = dropin_content(kinds, paths)?;
+    // the unit next to the drop-in folder (…/tyrosecd.service.d/actions.conf → …/tyrosecd.service)
+    let unit = Path::new(dropin).parent().and_then(|d| d.to_str()).and_then(|d| d.strip_suffix(".d")).map(|u| std::fs::read_to_string(u).unwrap_or_default()).unwrap_or_default();
+    let content = dropin_content_with(kinds, paths, unit_lacks_net_raw(&unit))?;
     let target = Path::new(dropin);
     let changed = match &content {
         Some(c) => {
@@ -902,6 +932,8 @@ fn diagnose_block_error(ip: &IpAddr, e: String) -> String {
     );
     if legacy && !module {
         s.push_str(" – the agent may not load kernel modules; run once as root: tyrosecd actions refresh");
+    } else if legacy && has_cap(13) == Some(false) {
+        s.push_str(" – the service unit lacks CAP_NET_RAW (installed before 0.5.5); run once as root: tyrosecd actions refresh && systemctl restart tyrosecd (or the installer again)");
     }
     s
 }
@@ -1310,6 +1342,33 @@ mod tests {
         assert!(blockable(&"::ffff:91.92.93.20".parse().unwrap(), "localhost").is_ok());
         assert_eq!(canonical("::ffff:91.92.93.20".parse().unwrap()), "91.92.93.20".parse::<IpAddr>().unwrap());
         assert_eq!(canonical("2001:db8::1".parse().unwrap()), "2001:db8::1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn net_raw_only_for_the_old_unit_and_blocking() {
+        let k = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let old = "[Service]\nCapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_SYS_RESOURCE CAP_AUDIT_READ CAP_NET_ADMIN\n";
+        let now = "[Service]\nCapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_SYS_RESOURCE CAP_AUDIT_READ CAP_NET_ADMIN CAP_NET_RAW\n";
+        let oldest = "[Service]\nCapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_SYS_RESOURCE CAP_AUDIT_READ\n";
+        assert!(unit_lacks_net_raw(old));
+        assert!(!unit_lacks_net_raw(now) && !unit_lacks_net_raw(oldest) && !unit_lacks_net_raw("") && !unit_lacks_net_raw("CapabilityBoundingSet=~CAP_SYS_MODULE\nCapabilityBoundingSet=CAP_NET_ADMIN\n"));
+        // only with IP blocking enabled; also without any other action
+        let c = dropin_content_with(&k(&["block_ip"]), &[], true).unwrap().unwrap();
+        assert!(c.contains("\nCapabilityBoundingSet=CAP_NET_RAW\n") && !c.contains("ReadWritePaths") && !c.contains("CAP_CHOWN"), "{c}");
+        assert_eq!(dropin_content_with(&k(&["restore"]), &k(&["/var/www"]), true).unwrap().unwrap().contains("CAP_NET_RAW"), false);
+        assert_eq!(dropin_content_with(&k(&["block_ip"]), &[], false).unwrap(), None);
+        // writing next to a temporary unit
+        let d = std::env::temp_dir().join(format!("tyro-netraw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("tyrosecd.service.d")).unwrap();
+        std::fs::write(d.join("tyrosecd.service"), old).unwrap();
+        let dropin = d.join("tyrosecd.service.d/actions.conf");
+        write_dropin(dropin.to_str().unwrap(), &k(&["block_ip"]), &[], false).unwrap();
+        assert!(std::fs::read_to_string(&dropin).unwrap().contains("CapabilityBoundingSet=CAP_NET_RAW"));
+        std::fs::write(d.join("tyrosecd.service"), now).unwrap();
+        write_dropin(dropin.to_str().unwrap(), &k(&["block_ip"]), &[], false).unwrap();
+        assert!(!dropin.exists(), "current unit: no drop-in needed");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

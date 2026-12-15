@@ -24,6 +24,10 @@ pub struct Package {
     pub source: String,
     /// Location (webroot or lockfile), empty for system packages
     pub location: String,
+    /// `Some(false)`: entry from a `composer.lock` that has no `vendor/composer/installed.json` next to it (e.g. a Shopware
+    /// plugin folder) – the packages are listed, not installed (A2-1). `None` = as before (older agents never send it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<bool>,
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -33,6 +37,10 @@ pub struct Software {
     pub os_id: String,
     pub os_version: String,
     pub packages: Vec<Package>,
+    /// enabled package sources (host and path prefix only, no credentials) – tells the central server which packages come
+    /// from a vendor repository instead of the distribution
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<crate::repos::Repo>,
 }
 
 fn os_release() -> (String, String) {
@@ -119,7 +127,7 @@ pub fn parse_dpkg(s: &str, eco: &str) -> Vec<Package> {
             None if !source.is_empty() => (source, version),
             None => (name, version),
         };
-        out.insert(Package { ecosystem: eco.into(), name: src_name.into(), version: src_ver.into(), source: "pkg".into(), location: String::new() });
+        out.insert(Package { ecosystem: eco.into(), name: src_name.into(), version: src_ver.into(), source: "pkg".into(), location: String::new(), installed: None });
     }
     out.into_iter().collect()
 }
@@ -156,7 +164,7 @@ pub fn parse_rpm_qa(s: &str, eco: &str) -> Vec<Package> {
         let srpm = f[0].trim_end_matches(".src.rpm");
         let name = srpm.rsplitn(3, '-').nth(2).unwrap_or(srpm);
         let ver = if f[1] == "0" { format!("{}-{}", f[2], f[3]) } else { format!("{}:{}-{}", f[1], f[2], f[3]) };
-        out.insert(Package { ecosystem: eco.into(), name: name.into(), version: ver, source: "pkg".into(), location: String::new() });
+        out.insert(Package { ecosystem: eco.into(), name: name.into(), version: ver, source: "pkg".into(), location: String::new(), installed: None });
     }
     out.into_iter().collect()
 }
@@ -221,7 +229,7 @@ pub fn apk_packages_in(fs: &FsRoot, eco: &str) -> Vec<Package> {
         let (p, v, o) = (get("P:"), get("V:"), get("o:"));
         if !p.is_empty() && !v.is_empty() {
             let name = if o.is_empty() { p } else { o };
-            out.insert(Package { ecosystem: eco.into(), name: name.into(), version: v.into(), source: "pkg".into(), location: String::new() });
+            out.insert(Package { ecosystem: eco.into(), name: name.into(), version: v.into(), source: "pkg".into(), location: String::new(), installed: None });
         }
     }
     out.into_iter().collect()
@@ -245,7 +253,7 @@ pub fn wordpress(webroots: &[String]) -> Vec<Package> {
 pub fn wordpress_in(fs: &FsRoot, webroots: &[String]) -> Vec<Package> {
     let mut out = Vec::new();
     for wp in tyrosd_check::wordpress::find_in(fs, webroots) {
-        out.push(Package { ecosystem: "WordPress".into(), name: "wordpress".into(), version: wp.version.clone(), source: "wp-core".into(), location: wp.root.clone() });
+        out.push(Package { ecosystem: "WordPress".into(), name: "wordpress".into(), version: wp.version.clone(), source: "wp-core".into(), location: wp.root.clone(), installed: None });
         for (sub, kind) in [("plugins", "wp-plugin"), ("themes", "wp-theme")] {
             let base = format!("{}/wp-content/{sub}", wp.root);
             for (slug, k) in fs.read_dir(&base, 10_000) {
@@ -255,7 +263,7 @@ pub fn wordpress_in(fs: &FsRoot, webroots: &[String]) -> Vec<Package> {
                 let dir = format!("{base}/{slug}");
                 let ver = if kind == "wp-plugin" { tyrosd_check::wordpress::plugin_version_in(fs, &dir) } else { theme_version_in(fs, &dir) };
                 if let Some(v) = ver {
-                    out.push(Package { ecosystem: "WordPress".into(), name: slug, version: v, source: kind.into(), location: wp.root.clone() });
+                    out.push(Package { ecosystem: "WordPress".into(), name: slug, version: v, source: kind.into(), location: wp.root.clone(), installed: None });
                 }
             }
         }
@@ -284,9 +292,16 @@ pub fn lockfiles_in(fs: &FsRoot, webroots: &[String]) -> Vec<Package> {
     let mut out = Vec::new();
     for w in webroots {
         let mut found = Vec::new();
+        // installed state of projects without a lock (plan A4, stage 2): `vendor/composer/installed.json`, `node_modules/.package-lock.json`
+        let mut installed: Vec<String> = Vec::new();
         fs.walk(w, 4, 1_000_000, &mut |p, k| {
             let name = p.rsplit('/').next().unwrap_or("");
             if k == Kind::Dir {
+                match name {
+                    "vendor" => installed.push(format!("{p}/composer/installed.json")),
+                    "node_modules" => installed.push(format!("{p}/.package-lock.json")),
+                    _ => {}
+                }
                 // hidden folders (.git, .cargo, .cache, .npm …), dependency and build folders: not their own projects
                 return !name.starts_with('.') && !matches!(name, "vendor" | "node_modules" | "cache" | "uploads" | "target" | "site-packages" | "dist-packages");
             }
@@ -295,6 +310,7 @@ pub fn lockfiles_in(fs: &FsRoot, webroots: &[String]) -> Vec<Package> {
             }
             false
         });
+        let locks = found.clone();
         for p in found {
             if p.ends_with("/Gemfile.lock") || p.ends_with("/Cargo.lock") {
                 if let Some(t) = fs.read(&p, 20 << 20).and_then(|d| String::from_utf8(d).ok()) {
@@ -304,11 +320,14 @@ pub fn lockfiles_in(fs: &FsRoot, webroots: &[String]) -> Vec<Package> {
             }
             let Some(v) = fs.read(&p, 20 << 20).and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok()) else { continue };
             if p.ends_with("/composer.lock") {
+                // A2-1: a lock without `vendor/composer/installed.json` next to it lists packages that are not installed (stat only)
+                let project = p.strip_suffix("/composer.lock").unwrap_or("");
+                let no_vendor = !fs.exists(&format!("{project}/vendor/composer/installed.json"));
                 // development dependencies (packages-dev, "dev": true) do not run in production – left out (noise)
                 for sec in ["packages"] {
                     for pkg in v[sec].as_array().into_iter().flatten() {
                         if let (Some(n), Some(ver)) = (pkg["name"].as_str(), pkg["version"].as_str()) {
-                            out.push(Package { ecosystem: "Packagist".into(), name: n.into(), version: ver.trim_start_matches('v').into(), source: "composer".into(), location: p.clone() });
+                            out.push(Package { ecosystem: "Packagist".into(), name: n.into(), version: ver.trim_start_matches('v').into(), source: "composer".into(), location: p.clone(), installed: no_vendor.then_some(false) });
                         }
                     }
                 }
@@ -319,7 +338,40 @@ pub fn lockfiles_in(fs: &FsRoot, webroots: &[String]) -> Vec<Package> {
                         continue;
                     }
                     if let Some(ver) = pkg["version"].as_str() {
-                        out.push(Package { ecosystem: "npm".into(), name: n.into(), version: ver.into(), source: "npm".into(), location: p.clone() });
+                        out.push(Package { ecosystem: "npm".into(), name: n.into(), version: ver.into(), source: "npm".into(), location: p.clone(), installed: None });
+                    }
+                }
+            }
+        }
+        // Projects without a lock file: the installed state (Composer's installed.json, npm's hidden lock). Only if the folder has
+        // no lock of its own (that one already lists everything); development packages are left out like in the locks.
+        for p in installed {
+            let composer = p.ends_with("/composer/installed.json");
+            let project = if composer { p.strip_suffix("/vendor/composer/installed.json") } else { p.strip_suffix("/node_modules/.package-lock.json") }.unwrap_or("");
+            let lock = if composer { "composer.lock" } else { "package-lock.json" };
+            if project.is_empty() || locks.iter().any(|f| f == &format!("{project}/{lock}")) {
+                continue;
+            }
+            let Some(v) = fs.read(&p, 20 << 20).and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok()) else { continue };
+            if composer {
+                // Composer 2: {"packages": [...], "dev-package-names": [...]}; Composer 1: a plain list
+                let list = if v.is_array() { &v } else { &v["packages"] };
+                let dev: Vec<&str> = v["dev-package-names"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+                for pkg in list.as_array().into_iter().flatten() {
+                    if let (Some(n), Some(ver)) = (pkg["name"].as_str(), pkg["version"].as_str()) {
+                        if !dev.contains(&n) && !ver.is_empty() {
+                            out.push(Package { ecosystem: "Packagist".into(), name: n.into(), version: ver.trim_start_matches('v').into(), source: "composer-inst".into(), location: p.clone(), installed: None });
+                        }
+                    }
+                }
+            } else {
+                for (k, pkg) in v["packages"].as_object().into_iter().flatten() {
+                    let Some(n) = k.rsplit("node_modules/").next().filter(|n| !n.is_empty() && k.contains("node_modules/")) else { continue };
+                    if pkg["dev"].as_bool() == Some(true) {
+                        continue;
+                    }
+                    if let Some(ver) = pkg["version"].as_str() {
+                        out.push(Package { ecosystem: "npm".into(), name: n.into(), version: ver.into(), source: "npm-inst".into(), location: p.clone(), installed: None });
                     }
                 }
             }
@@ -345,7 +397,7 @@ pub fn parse_gemfile_lock(t: &str, loc: &str) -> Vec<Package> {
         let Some((name, rest)) = l.trim().split_once(" (") else { continue };
         let ver = rest.trim_end_matches(')').split('-').next().unwrap_or("").to_string();
         if !name.is_empty() && ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            out.push(Package { ecosystem: "RubyGems".into(), name: name.into(), version: ver, source: "gemfile".into(), location: loc.into() });
+            out.push(Package { ecosystem: "RubyGems".into(), name: name.into(), version: ver, source: "gemfile".into(), location: loc.into(), installed: None });
         }
     }
     out
@@ -358,7 +410,7 @@ pub fn parse_cargo_lock(t: &str, loc: &str) -> Vec<Package> {
         let val = |k: &str| block.lines().find_map(|l| l.strip_prefix(&format!("{k} = \""))).map(|v| v.trim_end_matches('"').to_string());
         if let (Some(n), Some(v), Some(src)) = (val("name"), val("version"), val("source")) {
             if src.starts_with("registry+") {
-                out.push(Package { ecosystem: "crates.io".into(), name: n, version: v, source: "cargo".into(), location: loc.into() });
+                out.push(Package { ecosystem: "crates.io".into(), name: n, version: v, source: "cargo".into(), location: loc.into(), installed: None });
             }
         }
     }
@@ -410,7 +462,7 @@ pub fn python_packages(roots: &[String]) -> Vec<Package> {
             let head = t.split("\n\n").next().unwrap_or("");
             let field = |k: &str| head.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string());
             if let (Some(name), Some(ver)) = (field("Name:"), field("Version:")) {
-                out.push(Package { ecosystem: "PyPI".into(), name, version: ver, source: "pip".into(), location: d.clone() });
+                out.push(Package { ecosystem: "PyPI".into(), name, version: ver, source: "pip".into(), location: d.clone(), installed: None });
             }
         }
     }
@@ -482,7 +534,7 @@ pub fn collect_with(roots: &[String]) -> Software {
     packages.extend(python_packages(&webroots));
     // the central server keeps at most 50 000 entries per list – system packages come first and are always kept
     packages.truncate(MAX_PACKAGES);
-    Software { os_ecosystem: eco, os_id, os_version, packages }
+    Software { os_ecosystem: eco, os_id, os_version, packages, repos: crate::repos::collect() }
 }
 
 #[cfg(test)]
@@ -591,6 +643,81 @@ Version: 1
         assert!(r.contains(&"/users/www/app".to_string()) && r.contains(&"/users/www/shop".to_string()));
         assert!(!r.contains(&"/users/www/app/public".to_string()), "nested root searched once");
         assert!(!r.iter().any(|x| x == "relative" || x == "/"));
+    }
+
+    /// Plan A4, stage 2: installed state of projects without a lock file
+    #[test]
+    fn installed_state_without_lock_is_read_and_with_lock_ignored() {
+        let d = std::env::temp_dir().join(format!("tyrosd-inst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let w = |rel: &str, body: &str| {
+            let f = d.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, body).unwrap();
+        };
+        // Composer 2 without a lock: dev packages (dev-package-names) are left out
+        w("shop/vendor/composer/installed.json", r#"{"packages":[{"name":"symfony/http-kernel","version":"v6.4.15"},{"name":"monolog/monolog","version":"3.5.0"},{"name":"phpunit/phpunit","version":"10.5.0"}],"dev":true,"dev-package-names":["phpunit/phpunit"]}"#);
+        // Composer 1 (plain list) in another project
+        w("old/vendor/composer/installed.json", r#"[{"name":"guzzlehttp/guzzle","version":"6.5.8"}]"#);
+        // a project WITH a lock: installed.json is not read in addition
+        w("locked/composer.lock", r#"{"packages":[{"name":"laravel/framework","version":"v11.31.0"}]}"#);
+        w("locked/vendor/composer/installed.json", r#"{"packages":[{"name":"laravel/framework","version":"v11.30.0"},{"name":"extra/pkg","version":"1.0.0"}]}"#);
+        // broken JSON, empty file, directory instead of a file: silently skipped
+        w("broken/vendor/composer/installed.json", "{\"packages\": [");
+        w("empty/vendor/composer/installed.json", "");
+        std::fs::create_dir_all(d.join("dir/vendor/composer/installed.json")).unwrap();
+        // npm: hidden lock inside node_modules (dev packages left out), and a project with its own package-lock.json
+        w("web/node_modules/.package-lock.json", r#"{"packages":{"":{},"node_modules/next":{"version":"14.2.3"},"node_modules/@scope/pkg":{"version":"1.2.3"},"node_modules/eslint":{"version":"9.0.0","dev":true}}}"#);
+        w("webl/package-lock.json", r#"{"packages":{"node_modules/next":{"version":"14.1.0"}}}"#);
+        w("webl/node_modules/.package-lock.json", r#"{"packages":{"node_modules/next":{"version":"14.0.0"}}}"#);
+        let root = d.to_string_lossy().into_owned();
+        let got: Vec<String> = lockfiles(&[root.clone()]).iter().map(|p| format!("{}|{}|{}|{}", p.ecosystem, p.name, p.version, p.source)).collect();
+        let has = |s: &str| got.iter().any(|g| g == s);
+        assert!(has("Packagist|symfony/http-kernel|6.4.15|composer-inst"), "{got:?}");
+        assert!(has("Packagist|monolog/monolog|3.5.0|composer-inst"));
+        assert!(!got.iter().any(|g| g.contains("phpunit")), "dev packages stay out");
+        assert!(has("Packagist|guzzlehttp/guzzle|6.5.8|composer-inst"), "Composer 1 list");
+        assert!(has("Packagist|laravel/framework|11.31.0|composer"), "the lock wins");
+        assert!(!got.iter().any(|g| g.contains("11.30.0") || g.contains("extra/pkg")), "installed.json next to a lock is not read: {got:?}");
+        assert!(has("npm|next|14.2.3|npm-inst") && has("npm|@scope/pkg|1.2.3|npm-inst"));
+        assert!(!got.iter().any(|g| g.contains("eslint")));
+        assert!(has("npm|next|14.1.0|npm") && !got.iter().any(|g| g.contains("14.0.0")), "package-lock.json wins over the hidden lock");
+        // the location is the file itself (inside the project folder)
+        let loc = lockfiles(&[root.clone()]).into_iter().find(|p| p.name == "monolog/monolog").unwrap().location;
+        assert!(loc.ends_with("/shop/vendor/composer/installed.json"), "{loc}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A2-1: Shopware layout – shop root with vendor, plugin folders with their own composer.lock but without vendor
+    #[test]
+    fn lock_without_vendor_is_marked_not_installed() {
+        let d = std::env::temp_dir().join(format!("tyrosd-a21-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let w = |rel: &str, body: &str| {
+            let f = d.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, body).unwrap();
+        };
+        let lock = r#"{"packages":[{"name":"twig/twig","version":"v3.8.0"}]}"#;
+        w("shop/composer.lock", lock);
+        w("shop/vendor/composer/installed.json", r#"{"packages":[]}"#);
+        w("shop/custom/plugins/SwagPlatformSecurity/composer.lock", lock);
+        w("shop/custom/plugins/OtherPlugin/composer.lock", lock);
+        w("shop/custom/plugins/OtherPlugin/vendor/composer/installed.json", r#"{"packages":[]}"#);
+        // vendor exists but without installed.json: still "not installed"
+        w("shop/custom/plugins/Half/composer.lock", lock);
+        std::fs::create_dir_all(d.join("shop/custom/plugins/Half/vendor/bin")).unwrap();
+        let got = lockfiles(&[d.join("shop").to_string_lossy().into_owned()]);
+        let st = |suffix: &str| got.iter().find(|p| p.location.ends_with(suffix)).map(|p| p.installed);
+        assert_eq!(st("/shop/composer.lock"), Some(None), "root with vendor: unchanged");
+        assert_eq!(st("/OtherPlugin/composer.lock"), Some(None), "plugin with its own vendor: unchanged");
+        assert_eq!(st("/SwagPlatformSecurity/composer.lock"), Some(Some(false)));
+        assert_eq!(st("/Half/composer.lock"), Some(Some(false)));
+        // serialisation: field only when false
+        let j = serde_json::to_string(&got).unwrap();
+        assert_eq!(j.matches("\"installed\":false").count(), 2, "{j}");
+        assert!(!j.contains("\"installed\":true") && !j.contains("null"));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

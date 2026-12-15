@@ -195,6 +195,7 @@ pub fn heartbeat_loop(
                 panics: tyrosd_core::guard::PANICS.load(Ordering::Relaxed),
                 sensor_restarts: tyrosd_core::supervise::RESTARTS.load(Ordering::Relaxed),
                 sensors_stalled: tyrosd_core::supervise::stalled().join(","),
+                clock_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
             };
             if let Ok(r) = client.post("/v1/heartbeat", &hb.encode_to_vec(), false) {
                 if let Ok(ack) = pb::HeartbeatAck::decode(r.as_slice()) {
@@ -241,6 +242,7 @@ VmRSS:	   40960 kB
             panics: 2,
             sensor_restarts: 1,
             sensors_stalled: "fanotify,proc_connector".into(),
+            clock_ms: 1_765_000_000_123,
             proc_lost: 7,
             ..Default::default()
         };
@@ -249,6 +251,6 @@ VmRSS:	   40960 kB
         // a heartbeat of an older agent decodes with zero values
         let old = pb::Heartbeat { proc_lost: 7, ..Default::default() };
         let back = pb::Heartbeat::decode(old.encode_to_vec().as_slice()).unwrap();
-        assert_eq!((back.exec_total, back.rss_peak_kb, back.sensors_stalled.as_str()), (0, 0, ""));
+        assert_eq!((back.exec_total, back.rss_peak_kb, back.sensors_stalled.as_str(), back.clock_ms), (0, 0, "", 0));
     }
 }

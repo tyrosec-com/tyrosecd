@@ -154,6 +154,8 @@ struct Pending {
 
 pub struct State {
     db: Database,
+    /// the diff bases could not be dropped after a change of the redaction rules: hide them in memory instead
+    stale_bases: bool,
     pending: Mutex<Pending>,
     blob_bytes: AtomicU64,
     blob_budget: u64,
@@ -180,6 +182,12 @@ impl State {
             txn.open_table(ACTIONS)?;
         }
         txn.commit()?;
+        // Redaction rules changed (A1): the stored diff bases were masked with the old rules and may hold a plaintext secret.
+        // Drop them, so the next change goes out as a full, freshly masked content (`no_base`) instead of a diff against them.
+        let stale_bases = match Self::drop_old_bases(&db) {
+            Ok(()) => false,
+            Err(_) => true,
+        };
         let blob_bytes = {
             let r = db.begin_read()?;
             let m = r.open_table(META)?;
@@ -190,6 +198,7 @@ impl State {
             db,
             pending: Mutex::new(Pending::default()),
             blob_bytes: AtomicU64::new(blob_bytes),
+            stale_bases,
             blob_budget,
             last_durable: Mutex::new(Instant::now()),
             path: path.to_string(),
@@ -207,7 +216,61 @@ impl State {
         Ok(s)
     }
 
+    /// Version of the redaction rules (`redact::REDACT_VERSION`) the stored diff bases were made with. On a mismatch
+    /// (update, or a state of an older agent without the entry) all bases are dropped: `Entry.stored = None` and the
+    /// blob table is emptied. Fresh state: only the version is written.
+    fn drop_old_bases(db: &Database) -> Result<()> {
+        let cur = crate::redact::REDACT_VERSION;
+        let have = {
+            let r = db.begin_read()?;
+            let m = r.open_table(META)?;
+            let v = m.get("redact_version")?.map(|g| g.value()).unwrap_or(0);
+            v
+        };
+        if have == cur {
+            return Ok(());
+        }
+        let mut txn = db.begin_write()?;
+        txn.set_durability(Durability::Immediate);
+        {
+            let mut rewrite: Vec<(String, Vec<u8>)> = Vec::new();
+            {
+                let t = txn.open_table(STATE)?;
+                for kv in t.iter()? {
+                    let (k, v) = kv?;
+                    if v.value().first().is_some_and(|f| f & 1 != 0) {
+                        if let Some(mut e) = Entry::decode(v.value()) {
+                            e.stored = None;
+                            rewrite.push((k.value().to_string(), e.encode()));
+                        }
+                    }
+                }
+            }
+            let mut t = txn.open_table(STATE)?;
+            for (k, v) in &rewrite {
+                t.insert(k.as_str(), v.as_slice())?;
+            }
+        }
+        txn.delete_table(BLOBS)?;
+        txn.open_table(BLOBS)?;
+        {
+            let mut m = txn.open_table(META)?;
+            m.insert("blob_bytes", 0)?;
+            m.insert("redact_version", cur)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     pub fn get(&self, path: &str) -> Option<Entry> {
+        let mut e = self.get_raw(path)?;
+        if self.stale_bases {
+            e.stored = None;
+        }
+        Some(e)
+    }
+
+    fn get_raw(&self, path: &str) -> Option<Entry> {
         if let Some(e) = self.pending.lock().unwrap().state.get(path) {
             return e.clone();
         }
@@ -272,6 +335,14 @@ impl State {
         let Ok(Some(g)) = t.get(path) else { return false };
         let found = g.value().chunks_exact(32).any(|c| c == h.as_slice());
         found
+    }
+
+    /// Test helper: pretend the stored bases were made with the rule version `v` (takes effect on the next `open`).
+    #[cfg(test)]
+    pub fn test_set_rules_version(&self, v: u64) {
+        let txn = self.db.begin_write().unwrap();
+        txn.open_table(META).unwrap().insert("redact_version", v).unwrap();
+        txn.commit().unwrap();
     }
 
     pub fn blob_exists(&self, h: &[u8; 32]) -> bool {
@@ -582,5 +653,41 @@ mod tests {
         let s = State::open(&p, 4, 64).unwrap();
         let big: Vec<u8> = (0..10_000u32).flat_map(|i| i.to_le_bytes()).collect();
         assert!(!s.blob_put(&[3; 32], &big), "budget must apply");
+    }
+
+    /// A1 (F2): after a change of the redaction rules the diff bases (masked with the old rules) are dropped
+    #[test]
+    fn old_redaction_bases_are_dropped_on_rule_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.redb").to_string_lossy().into_owned();
+        {
+            let s = State::open(&p, 4, 1 << 20).unwrap();
+            s.put("/srv/a/.env", Entry { hash: [7; 32], stored: Some([9; 32]), meta: meta() });
+            s.put("/srv/a/b", Entry { hash: [8; 32], stored: None, meta: meta() });
+            assert!(s.blob_put(&[9; 32], b"STRIPE=sk_live_plaintext"));
+            s.flush(true).unwrap();
+            // same rule version: nothing is dropped
+            assert!(!s.stale_bases);
+            let mut txn = s.db.begin_write().unwrap();
+            txn.open_table(META).unwrap().insert("redact_version", 1u64).unwrap();
+            txn.commit().unwrap();
+        }
+        let s = State::open(&p, 4, 1 << 20).unwrap();
+        let e = s.get("/srv/a/.env").unwrap();
+        assert_eq!(e.stored, None, "base dropped");
+        assert_eq!(e.hash, [7; 32], "raw hash stays");
+        assert!(s.blob_get(&[9; 32]).is_none(), "old blob gone");
+        assert_eq!(s.get("/srv/a/b").unwrap().hash, [8; 32]);
+        assert_eq!(s.blob_bytes(), 0);
+        drop(s);
+        // third start with the current version: bases made now stay
+        let s = State::open(&p, 4, 1 << 20).unwrap();
+        s.put("/srv/a/c", Entry { hash: [1; 32], stored: Some([2; 32]), meta: meta() });
+        assert!(s.blob_put(&[2; 32], b"x"));
+        s.flush(true).unwrap();
+        drop(s);
+        let s = State::open(&p, 4, 1 << 20).unwrap();
+        assert_eq!(s.get("/srv/a/c").unwrap().stored, Some([2; 32]));
+        assert_eq!(s.blob_get(&[2; 32]).unwrap(), b"x");
     }
 }

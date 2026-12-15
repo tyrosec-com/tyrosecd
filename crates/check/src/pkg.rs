@@ -10,6 +10,8 @@ use tyrosd_core::rootfs::{self, FsRoot};
 const TOTAL_BUDGET: u64 = 512 << 20;
 /// at most this many entries in /var/lib/dpkg/info
 const MAX_DPKG_INFO: usize = 200_000;
+/// at most this many packages in /var/lib/pacman/local
+const MAX_PACMAN: usize = 20_000;
 
 pub struct PackageDb {
     pub kind: &'static str,
@@ -38,8 +40,12 @@ pub fn parse_rpm_line(l: &str) -> Option<(String, RpmFile)> {
     if f.len() < 6 || !f[0].starts_with('/') {
         return None;
     }
-    // take the digest only if SHA-256 (algorithm 8); empty digests = directory/symlink
-    let sha = if f[4] == "8" && f[5].len() == 64 { f[5].to_string() } else { String::new() };
+    // take the digest only if SHA-256 (algorithm 8); empty digests = directory/symlink. A2-7: `%ghost` files (RPMFILE_GHOST = 64 in
+    // the 7th column) are created by scriptlets – `alternatives` links like /usr/bin/ld and /usr/lib64/libnssckbi.so on EL7 – and
+    // their content is not part of the package, so no digest is compared (rpm -V skips them as well). Before, which of the link
+    // and its target was hashed first depended on the hash-map order → the finding flickered between runs.
+    let ghost = f.get(6).map(|x| x.trim()).is_some_and(|x| x.parse::<u32>().map(|n| n & 64 != 0).unwrap_or_else(|_| x.contains('g')));
+    let sha = if f[4] == "8" && f[5].len() == 64 && !ghost { f[5].to_string() } else { String::new() };
     Some((f[0].to_string(), RpmFile { name: f[1].to_string(), evr: f[2].to_string(), arch: f[3].to_string(), sha256: sha }))
 }
 
@@ -125,10 +131,30 @@ impl PackageDb {
             }
             return db;
         }
+        // A2-7: Arch Linux (pacman): /var/lib/pacman/local/<name>-<version>/files lists the files of a package after `%FILES%` as
+        // relative paths (directories with a trailing slash); a few thousand small files at most, bounded like the others
+        if fs.is_dir("/var/lib/pacman/local") {
+            db.kind = "pacman";
+            for (name, kind) in fs.read_dir("/var/lib/pacman/local", MAX_PACMAN) {
+                if kind != rootfs::Kind::Dir || name.contains("..") {
+                    continue;
+                }
+                let Some(s) = rd_str(&format!("/var/lib/pacman/local/{name}/files"), 16 << 20) else { continue };
+                let mut in_files = false;
+                for l in s.lines() {
+                    if l.starts_with('%') {
+                        in_files = l == "%FILES%";
+                    } else if in_files && !l.is_empty() && !l.contains("..") {
+                        db.files.insert(format!("/{}", l.trim_end_matches('/')));
+                    }
+                }
+            }
+            return db;
+        }
         if fs.is_host_root() && which("rpm") {
             // single values inside the array loop as %{=TAG}
             // (otherwise: "array iterator used with different sized arrays")
-            let qf = "[%{FILENAMES}\\t%{=NAME}\\t%{=EPOCHNUM}:%{=VERSION}-%{=RELEASE}\\t%{=ARCH}\\t%{=FILEDIGESTALGO}\\t%{FILEDIGESTS}\\n]";
+            let qf = "[%{FILENAMES}\\t%{=NAME}\\t%{=EPOCHNUM}:%{=VERSION}-%{=RELEASE}\\t%{=ARCH}\\t%{=FILEDIGESTALGO}\\t%{FILEDIGESTS}\\t%{FILEFLAGS}\\n]";
             if let Some(out) = tyrosd_core::cmd::output(std::process::Command::new("rpm").args(["-qa", "--qf", qf]), std::time::Duration::from_secs(300), 256 << 20) {
                 db.kind = "rpm";
                 let s = String::from_utf8_lossy(&out.stdout);
@@ -149,6 +175,15 @@ impl PackageDb {
     pub fn owns(&self, p: &str) -> bool {
         if self.files.contains(p) {
             return true;
+        }
+        // Arch Linux is a merged-/usr system: /bin, /sbin, /usr/sbin → /usr/bin and /lib, /lib64, /usr/lib64 → /usr/lib (symbolic links),
+        // while pacman lists only the /usr paths
+        if self.kind == "pacman" {
+            for (from, to) in [("/usr/sbin/", "/usr/bin/"), ("/sbin/", "/usr/bin/"), ("/bin/", "/usr/bin/"), ("/usr/lib64/", "/usr/lib/"), ("/lib64/", "/usr/lib/"), ("/lib/", "/usr/lib/")] {
+                if let Some(rest) = p.strip_prefix(from) {
+                    return self.files.contains(&format!("{to}{rest}"));
+                }
+            }
         }
         if let Some(rest) = p.strip_prefix("/usr") {
             if self.files.contains(rest) {
@@ -184,6 +219,67 @@ mod rpm_tests {
         let l = format!("/usr/bin/x	foo	0:1-1.el7	x86_64	1	{}", "ab".repeat(16)); // md5 (EL7) → no SHA-256
         assert!(super::parse_rpm_line(&l).unwrap().1.sha256.is_empty());
         assert!(super::parse_rpm_line("/etc	filesystem	0:3.16-2.el9	x86_64	8	").unwrap().1.sha256.is_empty());
+        // A2-7: %ghost (flag 64; also written as letters) carries no digest – alternatives links on EL7 flickered
+        let ghost = format!("/usr/bin/ld	binutils	0:2.27-44.base.el7	x86_64	8	{}	64", "cd".repeat(32));
+        assert!(super::parse_rpm_line(&ghost).unwrap().1.sha256.is_empty());
+        assert!(super::parse_rpm_line(&format!("/usr/bin/ld	binutils	0:2.27-44	x86_64	8	{}	cg", "cd".repeat(32))).unwrap().1.sha256.is_empty());
+        // other flags (config 1, doc 2, config+noreplace 17 …) keep the digest
+        for fl in ["0", "1", "2", "17", "c", "d", ""] {
+            let l = format!("/usr/bin/x	foo	0:1-1	x86_64	8	{}	{fl}", "ab".repeat(32));
+            assert_eq!(super::parse_rpm_line(&l).unwrap().1.sha256.len(), 64, "flags {fl:?}");
+        }
+    }
+
+    /// A2-7: Arch Linux package database
+    #[test]
+    fn pacman_database_is_read() {
+        let d = std::env::temp_dir().join(format!("tyrosd-pacman-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let w = |rel: &str, body: &str| {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        w("var/lib/pacman/local/sudo-1.9.16.p2-1/desc", "%NAME%
+sudo
+");
+        w("var/lib/pacman/local/sudo-1.9.16.p2-1/files", "%FILES%
+usr/
+usr/bin/
+usr/bin/sudo
+usr/bin/sudoedit
+
+%BACKUP%
+etc/sudoers	abc
+");
+        w("var/lib/pacman/local/util-linux-2.40-1/files", "%FILES%
+usr/bin/su
+usr/bin/mount
+");
+        w("var/lib/pacman/local/broken-1/files", "");
+        w("var/lib/pacman/local/ALPM_DB_VERSION", "9
+");
+        let db = super::PackageDb::load(d.to_str().unwrap());
+        assert_eq!(db.kind, "pacman");
+        for p in ["/usr/bin/sudo", "/usr/bin/su", "/usr/bin/mount", "/usr/bin/sudoedit"] {
+            assert!(db.owns(p), "{p}");
+        }
+        assert!(db.available());
+        // merged /usr: the same file under the old paths
+        assert!(db.owns("/bin/su") && db.owns("/sbin/mount") && db.owns("/usr/sbin/sudo") && !db.owns("/sbin/evil") && !db.owns("/lib/su"));
+        w("var/lib/pacman/local/pam-1.6-1/files", "%FILES%
+usr/lib/security/pam_unix.so
+");
+        let db = super::PackageDb::load(d.to_str().unwrap());
+        assert!(db.owns("/lib64/security/pam_unix.so") && db.owns("/lib/security/pam_unix.so") && db.owns("/usr/lib64/security/pam_unix.so") && !db.owns("/lib64/security/pam_evil.so"));
+                assert!(!db.owns("/usr/bin/evil") && !db.owns("/tmp/su") && !db.owns("/etc/sudoers"), "only the %FILES% section counts");
+        // no package database at all
+        let e = std::env::temp_dir().join(format!("tyrosd-nopkg-{}", std::process::id()));
+        std::fs::create_dir_all(&e).unwrap();
+        let none = super::PackageDb::load(e.to_str().unwrap());
+        assert!(!none.available() && none.kind == "none");
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(e);
     }
 }
 

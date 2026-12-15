@@ -13,13 +13,20 @@
 pub mod beacon;
 pub mod behavior;
 pub mod deploy;
+pub mod execns;
 pub mod filerules;
+pub mod guards;
 pub mod lateral;
+pub mod mailq;
+pub mod namespace;
 pub mod dns;
 pub mod net;
+pub mod overlay;
 pub mod proc;
 pub mod procconn;
 pub mod ransom;
+pub mod runners;
+pub mod scrub;
 pub mod system;
 
 use std::collections::{HashMap, HashSet};
@@ -491,7 +498,8 @@ pub fn build_runner(p: &proc::Info, chain: &[String]) -> Option<Detection> {
         || p.exe.contains("/actions-runner/")
         || (c.contains("actions-runner") && (c.contains("run.sh") || c.contains("runsvc.sh")));
     if !runner {
-        return None;
+        // plan B6/T2-A: other CI agents (GitLab, Drone, Jenkins, TeamCity, Buildkite …) – the GitHub branch below stays as it was
+        return other_runner(p, chain);
     }
     let worm = c.contains("sha1hulud") || p.exe.to_ascii_lowercase().contains("sha1hulud");
     Some(det(
@@ -504,6 +512,69 @@ A self-hosted CI runner executes commands from a code repository on this server.
         p,
         chain.to_vec(),
         format!("runner|{}", p.exe),
+    ))
+}
+
+/// Plan B6/T2-A: a CI agent other than the GitHub runner (`runners::kind`). Severity of the kind (medium; Azure high), raised to
+/// critical for a program in a temporary/hidden folder or with a web server in the chain, and for the worm name.
+/// "Known" key per kind: `runner|<id>|<program>` (the GitHub key `runner|<program>` is untouched).
+fn other_runner(p: &proc::Info, chain: &[String]) -> Option<Detection> {
+    let kind = runners::kind_of(&p.comm, &p.exe, &p.cmdline)?;
+    let c = p.cmdline.to_ascii_lowercase();
+    let worm = c.contains("sha1hulud") || p.exe.to_ascii_lowercase().contains("sha1hulud");
+    let web = chain.iter().skip(1).any(|x| is_web(x));
+    let odd = odd_exe(&p.exe, (!p.gone).then_some(p.pid as i32));
+    let sev = if worm || web || odd.is_some() { "critical" } else { kind.sev };
+    Some(det(
+        "build_runner",
+        sev,
+        format!("Self-hosted build runner running: {}{}", kind.name, if worm { " (SHA1HULUD – npm worm name)" } else { "" }),
+        format!(
+            "{}\nProgram: {}\nA self-hosted CI agent ({}) executes commands from a code repository or CI server on this host – everyone who can push code to a connected project can run commands as the agent's account. If your team runs it on purpose, mark it as known.{}",
+            p.cmdline,
+            p.exe,
+            kind.name,
+            odd.map(|w| format!("\n{w}")).unwrap_or_default()
+        ),
+        p,
+        chain.to_vec(),
+        format!("runner|{}|{}", kind.id, p.exe),
+    ))
+}
+
+/// Plan B6/T3 (rule `overlay_agent`): a Tailscale/ZeroTier/NetBird/Nebula/Headscale daemon started. Information by default
+/// (customers use them legitimately), low when the program lies outside the package folders, high for a temporary/hidden
+/// folder, critical with a web server in the chain. A start by the package manager is only noted. The central server shows
+/// the first start per host once and raises it together with earlier attack alerts. Reports only – nothing is stopped.
+fn overlay_agent(pid: u32, p: &proc::Info, chain: &[String]) -> Option<Detection> {
+    let o = overlay::kind_of(&p.comm, &p.exe, &p.cmdline)?;
+    let web = chain.iter().skip(1).any(|c| is_web(c));
+    let odd = odd_exe(&p.exe, (!p.gone).then_some(pid as i32));
+    let installer = chain.iter().skip(1).any(|c| matches!(c.as_str(), "dpkg" | "apt" | "apt-get" | "rpm" | "dnf" | "yum" | "zypper" | "apk" | "pacman" | "postinst" | "needrestart"));
+    let sev = if web {
+        "critical"
+    } else if odd.is_some() {
+        "high"
+    } else if overlay::outside_packages(&p.exe) {
+        "low"
+    } else {
+        "info"
+    };
+    Some(det(
+        "overlay_agent",
+        sev,
+        format!("Overlay VPN agent started: {}", o.name),
+        format!(
+            "{}\nProgram: {}\nOverlay VPN agents ({}) connect this server to a private network that runs past your firewall – normal if you set it up, a back door if not. If you use it on purpose, mark it as known.{}{}",
+            p.cmdline,
+            p.exe,
+            o.name,
+            if installer { "\nStarted by the package manager (installation or update)." } else { "" },
+            odd.map(|w| format!("\n{w}")).unwrap_or_default()
+        ),
+        p,
+        chain.to_vec(),
+        format!("overlay|{}|{}", o.id, p.exe),
     ))
 }
 
@@ -523,7 +594,8 @@ fn tunnel_or_disguise(pid: u32, p: &proc::Info, chain: &[String]) -> Option<Dete
     if let Some(d) = build_runner(p, chain) {
         return Some(d);
     }
-    let t = tunnel_tool(p)?;
+    // plan B6/T3: overlay VPN agents come after the tunnel tools (every earlier match stays as it was)
+    let Some(t) = tunnel_tool(p) else { return overlay_agent(pid, p, chain) };
     let odd = odd_exe(&p.exe, (!p.gone).then_some(pid as i32)).is_some();
     Some(det(
         "tunnel_tool",
@@ -625,6 +697,12 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
             return Some(d);
         }
     }
+    // 3a2) m1_ns: mount/nsenter/unshare/chroot/pivot_root in web context, `nsenter -t 1` anywhere (not under package management)
+    if !trust::installer_ancestor(anc, 16) && !trust::own_descendant(anc, 16) {
+        if let Some(d) = namespace_detection(pid, &p, &chain) {
+            return Some(d);
+        }
+    }
     // 3b) Behaviour patterns (agent 0.9.5, purple-team test 2026-12-01) – package management and the agent itself are exempt
     if !trust::installer_ancestor(anc, 16) && !trust::own_descendant(anc, 16) {
         // the web server account counts like a web server in the chain (0.9.11): bursts from 2 verbs, everything critical
@@ -657,6 +735,15 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
                 p.cmdline.clone(), &p, chain, hit));
         }
     }
+    // 4b) Administrator account created or rights raised through an application's command line or a database client
+    //     (lab 10.12.2026) – not by the agent itself and not by the package manager; medium, the central server decides
+    if let Some(cmd) = deploy::admin_command(&p.cmdline) {
+        if !trust::own_descendant(anc, 16) && !trust::installer_ancestor(anc, 16) {
+            return Some(det("app_admin_cli", "medium", format!("Administrator account command started: {cmd}"),
+                format!("{}\nCreating accounts or raising rights from the command line is what an intruder does to keep access; administrators do it too – check that this was you or your team.", p.cmdline),
+                &p, chain, format!("admin_cli|{cmd}")));
+        }
+    }
     // 5) Deploy command inside an app root (info; key = app root, at most every 10 min via `run`)
     if deploy::deploy_command(&p.cmdline).is_some() {
         let roots = deploy::app_roots();
@@ -665,6 +752,46 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
                 format!("Command: {}
 App root: {root}", p.cmdline), &p, chain, root));
         }
+    }
+    None
+}
+
+/// m1_ns (pentest 2026-12-11: a tmpfs mounted from a privileged container went unnoticed). `mount` by root is everyday work
+/// and never reported by itself; only (a) the tools started by a web server or run as a web server account
+/// (`web_user_namespace`, medium; high for the strong forms) and (b) the unambiguous container break-out `nsenter -t 1`
+/// outside package/configuration management and the container platform's own components (`host_namespace_entered`, medium).
+/// Package management and the agent itself are exempt (checked by the caller).
+fn namespace_detection(pid: u32, p: &proc::Info, chain: &[String]) -> Option<Detection> {
+    namespace_detection_for(p, chain, || web_account(pid as i32), || namespace::maintenance_chain(&proc::trusted_chain(pid, 6)))
+}
+
+/// `account`: name of the web server account the process runs as; `maintenance`: verified chain of a maintenance/runtime context
+fn namespace_detection_for(p: &proc::Info, chain: &[String], account: impl FnOnce() -> Option<String>, maintenance: impl FnOnce() -> bool) -> Option<Detection> {
+    let call = namespace::ns_call(&p.cmdline).or_else(|| namespace::ns_call(&p.comm).filter(|_| p.cmdline.trim().is_empty()))?;
+    let parents: Vec<&String> = chain.iter().skip(1).collect();
+    let server = parents.iter().find(|c| namespace::web_server_name(c)).map(|s| s.to_string());
+    let account = account();
+    if server.is_some() || account.is_some() {
+        let who = match (&account, &server) {
+            (Some(a), _) => format!("{a} (web server account)"),
+            (None, Some(s)) => format!("{s} (web server)"),
+            _ => unreachable!(),
+        };
+        let sev = if call.high { "high" } else { "medium" };
+        // same program doing the same again within 10 minutes is one report (Dedupe), another program is another report
+        let key = web_user_key(&who, call.what, call.prog);
+        return Some(det("web_user_namespace", sev, format!("Web server runs a mount or namespace tool: {}", call.prog),
+            format!("{}
+User/parent: {who}
+The program {} – a web application does not mount file systems, change the root directory or switch namespaces. Typical of an intruder breaking out of a container or hiding a work area.", p.cmdline, call.what),
+            p, chain.to_vec(), key));
+    }
+    if call.host_pid1 && !maintenance() {
+        return Some(det("host_namespace_entered", "medium", format!("Process enters the namespaces of the host: {}", call.prog),
+            format!("{}
+Program: {}
+nsenter with target PID 1 joins all namespaces of the host's init – the usual way out of a privileged container. Administrators use it for debugging; if that was not you, treat it as a break-out.", p.cmdline, p.exe),
+            p, chain.to_vec(), format!("nsenter|{}", p.cmdline.chars().take(80).collect::<String>())));
     }
     None
 }
@@ -790,6 +917,8 @@ Single commands are everyday admin work; many different ones in a row are typica
 
 fn det(rule: &str, sev: &str, title: String, detail: String, p: &proc::Info, chain: Vec<String>, key: String) -> Detection {
     let detail = if p.gone { format!("{detail}\n(process had already exited – details from the agent's process memory)") } else { detail };
+    // plan B6: command lines in a text never carry a secret (--token, -secret, tskey-…, glrt-…) – masked before the text is cut
+    let (title, detail) = (scrub::text(&title), scrub::text(&detail));
     Detection { rule: rule.into(), severity: sev.into(), title, detail: detail.chars().take(1000).collect(), pid: p.pid, exe: p.exe.clone(), proc_chain: chain, key }
 }
 
@@ -1086,23 +1215,28 @@ pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + '
                 // 0.9.12: a receive error no longer ends process-start detection for good – the supervisor starts the
                 // listener again (1 s … 60 s pause) and counts it; a listener without progress is reported as stalled
                 let beat = tyrosd_core::supervise::register("proc_connector", true);
+                let exec = |pid| {
+                    if tx.try_send(Work::Exec(pid)).is_err() {
+                        EXEC_QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
+                    }
+                };
+                // 0.9.16: in its own PID namespace (container without --pid=host) the kernel ignores the proc
+                // connector subscription and its PIDs do not fit our /proc – program starts via fanotify there
+                let own_ns = execns::own_pid_namespace();
+                if own_ns {
+                    tyrosd_core::elog!("[tyrosecd] own PID namespace (container): process starts via fanotify instead of the proc connector");
+                }
                 let r = tyrosd_core::supervise::supervise(&beat, stop, |beat| {
-                    procconn::listen(
-                        stop,
-                        beat,
-                        |pid| {
-                            if tx.try_send(Work::Exec(pid)).is_err() {
+                    if own_ns {
+                        return execns::listen(stop, beat, exec);
+                    }
+                    procconn::listen(stop, beat, exec, |pid, prev, euid| {
+                        if let Some(p) = prev {
+                            if tx.try_send(Work::Uid(pid, p, euid)).is_err() {
                                 EXEC_QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
                             }
-                        },
-                        |pid, prev, euid| {
-                            if let Some(p) = prev {
-                                if tx.try_send(Work::Uid(pid, p, euid)).is_err() {
-                                    EXEC_QUEUE_FULL.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        },
-                    )
+                        }
+                    })
                 });
                 if let Some(e) = r {
                     tyrosd_core::elog!("[tyrosecd] process starts not available ({e}) – periodic check only");
@@ -1420,5 +1554,231 @@ mod tests {
         }
         // the folder itself still counts as hidden for everything else
         assert!(odd_exe("/root/.docker/cli-plugins/docker-compose", None).is_some());
+    }
+}
+
+/// Plan B6: CI agents (T2-A), overlay agents (T3) and the masking of secrets in detection texts
+#[cfg(test)]
+mod b6_tests {
+    use super::*;
+
+    fn info(comm: &str, exe: &str, cmdline: &str) -> proc::Info {
+        proc::Info { pid: 999_998, ppid: 1, comm: comm.into(), exe: exe.into(), cmdline: cmdline.into(), gone: true }
+    }
+    fn rb(comm: &str, exe: &str, cmd: &str, chain: &[&str]) -> Option<Detection> {
+        build_runner(&info(comm, exe, cmd), &chain.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn github_branch_is_word_for_word() {
+        let r = rb("Runner.Listener", "/home/gh/actions-runner/bin/Runner.Listener", "/home/gh/actions-runner/bin/Runner.Listener run", &[]).unwrap();
+        assert_eq!((r.rule.as_str(), r.severity.as_str()), ("build_runner", "high"));
+        assert_eq!(r.title, "Self-hosted build runner running: Runner.Listener");
+        assert_eq!(r.key, "runner|/home/gh/actions-runner/bin/Runner.Listener");
+        assert!(r.detail.contains("npm worms (Shai-Hulud) install one as a backdoor. If your team runs it on purpose, mark it as known."));
+        // GitHub runner from /tmp: still high (the raise to critical is for the other kinds only)
+        let r = rb("Runner.Listener", "/tmp/actions-runner/bin/Runner.Listener", "Runner.Listener run", &[]).unwrap();
+        assert_eq!(r.severity, "high");
+        let w = rb("Runner.Listener", "/tmp/.x/actions-runner/bin/Runner.Listener", "Runner.Listener run --name SHA1HULUD", &[]).unwrap();
+        assert_eq!((w.severity.as_str(), w.title.as_str()), ("critical", "Self-hosted build runner running: SHA1HULUD (npm worm)"));
+    }
+
+    #[test]
+    fn other_agents_medium_and_raised() {
+        let g = rb("gitlab-runner", "/usr/bin/gitlab-runner", "gitlab-runner run --working-directory /home/gitlab-runner --config /etc/gitlab-runner/config.toml", &["gitlab-runner", "systemd"]).unwrap();
+        assert_eq!((g.rule.as_str(), g.severity.as_str()), ("build_runner", "medium"));
+        assert_eq!(g.title, "Self-hosted build runner running: GitLab Runner");
+        assert_eq!(g.key, "runner|gitlab|/usr/bin/gitlab-runner");
+        assert!(g.detail.contains("mark it as known"));
+        // program in /tmp → critical; web server in the chain → critical; Azure stays high
+        assert_eq!(rb("gitlab-runner", "/tmp/gitlab-runner", "gitlab-runner run", &[]).unwrap().severity, "critical");
+        assert_eq!(rb("gitlab-runner", "/usr/bin/gitlab-runner", "gitlab-runner run", &["gitlab-runner", "php-fpm8.3"]).unwrap().severity, "critical");
+        assert_eq!(rb("gitlab-runner", "/usr/bin/gitlab-runner", "gitlab-runner run --name sha1hulud-x", &[]).unwrap().severity, "critical");
+        assert_eq!(rb("Agent.Listener", "/home/ci/agent/bin/Agent.Listener", "Agent.Listener run", &[]).unwrap().severity, "high");
+        // reached through the normal evaluation order (before the tunnel list)
+        let d = tunnel_or_disguise(1, &info("buildkite-agent", "/usr/bin/buildkite-agent", "buildkite-agent start"), &[]).unwrap();
+        assert_eq!((d.rule.as_str(), d.severity.as_str()), ("build_runner", "medium"));
+    }
+
+    #[test]
+    fn helper_calls_are_no_runner() {
+        for (comm, exe, cmd) in [
+            ("gitlab-runner", "/usr/bin/gitlab-runner", "gitlab-runner register --registration-token abc"),
+            ("gitlab-runner", "/usr/bin/gitlab-runner", "gitlab-runner status"),
+            ("buildkite-agent", "/usr/bin/buildkite-agent", "buildkite-agent annotate x"),
+            ("java", "/usr/bin/java", "java -jar /usr/share/java/jenkins.war"),
+            ("drone", "/usr/local/bin/drone", "drone build ls"),
+            ("bash", "/usr/bin/bash", "bash -c echo gitlab-runner"),
+            ("vim", "/usr/bin/vim", "vim /etc/gitlab-runner/config.toml"),
+        ] {
+            assert!(rb(comm, exe, cmd, &[]).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn detection_texts_never_carry_secrets() {
+        let d = rb("java", "/usr/bin/java", "java -jar /home/jenkins/remoting.jar -url https://ci.example/ -secret 0123abcd4567ef89 -workDir /home/jenkins", &[]).unwrap();
+        assert_eq!(d.title, "Self-hosted build runner running: Jenkins agent");
+        assert!(!d.detail.contains("0123abcd4567ef89") && d.detail.contains("***REDACTED***"), "{}", d.detail);
+        let d = rb("buildkite-agent", "/usr/bin/buildkite-agent", "buildkite-agent start --token xyz123SECRET", &[]).unwrap();
+        assert!(!d.detail.contains("xyz123SECRET") && d.detail.contains("--token"), "{}", d.detail);
+        let d = rb("Runner.Listener", "/home/gh/actions-runner/bin/Runner.Listener", "Runner.Listener configure --token AABBCCDD1122334455", &[]).unwrap();
+        assert!(!d.detail.contains("AABBCCDD1122334455"), "{}", d.detail);
+        // every rule goes through det(): a reverse-shell style detail with a password option
+        let d = det("x", "high", "t --password hunter2".into(), "mysql --password=hunter2 -h x".into(), &info("sh", "/bin/sh", ""), vec![], "k".into());
+        assert!(!d.title.contains("hunter2") && !d.detail.contains("hunter2"));
+    }
+}
+
+/// Plan B6 / T3: overlay agents through the normal evaluation order
+#[cfg(test)]
+mod b6_overlay_tests {
+    use super::*;
+
+    fn info(comm: &str, exe: &str, cmdline: &str) -> proc::Info {
+        proc::Info { pid: 999_997, ppid: 1, comm: comm.into(), exe: exe.into(), cmdline: cmdline.into(), gone: true }
+    }
+    fn ov(comm: &str, exe: &str, cmd: &str, chain: &[&str]) -> Option<Detection> {
+        tunnel_or_disguise(1, &info(comm, exe, cmd), &chain.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn overlay_is_information_and_raised_by_context() {
+        let d = ov("tailscaled", "/usr/sbin/tailscaled", "/usr/sbin/tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/run/tailscale/tailscaled.sock --port=41641", &["tailscaled", "systemd"]).unwrap();
+        assert_eq!((d.rule.as_str(), d.severity.as_str()), ("overlay_agent", "info"));
+        assert_eq!(d.title, "Overlay VPN agent started: Tailscale");
+        assert_eq!(d.key, "overlay|tailscale|/usr/sbin/tailscaled");
+        assert_eq!(ov("zerotier-one", "/usr/sbin/zerotier-one", "zerotier-one -d", &[]).unwrap().severity, "info");
+        // outside the package folders: low; temporary/hidden folder: high; web server in the chain: critical
+        assert_eq!(ov("tailscaled", "/usr/local/bin/tailscaled", "tailscaled", &[]).unwrap().severity, "low");
+        assert_eq!(ov("tailscaled", "/tmp/.x/tailscaled", "tailscaled", &[]).unwrap().severity, "high");
+        assert_eq!(ov("tailscaled", "/usr/sbin/tailscaled", "tailscaled", &["tailscaled", "php-fpm8.3"]).unwrap().severity, "critical");
+        // the package manager starts the daemon in its post-install script: only noted, still information
+        let d = ov("tailscaled", "/usr/sbin/tailscaled", "tailscaled", &["tailscaled", "postinst", "dpkg", "apt"]).unwrap();
+        assert_eq!(d.severity, "info");
+        assert!(d.detail.contains("package manager"));
+    }
+
+    #[test]
+    fn overlay_texts_hide_auth_keys() {
+        let d = ov("tailscaled", "/usr/sbin/tailscaled", "tailscaled --auth-key=tskey-auth-kABC123CNTRL-abcdefghijk --state=/x", &[]).unwrap();
+        assert!(!d.detail.contains("kABC123CNTRL") && !d.title.contains("kABC123CNTRL"), "{}", d.detail);
+        assert!(d.detail.contains("--state=/x"));
+    }
+
+    #[test]
+    fn existing_tunnel_rules_are_unchanged_and_cli_is_silent() {
+        // the old tunnel list keeps its rule and severity
+        let d = ov("ngrok", "/tmp/ngrok", "ngrok tcp 22", &["ngrok", "php-fpm8.3"]).unwrap();
+        assert_eq!((d.rule.as_str(), d.severity.as_str()), ("tunnel_tool", "critical"));
+        let d = ov("cloudflared", "/usr/bin/cloudflared", "cloudflared tunnel run", &[]).unwrap();
+        assert_eq!((d.rule.as_str(), d.severity.as_str()), ("tunnel_tool", "high"));
+        assert!(ov("cloudflared", "/usr/bin/cloudflared", "cloudflared proxy-dns", &[]).is_none());
+        for (c, e, cmd) in [("tailscale", "/usr/bin/tailscale", "tailscale status"), ("zerotier-cli", "/usr/sbin/zerotier-cli", "zerotier-cli listnetworks"), ("vim", "/usr/bin/vim", "vim tailscaled.conf")] {
+            assert!(ov(c, e, cmd, &[]).is_none(), "{cmd}");
+        }
+    }
+}
+
+/// Lab harness (Plan B6): evaluates real processes of a lab container (attrappe programs) with the real `on_exec`.
+/// Not part of the normal run: `B6_LAB_PIDS=12,13 detect-test --ignored lab_on_exec --nocapture`.
+#[cfg(test)]
+mod b6_lab {
+    #[test]
+    #[ignore]
+    fn lab_on_exec() {
+        for pid in std::env::var("B6_LAB_PIDS").unwrap_or_default().split(',').filter_map(|p| p.trim().parse::<u32>().ok()) {
+            match super::on_exec(pid) {
+                Some(d) => println!("LAB pid={pid} rule={} sev={} title={:?} key={:?}\nLABDETAIL {}", d.rule, d.severity, d.title, d.key, d.detail.replace('\n', " | ")),
+                None => println!("LAB pid={pid} none"),
+            }
+        }
+    }
+}
+
+/// m1_ns: mount/nsenter/unshare/chroot/pivot_root – only in web context, and `nsenter -t 1` anywhere (see `namespace.rs`)
+#[cfg(test)]
+mod m1_ns_tests {
+    use super::*;
+
+    fn run(cmd: &str, chain: &[&str], account: Option<&str>, maint: bool) -> Option<Detection> {
+        let comm = base(cmd.split_whitespace().next().unwrap_or("")).to_string();
+        let p = proc::Info { pid: 999_997, ppid: 1, comm, exe: String::new(), cmdline: cmd.into(), gone: true };
+        let chain: Vec<String> = chain.iter().map(|s| s.to_string()).collect();
+        namespace_detection_for(&p, &chain, || account.map(str::to_string), || maint)
+    }
+
+    #[test]
+    fn web_context_reports_the_tools() {
+        // web server in the chain (privileged container: even a process that runs as root) and web account outside the server
+        for (cmd, sev) in [
+            ("mount -t tmpfs none /tmp/x", "medium"),
+            ("unshare -r", "medium"),
+            ("chroot /mnt/new sh", "medium"),
+            ("nsenter -t 1 -m -u -i -n -p sh", "high"),
+            ("nsenter --target=1 -a", "high"),
+            ("mount -t cgroup -o rdma cgroup /tmp/cgrp", "high"),
+            ("mount /dev/sda1 /mnt", "high"),
+            ("umount /mnt/x", "medium"),
+        ] {
+            let d = run(cmd, &["x", "sh", "php-fpm", "systemd"], None, false).unwrap_or_else(|| panic!("{cmd}"));
+            assert_eq!((d.rule.as_str(), d.severity.as_str()), ("web_user_namespace", sev), "{cmd}");
+            let d = run(cmd, &["x", "bash", "sshd"], Some("www-data"), false).unwrap_or_else(|| panic!("{cmd}"));
+            assert_eq!((d.rule.as_str(), d.severity.as_str()), ("web_user_namespace", sev), "{cmd} as account");
+        }
+        // other program, same thing → other key (reported separately); same program again → same key
+        let key = |c: &str| run(c, &["x", "sh", "nginx"], None, false).unwrap().key;
+        assert_ne!(key("mount -t tmpfs none /tmp/x"), key("unshare -r"));
+        assert_eq!(key("mount -t tmpfs none /tmp/x"), key("mount -t tmpfs none /tmp/y"));
+        let mut dd = Dedupe::default();
+        let t = Instant::now();
+        let a = run("mount -t tmpfs none /tmp/x", &["mount", "sh", "nginx"], None, false).unwrap();
+        assert!(dd.admit(&a, t) && !dd.admit(&a, t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn everyday_root_work_stays_quiet() {
+        for (cmd, chain) in [
+            ("mount -a", vec!["mount", "systemd"]),
+            ("mount /dev/sdb1 /mnt/usb", vec!["mount", "bash", "sshd"]),
+            ("mount -t tmpfs none /tmp/x", vec!["mount", "containerd-shim"]),
+            ("mount -t cgroup2 none /sys/fs/cgroup", vec!["mount", "runc", "containerd-shim"]),
+            ("umount /mnt/usb", vec!["umount", "udisksd", "systemd"]),
+            ("unshare -r", vec!["unshare", "bash", "sshd"]),
+            ("chroot /mnt/new /bin/bash", vec!["chroot", "bash", "sshd"]),
+            ("nsenter -t 2345 -n ip a", vec!["nsenter", "bash", "sshd"]),
+            ("nsenter --mount=/proc/1/ns/mnt -- mount /dev/x /y", vec!["nsenter", "sh", "csi-driver"]),
+            // root cron job / build with a script interpreter: not a web server
+            ("mount /mnt/backup", vec!["mount", "sh", "php", "cron"]),
+            ("unshare -m sh build.sh", vec!["unshare", "node", "bash"]),
+        ] {
+            assert!(run(cmd, &chain, None, false).is_none(), "{cmd}");
+        }
+        // listing the mounts as web account / under the server is discovery (the recon rules decide), not a namespace report
+        for cmd in ["mount", "/usr/bin/mount -l", "mount -t ext4"] {
+            assert!(run(cmd, &["mount", "sh", "php-fpm"], None, false).is_none(), "{cmd}");
+            assert!(run(cmd, &["mount", "bash"], Some("www-data"), false).is_none(), "{cmd}");
+        }
+        // other programs of the web account
+        for cmd in ["systemd-mount /dev/sdb1", "udisksctl mount -b /dev/sdb1", "fusermount3 -u /tmp/.mount_x", "ls /mnt", "mountpoint -q /mnt"] {
+            assert!(run(cmd, &["x", "sh", "php-fpm"], Some("www-data"), false).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn nsenter_into_the_host_from_anywhere() {
+        for cmd in ["nsenter -t 1 -m -u -i -n -p sh", "nsenter --target 1 --mount sh", "nsenter --target=1 -a", "sudo nsenter -t1 -a"] {
+            let d = run(cmd, &["nsenter", "sh", "containerd-shim", "systemd"], None, false).unwrap_or_else(|| panic!("{cmd}"));
+            assert_eq!((d.rule.as_str(), d.severity.as_str()), ("host_namespace_entered", "medium"), "{cmd}");
+        }
+        // maintenance / runtime context
+        assert!(run("nsenter -t 1 -m sh", &["nsenter", "python3", "ansible-playboo"], None, true).is_none());
+        // another target, other tools of an unrelated admin session
+        for cmd in ["nsenter -t 4711 -n ip a", "nsenter --target=4711 -m ls", "unshare -r", "mount -t tmpfs none /x"] {
+            assert!(run(cmd, &["nsenter", "bash", "sshd"], None, false).is_none(), "{cmd}");
+        }
+        // the report text never carries a secret from the command line
+        let d = run("mount -t cifs -o password=hunter2,user=x //h/s /mnt", &["mount", "sh", "php-fpm"], None, false).unwrap();
+        assert!(!d.detail.contains("hunter2"), "{}", d.detail);
     }
 }

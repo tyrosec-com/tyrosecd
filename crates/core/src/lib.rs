@@ -32,6 +32,7 @@ pub mod proctable;
 pub mod processor;
 pub mod redact;
 pub mod rootfs;
+pub mod fsutil;
 pub mod safemode;
 pub mod guard;
 pub mod kmod;

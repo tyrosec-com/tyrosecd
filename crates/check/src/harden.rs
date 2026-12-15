@@ -72,7 +72,7 @@ pub fn findings(a: &App, web_conf: &str) -> Vec<AppFinding> {
                 });
             }
         }
-        "Nextcloud" => {
+        "Nextcloud" | "ownCloud" => {
             use std::os::unix::fs::PermissionsExt;
             let p = root.join("config/config.php");
             if let Ok(m) = std::fs::metadata(&p) {
@@ -81,7 +81,7 @@ pub fn findings(a: &App, web_conf: &str) -> Vec<AppFinding> {
                     out.push(AppFinding {
                         severity: Severity::Medium,
                         check: "nextcloud_config_readable",
-                        title: "Nextcloud configuration readable by all users".into(),
+                        title: format!("{} configuration readable by all users", a.kind),
                         path: s(&p),
                         detail: format!("Mode {mode:04o} on {} – every user and every process on the server can read the database password and the secret.\nFix: chmod 0640 {} (owner: web server user)", p.display(), p.display()),
                     });
@@ -205,9 +205,35 @@ pub fn php_ini() -> Vec<(&'static str, Severity, String, String, String)> {
                 out.push(("php_exec_functions", Severity::Low, format!("PHP may start programs: {label}"), s(&ini),
                     format!("disable_functions does not block {} in {}\nA web shell uses exactly these functions to run commands on the server.\nFix (check first whether a plugin needs them, e.g. backup or image tools): disable_functions = exec,system,shell_exec,passthru,proc_open,popen\nPossible side effect: plugins that call programs (backups, PDF/image tools) stop working.", open.join(", "), ini.display())));
             }
+            if let Some((sev, title, why)) = xdebug_state(&texts) {
+                out.push(("php_xdebug", sev, format!("{title}: {label}"), s(&ini), format!("{why}\nFile: {} (or conf.d)\nFix: remove the Xdebug module from the web PHP (Debian/Ubuntu: phpdismod -s fpm xdebug, then restart php-fpm); use it only on development machines.", ini.display())));
+            }
         }
     }
     out
+}
+
+/// Xdebug in the web PHP (plan 0.9.17, 4.1): loaded with the step debugger enabled (`xdebug.mode` contains `debug`, or
+/// Xdebug 2 `remote_enable`) → low; additionally answering any client (`discover_client_host`, Xdebug 2
+/// `remote_connect_back`) → medium; loaded for development only → info. Texts = php.ini plus conf.d.
+pub fn xdebug_state(texts: &[String]) -> Option<(Severity, &'static str, String)> {
+    let loaded = texts.iter().any(|t| {
+        t.lines().map(str::trim).any(|l| !l.starts_with(';') && !l.starts_with('#') && l.starts_with("zend_extension") && l.contains("xdebug"))
+    });
+    if !loaded {
+        return None;
+    }
+    let val = |key: &str| texts.iter().filter_map(|t| ini_value(t, key)).next_back();
+    let debug_mode = val("xdebug.mode").is_some_and(|m| m.trim_matches('"').split(',').any(|x| x.trim() == "debug"));
+    let v2_enable = val("xdebug.remote_enable").is_some_and(|x| on(&x));
+    let connect_back = val("xdebug.discover_client_host").is_some_and(|x| on(&x)) || val("xdebug.remote_connect_back").is_some_and(|x| on(&x));
+    Some(if (debug_mode || v2_enable) && connect_back {
+        (Severity::Medium, "PHP Xdebug debugger answers any client", "Xdebug's step debugger is enabled and connects back to whoever sends the trigger (discover_client_host / remote_connect_back).\nA visitor can start a debug session and read or run code of the application.".into())
+    } else if debug_mode || v2_enable {
+        (Severity::Low, "PHP Xdebug debugger enabled", "Xdebug's step debugger is enabled in the web PHP; it slows down every request and opens a debug channel.".into())
+    } else {
+        (Severity::Info, "PHP Xdebug loaded (develop mode only)", "Xdebug is loaded in the web PHP without the step debugger; it still slows down every request.".into())
+    })
 }
 
 fn on(v: &str) -> bool {
@@ -254,6 +280,19 @@ mod tests {
         assert!(conf_blocks_uploads_php("location ~* ^/wp-content/uploads/.*\\.php$ { return 403; }"));
         assert!(!conf_blocks_uploads_php("location ~ \\.php$ { fastcgi_pass unix:/run/php/php8.3-fpm.sock; }"));
         assert!(conf_blocks_uploads_php("<Directory /var/www/wp/wp-content/uploads>\n  php_admin_flag engine off\n</Directory>"));
+    }
+
+    #[test]
+    fn xdebug_assessment() {
+        let t = |x: &str| vec!["zend_extension=opcache\n".to_string(), x.to_string()];
+        assert_eq!(xdebug_state(&t("; zend_extension=xdebug.so\n")), None);
+        assert_eq!(xdebug_state(&["zend_extension=opcache\nzend_extension=xdebug.so\n".to_string()]).unwrap().0, Severity::Info);
+        assert_eq!(xdebug_state(&t("zend_extension=xdebug.so\nxdebug.mode=develop\n")).unwrap().0, Severity::Info);
+        assert_eq!(xdebug_state(&t("zend_extension=xdebug.so\nxdebug.mode=debug,develop\n")).unwrap().0, Severity::Low);
+        assert_eq!(xdebug_state(&t("zend_extension=xdebug.so\nxdebug.mode=debug\nxdebug.discover_client_host=1\n")).unwrap().0, Severity::Medium);
+        assert_eq!(xdebug_state(&t("zend_extension=xdebug.so\nxdebug.mode=develop\nxdebug.discover_client_host=1\n")).unwrap().0, Severity::Info);
+        assert_eq!(xdebug_state(&t("zend_extension=/usr/lib/php/xdebug.so\nxdebug.remote_enable=1\nxdebug.remote_connect_back=1\n")).unwrap().0, Severity::Medium);
+        assert_eq!(xdebug_state(&t("zend_extension=xdebug.so\nxdebug.remote_enable=On\n")).unwrap().0, Severity::Low);
     }
 
     #[test]
