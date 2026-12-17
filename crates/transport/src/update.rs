@@ -96,6 +96,41 @@ struct Marker {
     to: String,
     ts: u64,
     attempts: u32,
+    /// how many waiting starts have been forgiven for this update (see [`forgive_wait`]); older markers have none
+    #[serde(default)]
+    waits: u32,
+}
+
+/// At most this many waits for the data directory are taken back off the rollback counters per update marker (0.9.18 review 3,
+/// M1): an environment fault is no failed start of the new version, but a version that never gets past the wait must still be
+/// rolled back some time. With 20 minutes per wait this is about 80 minutes of full disk before the rollback guard counts again (the rollback follows
+/// 2 starts later, about 2 hours in all).
+pub const MAX_FORGIVEN_WAITS: u32 = 4;
+/// A marker older than this (an update that was never confirmed for a day) forgives nothing any more.
+const FORGIVE_MAX_AGE_S: u64 = 24 * 3600;
+
+/// Read the update marker. `Err(())` = a file is there but is empty or no valid marker (a write that was cut short):
+/// the caller removes it, it is "no marker" (review N-N1).
+fn read_marker(path: &str) -> Option<std::result::Result<Marker, ()>> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(serde_json::from_slice::<Marker>(&bytes).map_err(|_| ()))
+}
+
+/// Write the marker atomically (temp file + rename). When that is not possible because the disk is full, overwrite the
+/// existing marker in place (no new blocks needed; a few dozen bytes, one `write`). Never leaves an empty marker behind.
+fn write_marker(path: &str, mk: &Marker) -> std::io::Result<()> {
+    let data = serde_json::to_vec(mk).map_err(std::io::Error::other)?;
+    match tyrosd_core::heal::write_atomic(std::path::Path::new(path), &data) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT)) => {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+            f.write_all(&data)?;
+            f.set_len(data.len() as u64)?;
+            f.sync_all()
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// a > b for versions of the form 1.2.3 (missing parts = 0, non-numeric parts = 0)
@@ -365,6 +400,7 @@ pub(crate) fn install(exe: &std::path::Path, bin: &[u8], version: &str, data_dir
             to: version.to_string(),
             ts: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             attempts: 0,
+            waits: 0,
         };
         if let Err(e) = std::fs::write(&marker_path, serde_json::to_vec(&marker)?) {
             let _ = std::fs::remove_file(&marker_path); // partial marker
@@ -390,7 +426,13 @@ pub(crate) fn install(exe: &std::path::Path, bin: &[u8], version: &str, data_dir
 /// `ExecStartPre` (also kicks in if the new binary crashes immediately).
 pub fn startup_check(data_dir: &str) -> Option<String> {
     let path = format!("{data_dir}/update.json");
-    let mut mk: Marker = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let mut mk = match read_marker(&path)? {
+        Ok(m) => m,
+        Err(()) => {
+            let _ = std::fs::remove_file(&path); // empty or cut-short marker: no update to guard
+            return None;
+        }
+    };
     mk.attempts += 1;
     if mk.attempts >= 2 {
         let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -401,8 +443,51 @@ pub fn startup_check(data_dir: &str) -> Option<String> {
         }
         return None;
     }
-    let _ = std::fs::write(&path, serde_json::to_vec(&mk).unwrap_or_default());
+    let _ = write_marker(&path, &mk);
     None
+}
+
+/// The agent waited for its data directory (disk full, read-only, locked: `tyrosd_core::heal::retry_open`) and ends this start
+/// to be restarted. That is no failed start of the **new version**: without this, 3 starts (systemd guard, about 40 minutes of a
+/// full disk) or 2 starts (guard without systemd) would roll back a healthy update, which does not help against a full disk
+/// and puts the old version – with the old restart storm – back (0.9.18 review N6). Takes the start back off both counters
+/// (the systemd counter file `update.attempts` and the marker's `attempts`). Best effort: on a read-only or full data directory
+/// the write may fail, then the counters stay as they are.
+///
+/// Limited (review 3, M1): at most [`MAX_FORGIVEN_WAITS`] starts per update marker (the number is kept **in the marker**, so it
+/// survives the restarts) and only while the marker is younger than a day; after that every start counts again and the
+/// rollback can happen. The number is recorded **first**: when that fails nothing is forgiven. Returns whether this start was
+/// forgiven.
+pub fn forgive_wait(data_dir: &str) -> bool {
+    forgive_wait_with(data_dir, std::env::var_os("INVOCATION_ID").is_some(), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+}
+
+fn forgive_wait_with(data_dir: &str, systemd: bool, now: u64) -> bool {
+    let marker = format!("{data_dir}/update.json");
+    let mut mk = match read_marker(&marker) {
+        Some(Ok(m)) => m,
+        Some(Err(())) => {
+            let _ = std::fs::remove_file(&marker);
+            return false;
+        }
+        None => return false,
+    };
+    if mk.waits >= MAX_FORGIVEN_WAITS || (mk.ts > 0 && now > mk.ts && now - mk.ts > FORGIVE_MAX_AGE_S) {
+        return false;
+    }
+    mk.waits += 1;
+    // `startup_check` counts only without systemd
+    if !systemd && mk.attempts > 0 {
+        mk.attempts -= 1;
+    }
+    if write_marker(&marker, &mk).is_err() {
+        return false;
+    }
+    let counter = format!("{data_dir}/update.attempts");
+    if let Some(n) = tyrosd_core::heal::read_small(std::path::Path::new(&counter)).and_then(|t| t.trim().parse::<u64>().ok()) {
+        let _ = std::fs::write(&counter, n.saturating_sub(1).to_string());
+    }
+    true
 }
 
 /// Version whose update was rolled back (stored by the systemd guard as update.failed).
@@ -415,15 +500,145 @@ pub fn failed_version(data_dir: &str) -> Option<String> {
 /// Call after a stable run time: update confirmed. Returns (from, to).
 pub fn confirm(data_dir: &str) -> Option<(String, String)> {
     let path = format!("{data_dir}/update.json");
-    let mk: Marker = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let mk = read_marker(&path)?;
+    // also an empty or cut-short marker is removed (review N-N1), otherwise the update would never be confirmed
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{data_dir}/update.attempts")); // counter of the systemd guard
+    let mk = mk.ok()?;
     Some((mk.from, mk.to))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_for_the_data_directory_is_no_failed_update_start() {
+        // review N6: start, wait 20 min, end, restart ... must never reach the rollback counters
+        let d = tempfile::tempdir().unwrap();
+        let dd = d.path().to_str().unwrap();
+        let mk = Marker { from: "0.9.17".into(), to: "0.9.18".into(), ts: 1, attempts: 0, waits: 0 };
+        std::fs::write(d.path().join("update.json"), serde_json::to_vec(&mk).unwrap()).unwrap();
+        let systemd = std::env::var_os("INVOCATION_ID").is_some();
+        for round in 0..MAX_FORGIVEN_WAITS as usize {
+            // what the unit's ExecStartPre does (systemd counter) and what `startup_check` does (without systemd)
+            let c: u64 = std::fs::read_to_string(d.path().join("update.attempts")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+            std::fs::write(d.path().join("update.attempts"), (c + 1).to_string()).unwrap();
+            if !systemd {
+                let cur: Marker = serde_json::from_slice(&std::fs::read(d.path().join("update.json")).unwrap()).unwrap();
+                let mut cur = cur;
+                cur.attempts += 1;
+                assert!(cur.attempts < 2, "round {round}: startup_check would roll back");
+                std::fs::write(d.path().join("update.json"), serde_json::to_vec(&cur).unwrap()).unwrap();
+            }
+            assert!(c + 1 <= 2, "round {round}: the systemd guard would roll back (counter {})", c + 1);
+            // the start ends after the wait (ts = 1 is "old": ignore the age limit by passing now = ts)
+            assert!(forgive_wait_with(dd, systemd, 1), "round {round}");
+        }
+        // a start that does not wait (crash loop of the new version) still counts
+        for _ in 0..2 {
+            let c: u64 = std::fs::read_to_string(d.path().join("update.attempts")).unwrap().trim().parse().unwrap();
+            std::fs::write(d.path().join("update.attempts"), (c + 1).to_string()).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(d.path().join("update.attempts")).unwrap().trim(), "2");
+        // without a marker nothing happens
+        let e = tempfile::tempdir().unwrap();
+        assert!(!forgive_wait(e.path().to_str().unwrap()));
+        assert!(std::fs::read_dir(e.path()).unwrap().next().is_none());
+    }
+
+    fn setup(attempts: u32, waits: u32, ts: u64, counter: u64) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let mk = Marker { from: "0.9.17".into(), to: "0.9.18".into(), ts, attempts, waits };
+        std::fs::write(d.path().join("update.json"), serde_json::to_vec(&mk).unwrap()).unwrap();
+        std::fs::write(d.path().join("update.attempts"), counter.to_string()).unwrap();
+        d
+    }
+
+    fn counter(d: &tempfile::TempDir) -> u64 {
+        std::fs::read_to_string(d.path().join("update.attempts")).unwrap().trim().parse().unwrap()
+    }
+
+    #[test]
+    fn forgiving_is_capped_per_marker_and_survives_restarts() {
+        // review 3, M1: after MAX_FORGIVEN_WAITS the counter counts again and the guard's rollback is reachable
+        let d = setup(0, 0, 1000, 0);
+        let dd = d.path().to_str().unwrap();
+        let guard_rolls_back = |c: u64| c > 2; // the unit: `[ $n -gt 2 ]`
+        let mut forgiven = 0;
+        let mut rolled_back_at = None;
+        for start in 1..=20 {
+            let c = counter(&d) + 1; // ExecStartPre
+            std::fs::write(d.path().join("update.attempts"), c.to_string()).unwrap();
+            if guard_rolls_back(c) {
+                rolled_back_at = Some(start);
+                break;
+            }
+            // the agent waits and ends: every start is a "restart" – a new call reads the marker again from disk
+            if forgive_wait_with(dd, true, 1500) {
+                forgiven += 1;
+            }
+        }
+        assert_eq!(forgiven, MAX_FORGIVEN_WAITS);
+        // 4 forgiven starts, then 2 counted ones, the 7th start rolls back
+        assert_eq!(rolled_back_at, Some(MAX_FORGIVEN_WAITS as i32 + 3));
+    }
+
+    #[test]
+    fn forgiving_stops_for_an_old_marker_and_without_room_to_record() {
+        // older than a day: nothing is forgiven
+        let d = setup(0, 0, 1000, 1);
+        assert!(!forgive_wait_with(d.path().to_str().unwrap(), true, 1000 + FORGIVE_MAX_AGE_S + 1));
+        assert_eq!(counter(&d), 1);
+        // a clock that runs backwards (now < ts) is not "old"
+        assert!(forgive_wait_with(d.path().to_str().unwrap(), true, 10));
+        assert_eq!(counter(&d), 0);
+        // the marker cannot be rewritten (a directory is in the way of the temp file and the file is not writable as a regular
+        // file): nothing is forgiven, the counter stays
+        let d2 = setup(0, 0, 1000, 1);
+        std::fs::create_dir(d2.path().join("update.json.tmp")).unwrap();
+        std::fs::remove_file(d2.path().join("update.json")).unwrap();
+        std::fs::create_dir(d2.path().join("update.json")).unwrap();
+        assert!(!forgive_wait_with(d2.path().to_str().unwrap(), true, 1500));
+        assert_eq!(counter(&d2), 1);
+    }
+
+    #[test]
+    fn without_systemd_the_marker_is_written_atomically_and_keeps_the_waits() {
+        let d = setup(1, 1, 1000, 0);
+        let dd = d.path().to_str().unwrap();
+        assert!(forgive_wait_with(dd, false, 1500));
+        let mk: Marker = serde_json::from_slice(&std::fs::read(d.path().join("update.json")).unwrap()).unwrap();
+        assert_eq!((mk.attempts, mk.waits), (0, 2));
+        assert!(!d.path().join("update.json.tmp").exists());
+        // `startup_check` keeps `waits` (it rewrites the marker)
+        assert!(startup_check(dd).is_none());
+        let mk: Marker = serde_json::from_slice(&std::fs::read(d.path().join("update.json")).unwrap()).unwrap();
+        assert_eq!((mk.attempts, mk.waits), (1, 2));
+        // a marker without the new field (written by an older version) still reads
+        let old = br#"{"from":"a","to":"b","ts":5,"attempts":0}"#;
+        assert_eq!(serde_json::from_slice::<Marker>(old).unwrap().waits, 0);
+    }
+
+    #[test]
+    fn an_empty_or_cut_short_marker_is_no_marker() {
+        // review N-N1
+        for junk in ["", "{\"from\":\"0.9.1"] {
+            let d = tempfile::tempdir().unwrap();
+            let dd = d.path().to_str().unwrap();
+            std::fs::write(d.path().join("update.json"), junk).unwrap();
+            assert!(!forgive_wait_with(dd, false, 5));
+            assert!(!d.path().join("update.json").exists(), "removed by forgive_wait");
+            std::fs::write(d.path().join("update.json"), junk).unwrap();
+            assert!(startup_check(dd).is_none());
+            assert!(!d.path().join("update.json").exists(), "removed by startup_check");
+            std::fs::write(d.path().join("update.json"), junk).unwrap();
+            std::fs::write(d.path().join("update.attempts"), "1").unwrap();
+            assert!(confirm(dd).is_none());
+            assert!(!d.path().join("update.json").exists(), "removed by confirm");
+            assert!(!d.path().join("update.attempts").exists());
+        }
+    }
 
     #[test]
     fn versions() {

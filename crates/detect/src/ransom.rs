@@ -163,7 +163,7 @@ pub fn disposable(path: &str) -> bool {
         .any(|d| l.contains(d))
         || l.starts_with("/tmp/")
         || l.starts_with("/dev/shm/")
-        || regenerated(&l)
+        || regenerated(&l, usize::MAX)
 }
 
 /// 0.9.13 (live: 14 false mass_delete reports in the trial phase): a folder of the path holds cache, lock, temp or session
@@ -178,11 +178,20 @@ pub fn disposable(path: &str) -> bool {
 ///   other words as its first or last part (`tmp_upload`, `php_sessions`, `app-locks`; not `my-temp-site`).
 ///
 /// Names with blanks are user folders; `tmpl` (Joomla templates) or `blocks` are no temp/lock folders.
-fn regenerated(l: &str) -> bool {
+///
+/// `backup_from`: index of the first folder of the path that names a backup (review 0.9.18: a build folder BELOW a backup folder,
+/// `/srv/backups/site/.next/x`, is a copy inside a backup and stays a backup; a backup word BELOW or without a build folder is
+/// the route/package name of the build output). `usize::MAX` = no backup folder known.
+fn regenerated(l: &str, backup_from: usize) -> bool {
     const CACHE: &[&str] = &["cache", "caches"];
     const OTHER: &[&str] = &["session", "sessions", "tmp", "temp", "lock", "locks", "lck"];
     let (dirs, name) = l.rsplit_once('/').unwrap_or(("", l));
-    let disposable_dir = dirs.split('/').filter(|s| !s.is_empty()).any(|seg| {
+    let disposable_dir = dirs.split('/').filter(|s| !s.is_empty()).enumerate().any(|(i, seg)| {
+        // 0.9.18: framework build output / dependency folders (a Next.js route may be called `backups`); whole name only
+        // (review 2 F8: `node_modules` and `__pycache__` follow the same rule: a backup folder ABOVE them makes the path a backup)
+        if matches!(seg, ".next" | ".nuxt" | ".svelte-kit" | ".angular" | ".turbo" | ".output" | "node_modules" | "__pycache__") {
+            return i < backup_from;
+        }
         if CACHE.contains(&seg) || OTHER.contains(&seg) || matches!(seg, "systemplate" | "child-roots") || seg.ends_with("-flatcurve") {
             return true;
         }
@@ -212,9 +221,9 @@ pub fn backup_path(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
     let (dirs, name) = l.rsplit_once('/').unwrap_or(("", &l));
     let part = |seg: &str| seg.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| WORDS.contains(&p));
-    let in_dir = dirs.split('/').filter(|s| !s.is_empty()).any(part);
+    let first = dirs.split('/').filter(|s| !s.is_empty()).position(part);
     let named = name.contains("backup") || name.contains(".vma");
-    (in_dir || named) && !regenerated(&l)
+    (first.is_some() || named) && !regenerated(&l, first.unwrap_or(usize::MAX))
 }
 
 /// A2-4: rsync's temporary file name `.<name>.<6 characters>` (`.site-1.tar.gz.Ab12Cd`) in the target folder: created and
@@ -571,6 +580,64 @@ mod tests {
             hit = hit.or(d.delete("pid:10", 5000, &format!("/h{i}.jpg"), true));
         }
         assert_eq!(hit.expect("mixed").signal, "mass_delete");
+    }
+
+    /// 0.9.18 (live false positive, 14.12.): framework build output with a route called `backups` is no backup; real backups stay
+    #[test]
+    fn build_folders_are_no_backups() {
+        for p in [
+            "/users/www/appfrontend/.next/server/app/(app)/backups/page/a.json",
+            "/users/www/appfrontend/.next/server/app/(app)/backups/page/b.json",
+            "/srv/web/node_modules/pkg/backup/index.js",
+            "/srv/web/.nuxt/dist/backups/x.js",
+            "/srv/web/.svelte-kit/output/backups/x.js",
+            "/srv/web/.angular/cache/backups/x.js",
+            "/srv/web/.turbo/backups/x.json",
+            "/srv/web/.output/public/backups/x.js",
+            "/srv/app/__pycache__/backup.cpython-312.pyc",
+        ] {
+            assert!(!backup_path(p), "{p}");
+        }
+        for p in [
+            "/var/backups/x.tar",
+            "/srv/backups/db.sql.gz",
+            "/home/anna/site-backup-1.tar.gz",
+            "/srv/web/next/server/backups/x.json",
+            "/srv/web/my.next/backups/x.json",
+            "/srv/web/nodemodules/backup/x.tar",
+            // a backup folder ABOVE a build folder: copy inside a backup, deleting it is a backup deletion
+            "/srv/backups/.next/x.tar",
+            "/srv/backups/site/.next/server/x.json",
+            "/srv/backups/site/.OUTPUT/x.json",
+            "/var/backups/.nuxt/dist/y.js",
+            // review 2 F8: `node_modules` / `__pycache__` below a backup folder are a copy inside the backup too
+            "/srv/backups/node_modules/x",
+            "/srv/backups/site/node_modules/x.js",
+            "/srv/backups/__pycache__/x",
+            "/srv/backups/app/__pycache__/x.pyc",
+        ] {
+            assert!(backup_path(p), "{p}");
+        }
+        // names are compared case-insensitively; a backup word below the build folder stays the route name
+        for p in ["/srv/web/.NEXT/server/app/backups/a.json", "/srv/web/.Nuxt/dist/backups/x.js", "/srv/backups/.next/cache/x.json", "/srv/web/node_modules/x/.next/backups/y",
+            "/app/node_modules/backups/x", "/app/__pycache__/backups/x"] {
+            assert!(!backup_path(p), "{p}");
+        }
+        // other disposable names above a backup folder keep disqualifying it (unchanged)
+        assert!(!backup_path("/var/cache/backups/x.tar"));
+        assert!(!backup_path("/srv/node_modules/backups/x.tar"));
+    }
+
+    /// 0.9.18: the six new build/dependency folder names are disposable for the mass-delete signal (any case)
+    #[test]
+    fn build_folders_are_disposable() {
+        for n in [".nuxt", ".svelte-kit", ".angular", ".turbo", ".output", "__pycache__", ".NEXT", ".Output"] {
+            assert!(disposable(&format!("/srv/web/{n}/a/b.js")), "{n}");
+        }
+        // whole names only: look-alikes are no build folders
+        for p in ["/srv/web/nuxt/a.js", "/srv/web/my.output/a.js", "/srv/web/.outputs/a.js", "/srv/web/pycache/a.js", "/srv/web/angular/a.js"] {
+            assert!(!disposable(p), "{p}");
+        }
     }
 
     /// 0.9.13: the live false positives of the trial phase (cache/lock/temp/session folders, Shopware build output,

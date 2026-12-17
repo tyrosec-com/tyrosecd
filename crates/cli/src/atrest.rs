@@ -465,7 +465,17 @@ pub fn child_main(data_dir: &str, o: Opts, limits: bool) -> i32 {
         }
     };
     let loaded = rss_kb("VmRSS:");
-    let hashes = HashList::open(&dir.join("hashes.bin")).ok();
+    let hash_file = dir.join("hashes.bin");
+    let hashes = match HashList::open(&hash_file) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            // 0.9.18: a damaged list used to switch the hash check off without a trace (a package without the file is normal)
+            if hash_file.is_file() {
+                log(format!("Scan of existing files: malware hash list {} ignored (no hash check in this run): {e}", hash_file.display()));
+            }
+            None
+        }
+    };
     let mut s = walk(&o, Some(&engine), hashes.as_ref(), &|| false, &mut emit);
     s.rules = engine.count as u64;
     s.extended = extended;

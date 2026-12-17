@@ -21,7 +21,7 @@ mod yara_rules;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -1330,11 +1330,82 @@ fn run_agent(config: &str) -> Result<()> {
     if std::path::Path::new(&format!("{}/update.json", cfg.data_dir)).is_file() {
         note_self_update(false);
     }
-    let state = State::open(&cfg.state_path(), 16, cfg.cache_mb * 1024 * 1024).context("state file")?;
+    // 0.9.18 (stress test F1): the data files are opened with self-healing. A damaged file is moved aside and rebuilt; if the
+    // data directory cannot be used at all (read-only, full), the agent waits with a growing pause (10 s … 5 min) inside this
+    // process – no restart storm – and starts by itself as soon as it works. SIGTERM ends the wait.
+    install_signal_handler();
+    let state_path = cfg.state_path();
+    // 0.9.18 (F3): the stored diff bases (`cache_mb`, default 500 MB) never take more than a tenth of the space that is free on
+    // the data partition (our own state file counts as free), but at least 32 MB – a small disk must not be filled by the agent.
+    let mut cache_bytes = cfg.cache_mb * 1024 * 1024;
+    if let Some(free) = tyrosd_core::heal::free_bytes(std::path::Path::new(&cfg.data_dir)) {
+        let own = std::fs::metadata(&state_path).map(|m| m.len()).unwrap_or(0);
+        let limit = (free.saturating_add(own) / 10).max(32 << 20);
+        if limit < cache_bytes {
+            log(format!("diff-base budget reduced from {} MB to {} MB (a tenth of the free space on the data partition)", cache_bytes >> 20, limit >> 20));
+            cache_bytes = limit;
+        }
+    }
+    // waiting that ends with an error caused by the environment is no failed start of a self-update (review N6)
+    let gave_up = |e: anyhow::Error| {
+        if tyrosd_core::heal::is_environment(&e) {
+            if update::forgive_wait(&cfg.data_dir) {
+                log("waiting for the data directory ended: not counted as a failed start of the update (limited per update)");
+            }
+        } else if std::path::Path::new(&format!("{}/update.json", cfg.data_dir)).exists() {
+            log("the data directory error is not an environment fault of the kind that is forgiven: this start counts for the update rollback");
+        }
+        e
+    };
+    // review N1: a durable note `<state>.healed` is written before a damaged state file is moved aside (see below)
+    let Some((state, state_healed)) = tyrosd_core::heal::retry_open("state file", &STOP, || {
+        tyrosd_core::heal::open_healing_hook(
+            &state_path,
+            "state file",
+            |reason| tyrosd_core::heal::note_state_healing(&state_path, reason),
+            || State::open(&state_path, 16, cache_bytes),
+        )
+    })
+    .map_err(gave_up)?
+    else {
+        log("stopped while waiting for the data directory");
+        return Ok(());
+    };
+    let state_healed = match state_healed {
+        Some(h) => {
+            tyrosd_core::heal::note_state_healed(&state_path, &h);
+            Some(h)
+        }
+        // an earlier start healed the file and ended before the central server was told
+        None => tyrosd_core::heal::read_healed_marker(&state_path),
+    };
     let first_run = !state.is_complete();
     // Safe mode (plan "active defence"): central server silent for safe_after_min or local switch → every active rule off
     tyrosd_core::safemode::init(&cfg.data_dir, Duration::from_secs(cfg.safe_after_min.clamp(5, 60) * 60));
-    let spool = Arc::new(Spool::open_limited(&cfg.spool_path(), cfg.spool_mb * 1024 * 1024, cfg.spool_max_mb.max(1) * 1024 * 1024).context("Spool")?);
+    let (spool_path, spool_soft, spool_hard) = (cfg.spool_path(), cfg.spool_mb * 1024 * 1024, cfg.spool_max_mb.max(1) * 1024 * 1024);
+    let Some((spool, spool_healed)) = tyrosd_core::heal::retry_open("spool", &STOP, || Spool::open_healing(&spool_path, spool_soft, spool_hard))
+        .map_err(gave_up)?
+    else {
+        log("stopped while waiting for the data directory");
+        return Ok(());
+    };
+    let spool = Arc::new(spool);
+    // review N1: tell the central server about a rebuilt state file NOW and make it durable – not after the monitoring is set
+    // up (minutes on large servers; an end of the process before that would make the next start look like a first run). The
+    // note on disk is removed only after the message is in the spool on disk; a failure is logged and tried again below.
+    let mut state_healed_sent = false;
+    if let Some(h) = &state_healed {
+        match spool.push_state_healed(h) {
+            Ok(()) => {
+                tyrosd_core::heal::clear_healed_marker(&state_path);
+                state_healed_sent = true;
+            }
+            Err(e) => log(format!("state_healed could not be queued yet ({e:#}); trying again after the start")),
+        }
+    }
+    for h in [&state_healed, &spool_healed].into_iter().flatten() {
+        log(format!("self-healing: {} was damaged ({} B) and has been rebuilt", h.what, h.size));
+    }
     let _ = monitor::REPORT_SPOOL.set(spool.clone());
     // newly created PHP files (for the access-log analysis: "new file is being requested")
     let recent_php = Arc::new(tyrosd_source_weblog::RecentPhp::default());
@@ -1589,9 +1660,27 @@ fn run_agent(config: &str) -> Result<()> {
         pb::envelope::Body::Lifecycle(pb::Lifecycle {
             kind: "start".into(),
             host: Some(tyrosd_transport::enroll::host_info(&backend)),
-            detail: if first_run { "first_run".into() } else { String::new() },
+            // a rebuilt baseline after a damaged state file is NOT a first installation (0.9.18 review M1)
+            detail: if let Some(h) = &state_healed {
+                format!("state_healed baseline=rebuilt size={}", h.size)
+            } else if first_run {
+                "first_run".into()
+            } else {
+                String::new()
+            },
         }),
     )?;
+    // the damaged state file was replaced: everything learned about the monitored files is gone and the baseline is built
+    // anew - changes made before that are accepted as normal. That must not be a silent reset: tell the central server
+    // (lifecycle `state_healed`; the central server stores it as an event, an alert rule there is a separate decision)
+    if let Some(h) = state_healed.as_ref().filter(|_| !state_healed_sent) {
+        match spool.push_state_healed(h) {
+            Ok(()) => {
+                tyrosd_core::heal::clear_healed_marker(&state_path);
+            }
+            Err(e) => log(format!("state_healed could not be queued: {e:#} (the note {state_path}.healed stays; the next start reports it)")),
+        }
+    }
     // blocks lifted locally (`actions disable block_ip`) → tell the central server, so it can block these IPs again.
     // Checked every 15 s, not only at start: `actions enable|disable` changes the permissions of the running service
     // without a restart (lab run 05.12.2026: the note stayed on disk and was never sent).
@@ -1936,7 +2025,20 @@ fn run_agent(config: &str) -> Result<()> {
         pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "stop".into(), host: None, detail: if UPDATE_APPLIED.load(Ordering::SeqCst) { "update".into() } else { format!("SIGTERM{}", monitor::stopped_by()) } }),
     );
     stop.store(true, Ordering::Relaxed);
-    let _ = sender_thread.join();
+    // 0.9.18 (F2): wait for the sender at most 6 s. It may sit in a request to a central server that does not answer (connect
+    // timeout 10 s, read timeout 60 s); the spool keeps whatever was not delivered. Before, the stop took 36–90 s and ended with
+    // SIGKILL after systemd's timeout.
+    let wait_until = Instant::now() + Duration::from_secs(6);
+    while !sender_thread.is_finished() && Instant::now() < wait_until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if sender_thread.is_finished() {
+        let _ = sender_thread.join();
+    } else {
+        log("stop: sender still busy with a request to the central server – continuing, undelivered messages stay in the spool");
+    }
+    let _ = spool.sync();
+    spool.flush_hwm(); // review N3: the high-water mark of the chain is current when the agent ends in order
     log("Agent stopped");
     if UPDATE_APPLIED.load(Ordering::SeqCst) {
         std::process::exit(75); // systemd (Restart=on-failure) starts the new binary

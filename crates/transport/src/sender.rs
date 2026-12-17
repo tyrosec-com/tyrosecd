@@ -37,6 +37,7 @@ impl Sender {
         let mut backoff = 1u64;
         let mut last_err = String::new();
         let mut stop_since: Option<Instant> = None;
+        let mut last_spool_err: Option<Instant> = None;
         loop {
             if stop.load(Ordering::Relaxed) {
                 let t = *stop_since.get_or_insert_with(Instant::now);
@@ -49,13 +50,17 @@ impl Sender {
             let items = match self.spool.peek(500, 4 * 1024 * 1024) {
                 Ok(v) => v,
                 Err(e) => {
-                    log(format!("reading spool: {e:#}"));
-                    std::thread::sleep(Duration::from_secs(5));
+                    // throttled: a failing spool (disk full, damaged) must not flood the log (0.9.18)
+                    if last_spool_err.is_none_or(|t| t.elapsed() >= Duration::from_secs(600)) {
+                        log(format!("reading spool: {e:#} (further messages of this kind suppressed for 10 min)"));
+                        last_spool_err = Some(Instant::now());
+                    }
+                    tyrosd_core::heal::sleep_stop(&stop, Duration::from_secs(5));
                     continue;
                 }
             };
             if items.is_empty() {
-                std::thread::sleep(Duration::from_millis(500));
+                tyrosd_core::heal::sleep_stop(&stop, Duration::from_millis(500));
                 continue;
             }
             let batch = pb::Batch { protocol: tyrosd_proto::PROTOCOL_VERSION, envelopes: items.iter().map(|(_, v)| v.clone()).collect() };
@@ -86,7 +91,14 @@ impl Sender {
                         log(format!("sending failed (spool is buffering): {msg}"));
                         last_err = msg;
                     }
-                    std::thread::sleep(Duration::from_secs(backoff));
+                    if stop.load(Ordering::Relaxed) {
+                        // shutting down and the central server cannot be reached: nothing more to deliver now, the
+                        // messages stay in the spool for the next start (0.9.18: the pause of up to 60 s delayed every stop)
+                        let _ = self.spool.sync();
+                        return;
+                    }
+                    // the pause ends as soon as the agent is asked to stop
+                    tyrosd_core::heal::sleep_stop(&stop, Duration::from_secs(backoff));
                     backoff = (backoff * 2).min(60);
                 }
             }

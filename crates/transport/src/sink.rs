@@ -75,7 +75,28 @@ impl Sink for SpoolSink {
             fe.note = if fe.note.is_empty() { "spool_full".into() } else { format!("{},spool_full", fe.note) };
         }
         if let Err(err) = self.spool.push(e.ts_ns, pb::envelope::Body::File(fe)) {
-            tyrosd_core::elog!("[tyrosecd] spool error: {err:#}");
+            log_spool_error(&err);
         }
+    }
+}
+
+/// Log a failing `push` at most once per 10 minutes, with the number of messages lost in between (0.9.18: a full data
+/// directory used to produce a log line every few seconds, 251 lines in 50 minutes).
+pub fn log_spool_error(err: &anyhow::Error) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_S: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let last = LAST_S.load(Ordering::Relaxed);
+    if last == 0 || now.saturating_sub(last) >= 600 {
+        LAST_S.store(now, Ordering::Relaxed);
+        let n = SUPPRESSED.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            tyrosd_core::elog!("[tyrosecd] spool error: {err:#} ({n} more messages could not be stored in the last 10 min)");
+        } else {
+            tyrosd_core::elog!("[tyrosecd] spool error: {err:#} (further errors of this kind are summarised every 10 min)");
+        }
+    } else {
+        SUPPRESSED.fetch_add(1, Ordering::Relaxed);
     }
 }

@@ -3,6 +3,103 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.18
+- Fewer false alarms, detection not weaker:
+  - `backup_deleted` / `mass_delete`: framework build output (`.next`, `.nuxt`, `.svelte-kit`, `.angular`, `.turbo`, `.output`,
+    `node_modules`, `__pycache__`; whole folder names, any case) is no backup, even if a route or package inside is called
+    `backups`. A build folder below a real backup folder (`/srv/backups/site/.next/...`) stays a backup – the same rule for
+    all eight names (`/srv/backups/node_modules/x` and `/srv/backups/__pycache__/x` are backups, `/app/node_modules/backups/x` is not).
+  - `web_sensitive_file_served`: a catch-all page that answers a dump address with a tiny placeholder and status 200 is no
+    longer reported as a leak. The rule only applies to dump and archive addresses (`.sql`, `.sql.gz`, `.dump`, `backup.zip`, …)
+    and only when fewer than 1 KiB and less than 1 % of a file of 4 KiB or more were served; small, highly sensitive files
+    (`.env`, `.git/config`, `wp-config.php.bak`, `.htpasswd`, …) stay a hit even with a few served bytes; such an answer is reported once per website and size as `info` ("possible placeholder", amount served),
+    not dropped. Larger partial answers (aborted downloads) stay `high`, with the amount served in the detail. Requests of
+    the tyrosec exposure check are never treated as placeholders.
+  - `webroot_code_outside_deploy` (control center): changes below `releases/<date[-time][-commit]>/` are bundled per release
+    folder, but only for dependency and build output folders (`node_modules`, `.next`, `.nuxt`, `.output`; allowlist). Every
+    other folder gets an alert per first and second sub folder with the path in the detail (`<release>/vendor/<package>/`,
+    `<release>/app/Http/`), so a web shell in `vendor/evil/` is never swallowed by the alert of a legitimate deploy.
+    Web-reachable or writable folders on any level (`public`, `uploads`, `storage`, `wp-content`, `wp-includes`, `htdocs`,
+    `files`, `media`, `images`, `tmp`, `admin`, `static`, `cache`, …) always get an alert of their own folder. Severity
+    unchanged; path tricks (`..`, `//`) are not bundled.
+  - Control center, chain gap after a self-healed spool: the downgrade now needs agent 0.9.18 or newer, a plausible jump
+    (`last_seq + 1 < seq <= max(last_seq, now + 1 day) + 10 000 000`) and the marker text at the end of the detail, and is
+    **`high`** (not `medium`); one downgrade per host and hour, any further gap stays `critical`. A sequence number above
+    `i64::MAX / 2` is dropped with a critical alert and never becomes the known position (a forged number cannot blind a host).
+  - Control center, new alert `seq_regress` (high, at most one per host and hour): an agent that sends a sequence number far
+    below the known one (more than 100 000 below, or 1 after more than 1 000 known elements – spool deleted, reinstall with the
+    same certificate, wrong clock) is no longer dropped silently. Normal repeats after a lost acknowledgement raise nothing.
+  - Control center: a resolved alert no longer hides later condensed alerts (`state_healed`, `ingest_rejected`, `alert_budget`,
+    `seq_regress`) of the same hour; the first detail stays, only the counter grows.
+  - Translations: `alert.title.chain_gap.v` was defined twice in all language files (the later one won, the critical title
+    showed in German); the spool title is now `alert.title.chain_gap.reseed`, and a test finds duplicate keys.
+- Fix (stability, found by the 0.9.17 stress test, present since 0.9.16 and earlier): a damaged data file no longer keeps
+  the agent from starting. A truncated, empty or garbage `state.redb`/`spool.redb` (redb panicked or refused to open, systemd
+  restarted the agent every 10 s for ever) is **moved aside** to `<name>.corrupt-<unix time>` (not deleted at once; at most 3 copies per
+  file, each kept only while it fits into a quarter of the free space – a copy that does not fit is removed and the log says so;
+  only the agent's own copies are ever touched, recognised by the exact name `<name>.corrupt-<unix time>[-<n>]`, any other
+  file is left alone; no more than 3 times per hour) and rebuilt: the state is re-learned by the first scan, the spool
+  starts empty. The messages of a damaged spool are lost; the central server is told with a `spool_dropped` message
+  (`reason=corrupt_spool`) and sees one "gap in the event chain". The new chain starts above anything the central server can
+  have (highest `seq` ever known, kept in the side file `spool.redb.hwm`, plus 1 000 000; at least the Unix time), so nothing
+  new is mistaken for a duplicate; a durable marker `spool.redb.reseed` makes sure of that even if the healing is
+  interrupted (second step fails, process ends) – the next start completes it. A damaged state file is reported to the
+  central server as well (lifecycle `state_healed`, and the `start` detail says `state_healed baseline=rebuilt` instead of
+  `first_run`), so the rebuilt baseline is not a silent reset.
+  Hardening of this healing after the second stability review:
+  - A rebuilt state file is no longer reported only after the monitoring has been set up (minutes on large servers): a durable
+    note `state.redb.healed` is written before the damaged file is moved aside, `state_healed` is queued and made durable right
+    after the spool is open, and the note is removed only then. An end of the process in between (kill, update, power loss)
+    can no longer turn the rebuilt baseline into a silent `first_run`.
+  - A spool file that has vanished without damage (removed, lost after a power failure) while the side file
+    `spool.redb.hwm` still knows the chain is treated like a healing: the new chain continues above the known one and
+    `spool_dropped` with `reason=missing_spool` is sent (before, it restarted at 1 and the central server skipped everything
+    as duplicates). The central server deliberately rates this `spool_dropped` marker as a **critical** `chain_gap` (it is not
+    downgraded like `reason=corrupt_spool`): a spool file that has vanished can also be tampering.
+  - On a full disk the small marker no longer prevents the healing: the agent's own old `.corrupt-` copies are removed
+    (oldest first, one at a time, the newest only if nothing else frees enough room; names and sizes are logged) and the write
+    is repeated. The side file `spool.redb.hwm` is also written after every 100 000 messages (at most every 5 s),
+    at an orderly stop, and a failing write is logged (at most every 10 min).
+  - Side files (`.reseed`, `.hwm`, `.healed`) are only read when they are regular files of at most 4 KB (a FIFO or a huge file
+    can no longer block or fill the start). Copies of damaged files with a time stamp in the future neither count towards the
+    "3 per hour" limit nor push the real copy out. A failed compaction can no longer make a healthy spool look damaged.
+  - `TYROSD_RETRY_GIVE_UP_S` (test hook) is limited to 60 s … 24 h in release builds. Only the two waits for the data directory
+    (`state.redb`, `spool.redb`) that end with a **disk-full, quota, read-only, busy, file-locked or flapping-disk** error
+    (`ENOSPC`, `EDQUOT`, `EROFS`, `EBUSY`, "database already open", "damaged again 3 times within the last hour") no longer count as
+    a failed start of a self-update, and only for the first 4 waits per update (the number is kept in the update marker and
+    survives restarts); after that every start counts again and the rollback to the previous version can happen (about 2 hours
+    of a full disk). Permission, missing-file and descriptor errors (`EACCES`, `EPERM`, `ENOENT`, `EMFILE`) are **not** forgiven: they
+    are what a defect of a new version looks like, and every other kind of failed start counts as before. Verified with a real
+    systemd unit (container): full or read-only data directory – no rollback, the new version runs once it is free; crash loop,
+    `EACCES` and the 4-wait limit – rollback to the old version at the third counted start.
+  - Without systemd the update marker is written atomically (an empty or cut-short marker counts as "no marker" and is removed), a
+    reported `state.redb.healed` note that cannot be removed is marked as reported instead of being reported at every start.
+- Fix: an unusable data directory (read-only, full, permission, file locked) no longer causes a restart storm with core dumps.
+  The agent waits inside its process with a growing pause (10 s, 20 s, … at most 5 min), logs the reason once (again after
+  30 min or when it changes) and starts by itself as soon as the directory works; SIGTERM ends the wait. After 20 minutes in
+  total the start ends with an error and systemd starts the agent again (a service keeps the mounts it was started with, so a
+  directory made writable later would otherwise stay read-only for it): one restart about every 20 min.
+- Fix: `systemctl stop` took 36–90 s (sometimes SIGKILL after the timeout) while the central server was unreachable, because
+  the sender slept up to 60 s between retries without looking at the stop request. The pause is now interruptible and a
+  stop waits for the sender at most 6 s (it never delivers more than it can; the rest stays in the spool).
+- Fix: the spool no longer stays broken after a full data directory ("Previous I/O error … re-open the database" until
+  the next restart): the file is reopened (at most every 30 s, with at least 8 MB free). The log lines "spool error" and
+  "spool full" are throttled (once per 10 min instead of one per message/round).
+- Changed: the hard spool limit (`spool_max_mb`) is 128 MB by default (was 512 MB; one constant, `DEFAULT_HARD_MAX`) and at most
+  5 % of the free space (was 10 %). With heavy file churn (about 20 MB/hour) 128 MB is only about 6 hours of central-service
+  outage before the oldest file events are discarded (and reported as `spool_dropped`). `install.sh` does not write
+  `spool_max_mb`: every existing server gets the new default; set `spool_max_mb` in `agent.toml` for a longer buffer.
+  The soft limit (`spool_mb`, contents/diffs are omitted above it) is now at most 75 % of the hard limit, so omitting contents
+  comes before discarding messages again.
+  While discarding, the spool file grows to about 4 times its content (measured: 270 MB for a 64 MB limit), so 512 MB could mean
+  a 2 GB file; now at most about 512 MB. Discarding order is unchanged (file events, contents, metrics, inventory first;
+  logins, detections, check results, action results last) and so is the `spool_dropped` message. An explicit `spool_max_mb`
+  in `agent.toml` stays as set. A spool file that is far larger than its content (> 32 MB and > 3 times) is compacted once at
+  the start. The stored diff bases (`cache_mb`, 500 MB by default, the main part of `state.redb`) never take more than a
+  tenth of the free space of the data partition (at least 32 MB; logged when reduced) – only small disks are affected.
+- Fix: a damaged `hashes.bin` is now reported in the log by the scan of existing files (it used to switch the hash check
+  off silently).
+
 ## 0.9.17
 - New: "is the firewall effective?". The inventory firewall entry carries `effective` (true/false, omitted when it cannot
   be judged) and `reason` (`default_deny`, `catch_all_drop`, `policy_accept`, `docker_only`, `blocklist_only`,

@@ -9,6 +9,10 @@ publish.workspace = true
 name = "tyrosecd"
 path = "src/main.rs"
 
+[features]
+# test builds only (container tests of the waiting mode): see tyrosd-core
+test-hooks = ["tyrosd-core/test-hooks"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

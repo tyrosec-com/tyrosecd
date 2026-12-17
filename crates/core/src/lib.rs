@@ -35,6 +35,7 @@ pub mod rootfs;
 pub mod fsutil;
 pub mod safemode;
 pub mod guard;
+pub mod heal;
 pub mod kmod;
 pub mod supervise;
 pub mod sink;

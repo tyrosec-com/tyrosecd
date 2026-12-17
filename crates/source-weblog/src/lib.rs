@@ -138,6 +138,13 @@ pub fn is_archive(p: &str) -> bool {
     [".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".gz", ".7z", ".rar", ".sql", ".sql.gz", ".dump", ".bak"].iter().any(|e| l.ends_with(e))
 }
 
+/// Smallest file size for the "response far smaller than the file" check of `web_sensitive_file_served`
+const TRUNCATED_MIN_FILE: u64 = 4096;
+
+/// A response counts as a catch-all placeholder only below this many bytes (and below 1 % of the file). Bigger partial
+/// answers (aborted downloads of a dump, a few ten kB are enough to leak credentials) stay a real hit.
+const PLACEHOLDER_MAX_BYTES: u64 = 1024;
+
 /// at least this many bytes served count as a real download of an archive
 pub const ARCHIVE_MIN_BYTES: u64 = 1024 * 1024;
 
@@ -188,6 +195,13 @@ pub fn sensitive(path: &str) -> Option<&'static str> {
         return Some("Apache status page");
     }
     None
+}
+
+/// Only dump and archive addresses (`.sql`, `.sql.gz`, `.dump`, `backup.zip`, …) can be a catch-all placeholder: a few
+/// bytes of such a file are worthless. Small, highly sensitive files (`.env`, `.git/config`, `wp-config.php.bak`, `.htpasswd`)
+/// leak even with a few served bytes, so they are always a hit (review 2 F9).
+fn placeholder_candidate(path: &str) -> bool {
+    matches!(sensitive(path), Some("Database dump" | "Full backup"))
 }
 
 fn in_upload_dir(p: &str) -> bool {
@@ -854,12 +868,35 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
                     _ => false,
                 } && !self.is_fallback(r);
                 let file = if handler || self.roots.is_empty() { None } else { locate(&self.roots, &r.path) };
+                // 0.9.18 (A1): a catch-all answers every address with the same tiny placeholder and 200 – a response of
+                // less than 1 % of a file of 4 KiB or more AND less than 1 KiB in absolute terms is not that file (a
+                // partial transfer is status 206 and never reaches this rule); compressed dumps stay far above this ratio.
+                // Review B2: larger partial answers (aborted downloads: web servers log status 200 with the bytes sent)
+                // stay a real hit; the exposure check of tyrosec itself (it reads only the first bytes) never counts as
+                // placeholder; a suspected placeholder is reported as "info" (once per website and size) instead of dropped.
+                let small = file.as_ref().is_some_and(|(_, sz)| *sz >= TRUNCATED_MIN_FILE && r.size.saturating_mul(100) < *sz);
+                let truncated = !handler && !own_check && small && r.size < PLACEHOLDER_MAX_BYTES && placeholder_candidate(&r.path);
+                let partial = !handler && !own_check && small && !truncated;
+                let mut placeholder_note = None;
+                if truncated {
+                    if !self.is_fallback(r) && self.once(&format!("sensitive_ph|{}|{}", r.vhost, r.path)) {
+                        let (f, sz) = file.clone().unwrap_or_default();
+                        placeholder_note = Some(format!(
+                            "{what}\nPossible placeholder (catch-all page), not a data leak: {} of {sz} bytes served – an aborted download of the file would look the same\nFile on the server: {f}\nRequest: {} {} → {}, {} bytes served\nFrom: {}\nLog: {log}",
+                            r.size, r.method, r.path, r.status, r.size, r.ip
+                        ));
+                    }
+                }
+                let file = if truncated { None } else { file };
                 let real = handler || file.is_some();
                 if !real && !self.roots.is_empty() {
                     self.note_fallback(r);
                     if !own_check {
                         self.probe(r); // not a real data leak: statistics only
                     }
+                }
+                if let Some(d) = placeholder_note {
+                    out.push(Self::detection("web_sensitive_file_served", "info", "Sensitive file address answered with a possible placeholder", d, format!("{}|{}", r.vhost, r.path)));
                 }
                 if (real || self.roots.is_empty()) && self.once(&format!("sensitive|{}|{}", r.vhost, r.path)) {
                     let mut d = format!("{what}\n");
@@ -881,6 +918,10 @@ Decoy #{}", d.id), format!("decoy:{}", d.id))
                         None => {}
                     }
                     d.push_str(&format!("Request: {} {} → {}, {} bytes served\n", r.method, r.path, r.status, r.size));
+                    if partial {
+                        let sz = file.as_ref().map_or(0, |f| f.1);
+                        d.push_str(&format!("Only {} of {sz} bytes served – possibly an aborted download of the file\n", r.size));
+                    }
                     if own_check {
                         d.push_str(&format!("Request of the tyrosec exposure check (User-Agent {}) – the file is really reachable from outside\n", r.ua));
                     }
@@ -2317,6 +2358,91 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
         let e404 = parse_line(r#"203.0.113.9 - - [15/Nov/2026:10:00:00 +0100] "GET /.git/config HTTP/1.1" 404 900 "-" "x""#).unwrap();
         assert!(a.feed(&e404, "l").is_empty());
+    }
+
+    /// 0.9.18: a catch-all answers a dump address with a 124-byte placeholder and 200 – reported only as "info" (once
+    /// per website and size, "possible placeholder"), never as a leak; the real transfer, a compressed one and every
+    /// larger partial answer (aborted download) stay "high"; the exposure check of tyrosec is never a placeholder
+    #[test]
+    fn tiny_answer_for_big_dump_is_no_leak() {
+        let root = std::env::temp_dir().join(format!("wr-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("db.sql"), vec![b'x'; 100_000]).unwrap();
+        std::fs::File::create(root.join("big.sql")).unwrap().set_len(35_000_000).unwrap(); // sparse
+        std::fs::write(root.join("small.sql"), vec![b'x'; 300]).unwrap();
+        std::fs::write(root.join(".env"), vec![b'x'; 20_000]).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), vec![b'x'; 8_000]).unwrap();
+        std::fs::write(root.join("wp-config.php.bak"), vec![b'x'; 20_000]).unwrap();
+        std::fs::write(root.join(".htpasswd"), vec![b'x'; 8_000]).unwrap();
+        std::fs::write(root.join("backup.zip"), vec![b'x'; 100_000]).unwrap();
+        std::fs::write(root.join("db.sql.gz"), vec![b'x'; 100_000]).unwrap();
+        let line = |p: &str, size: u64, ua: &str| parse_line(&format!(r#"203.0.113.7 - - [15/Nov/2026:10:00:00 +0100] "GET {p} HTTP/1.1" 200 {size} "-" "{ua}""#)).unwrap();
+        let get = |p: &str, size: u64| line(p, size, "x");
+        let new = || {
+            let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+            a.roots = vec![root.to_string_lossy().into_owned()];
+            a
+        };
+        let sev = |o: &[Out]| match o {
+            [Out::Detect(d)] if d.rule == "web_sensitive_file_served" => d.severity.clone(),
+            [] => "none".to_string(),
+            _ => "other".to_string(),
+        };
+        let mut a = new();
+        // placeholder: info with the amount served, no leak; the same size again is quiet (learned as fallback size)
+        let first = a.feed(&get("/db.sql", 124), "l");
+        assert_eq!(sev(&first), "info");
+        let Out::Detect(d) = &first[0] else { panic!() };
+        assert!(d.detail.contains("Possible placeholder") && d.detail.contains("124 of 100000 bytes"), "{}", d.detail);
+        assert!(a.feed(&get("/db.sql", 124), "l").is_empty() && a.feed(&get("/db.sql", 150), "l").is_empty(), "same placeholder size: quiet");
+        assert_eq!(sev(&new().feed(&get("/db.sql", 999), "l")), "info", "just under 1 KiB and 1 %: placeholder, but visible");
+        // the same address with the full file or a compressed transfer (about 10 %) is a leak
+        assert_eq!(sev(&a.feed(&get("/db.sql", 100_000), "l")), "high");
+        assert_eq!(sev(&new().feed(&get("/db.sql", 10_000), "l")), "high");
+        // aborted download of a 35 MB dump after 300 kB / 64 kB / 1 KiB (all below 1 %) stays a hit
+        for sent in [300_000, 65_536, 1024] {
+            let out = new().feed(&get("/big.sql", sent), "l");
+            assert_eq!(sev(&out), "high", "{sent}");
+            let Out::Detect(d) = &out[0] else { panic!() };
+            assert!(d.detail.contains(&format!("Only {sent} of 35000000 bytes served")), "{}", d.detail);
+        }
+        // limits: 1023 bytes of a big file is a placeholder, 1 KiB is not; 1 % of the file or more is no placeholder
+        assert_eq!(sev(&new().feed(&get("/big.sql", 1023), "l")), "info");
+        assert_eq!(sev(&new().feed(&get("/db.sql", 1000), "l")), "high", "1 % of the file is not below 1 %");
+        assert_eq!(sev(&new().feed(&get("/db.sql", 1001), "l")), "high");
+        // small file (below 4 KiB): size rule does not apply, unchanged behaviour
+        assert_eq!(sev(&new().feed(&get("/small.sql", 124), "l")), "high");
+        // log line without a size ("-" → 0 bytes): never reaches the rule
+        let none = parse_line(r#"203.0.113.7 - - [15/Nov/2026:10:00:00 +0100] "GET /db.sql HTTP/1.1" 200 - "-" "x""#).unwrap();
+        assert!(new().feed(&none, "l").is_empty());
+        // the exposure check reads only the first bytes: 124 logged bytes of a 20 KB file are still "really reachable"
+        let own = new().feed(&line("/.env", 124, "tyrosec-exposure-check/2.0 (+https://tyrosec.com/en/exposure-check/)"), "l");
+        assert_eq!(sev(&own), "high");
+        let Out::Detect(d) = &own[0] else { panic!() };
+        assert!(d.detail.contains("exposure check"), "{}", d.detail);
+        // review 2 F9: the placeholder rule is for dump/archive types only – small, highly sensitive files stay a hit even
+        // with a few served bytes (the first lines of a `.env` hold credentials), with the amount served in the detail
+        for (path, size) in [("/.env", 20_000), ("/.git/config", 8_000), ("/wp-config.php.bak", 20_000), ("/.htpasswd", 8_000)] {
+            for sent in [124, 150, 999] {
+                let out = new().feed(&get(path, sent), "l");
+                assert_eq!(sev(&out), "high", "{path} {sent}");
+                if sent * 100 >= size {
+                    continue; // 1 % of the file or more: no "partial" note, still a plain hit
+                }
+                let Out::Detect(d) = &out[0] else { panic!() };
+                assert!(d.detail.contains(&format!("Only {sent} of {size} bytes served")), "{path}: {}", d.detail);
+            }
+        }
+        // archives and dumps of other names stay placeholder candidates
+        assert_eq!(sev(&new().feed(&get("/backup.zip", 124), "l")), "info");
+        assert_eq!(sev(&new().feed(&get("/db.sql.gz", 124), "l")), "info");
+        assert_eq!(sev(&new().feed(&get("/backup.zip", 100_000), "l")), "high");
+        assert!(placeholder_candidate("/x/db.SQL") && placeholder_candidate("/backup.zip"));
+        for p in ["/.env", "/.env.production", "/.git/config", "/wp-config.php.bak", "/config.php.old", "/.htpasswd", "/phpinfo.php", "/env.txt"] {
+            assert!(!placeholder_candidate(p), "{p}");
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

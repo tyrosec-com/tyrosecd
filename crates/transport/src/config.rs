@@ -20,11 +20,11 @@ pub struct AgentConfig {
     pub scan_roots: Vec<String>,
     #[serde(default = "default_scan_interval")]
     pub scan_interval_s: u64,
-    /// spool limit in MB (when exceeded, contents/diffs are omitted)
+    /// soft spool limit in MB (when exceeded, contents/diffs are omitted); effective at most 75 % of `spool_max_mb`
     #[serde(default = "default_spool_mb")]
     pub spool_mb: u64,
     /// hard spool limit in MB (central server unreachable for a long time): above it the oldest messages are
-    /// discarded, file events/metrics first. Effective at most 10 % of the free space on the data partition.
+    /// discarded, file events/metrics first. Effective at most 5 % of the free space on the data partition.
     #[serde(default = "default_spool_max_mb")]
     pub spool_max_mb: u64,
     /// budget for diff base contents in MB
@@ -104,8 +104,9 @@ fn default_scan_interval() -> u64 {
 fn default_spool_mb() -> u64 {
     200
 }
-fn default_spool_max_mb() -> u64 {
-    512
+pub(crate) fn default_spool_max_mb() -> u64 {
+    // one constant for the default (and its owner-decision note): see `spool::DEFAULT_HARD_MAX`
+    crate::spool::DEFAULT_HARD_MAX >> 20
 }
 fn default_cache_mb() -> u64 {
     500
