@@ -64,6 +64,31 @@ pub fn risks(config: &serde_json::Value, host: &serde_json::Value) -> Vec<Risk> 
     out
 }
 
+/// An image older than this many days gets a hint (0.9.19)
+pub const IMAGE_OLD_DAYS: u64 = 365;
+
+/// Age in days and calendar date of an image from its `created` time (RFC 3339, e.g. `2024-11-02T10:11:12.5Z`); `None` for
+/// anything else (no time zone arithmetic: the offset does not matter for a difference of a year)
+pub fn image_age(created: &str, now_secs: u64) -> Option<(u64, String)> {
+    let b = created.as_bytes();
+    let num = |a: usize, n: usize| -> Option<i64> {
+        let s = b.get(a..a + n)?;
+        s.iter().all(u8::is_ascii_digit).then(|| s.iter().fold(0i64, |x, c| x * 10 + (c - b'0') as i64))
+    };
+    let (y, m, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    if !(1990..2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    // days since 1970 (same civil calendar formula as in the ransom detection)
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let today = (now_secs / 86_400) as i64;
+    (days <= today).then(|| ((today - days) as u64, created[..10].to_string()))
+}
+
 fn host_dir(src: &str) -> &str {
     let s = src.trim_end_matches('/');
     if s.is_empty() {
@@ -146,6 +171,26 @@ pub fn check(ctx: &mut Ctx) {
             continue;
         }
         n += 1;
+        // 0.9.19: old image of a running container (hint, never an alert)
+        if cfg["State"]["Running"].as_bool() == Some(true) {
+            if let Some(hex) = cfg["Image"].as_str().and_then(|i| i.strip_prefix("sha256:")).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+                let meta = tyrosd_core::content::read_limited(&format!("/var/lib/docker/image/overlay2/imagedb/content/sha256/{hex}"), 4 << 20).ok().flatten();
+                let created = meta.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|j| j["created"].as_str().map(String::from));
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                if let Some((days, date)) = created.as_deref().and_then(|c| image_age(c, now)).filter(|(d, _)| *d >= IMAGE_OLD_DAYS) {
+                    let name = cfg["Name"].as_str().unwrap_or("?").trim_start_matches('/');
+                    let image = cfg["Config"]["Image"].as_str().unwrap_or("?");
+                    ctx.add(
+                        Severity::Info,
+                        Category::Hardening,
+                        "hint_container_image_old",
+                        format!("Container image is {days} days old: {name}"),
+                        None,
+                        Some(format!("Container {name} runs the image {image}, built on {date}. The operating system packages and libraries inside it have received no updates since then; fixes for them only arrive with a newer image.\nFix: pull the current image and recreate the container (docker compose pull && docker compose up -d), after reading the release notes of the application.\nPossible side effect: a new image version can need configuration changes or a data migration; take a backup first.\nIf this is intended (pinned version, image that is not maintained any more): mark it as intended in the control center.")),
+                    );
+                }
+            }
+        }
         for r in risks(&cfg, &host) {
             match r.check {
                 "container_privileged" => ctx.add(r.severity, Category::Runtime, "container_privileged", r.title, None, Some(r.detail)),
@@ -155,6 +200,25 @@ pub fn check(ctx: &mut Ctx) {
         }
     }
     ctx.stat("docker_containers", n);
+}
+
+#[cfg(test)]
+mod image_age_tests {
+    use super::*;
+
+    /// 0.9.19: image age from the creation time; a young image, a future date and nonsense give no hint
+    #[test]
+    fn image_age_from_created() {
+        let now = 1_797_465_600; // 2026-12-17 00:00 UTC
+        assert_eq!(image_age("2024-12-16T10:11:12.123456789Z", now), Some((731, "2024-12-16".to_string())));
+        assert_eq!(image_age("2026-12-10T00:00:00Z", now), Some((7, "2026-12-10".to_string())));
+        assert_eq!(image_age("2026-12-17T08:00:00+01:00", now), Some((0, "2026-12-17".to_string())));
+        for bad in ["", "yesterday", "2024/12/16", "2024-13-01T00:00:00Z", "2030-01-01T00:00:00Z", "1969-01-01T00:00:00Z", "2024-12-1"] {
+            assert_eq!(image_age(bad, now), None, "{bad}");
+        }
+        assert!(image_age("2025-12-17T00:00:00Z", now).unwrap().0 >= IMAGE_OLD_DAYS);
+        assert!(image_age("2025-12-18T00:00:00Z", now).unwrap().0 < IMAGE_OLD_DAYS);
+    }
 }
 
 #[cfg(test)]

@@ -24,9 +24,10 @@ use sha2::{Digest, Sha256};
 use tyrosd_core::state::{ActionRun, State};
 use tyrosd_proto as pb;
 
-pub const KINDS: [&str; 8] = ["restore", "quarantine", "block_ip", "decoy", "harden", "exec_guard", "procs", "isolate"];
+pub const KINDS: [&str; 9] = ["restore", "quarantine", "block_ip", "decoy", "harden", "exec_guard", "procs", "isolate", "block_http"];
 /// Enabled by `tyrosecd actions enable` without a list – hardening, the execution guard, holding processes and
-/// isolation intervene deeply and must be named explicitly (`tyrosecd actions enable harden exec_guard procs isolate`)
+/// isolation intervene deeply and must be named explicitly (`tyrosecd actions enable harden exec_guard procs isolate`);
+/// likewise `block_http` (HTTP block of the blocking plan: web ports only, shadow mode until `http_block_enforce = true`)
 pub const DEFAULT_KINDS: [&str; 4] = ["restore", "quarantine", "block_ip", "decoy"];
 const MAX_RESTORE: usize = 32 << 20;
 /// largest file that is copied into quarantine
@@ -218,7 +219,10 @@ pub fn write_dropin(dropin: &str, kinds: &[String], paths: &[String], restart: b
 /// Enabled actions freshly from the configuration (changes via CLI take effect without a restart)
 pub fn enabled(config: &str) -> Vec<String> {
     tyrosd_transport::config::AgentConfig::load(config)
-        .map(|c| c.actions.into_iter().filter(|a| KINDS.contains(&a.as_str())).collect())
+        .map(|c| {
+            crate::httpblock::configure(&c);
+            c.actions.into_iter().filter(|a| KINDS.contains(&a.as_str())).collect()
+        })
         .unwrap_or_default()
 }
 
@@ -419,9 +423,15 @@ fn needed(kind: &str) -> &str {
     }
 }
 
+/// Is the kind allowed by the local keys? Lifting a block (`unblock_ip`) is also allowed with only `block_http`.
+fn permitted(kind: &str, allowed: &[String]) -> bool {
+    let need = needed(kind);
+    allowed.iter().any(|x| x == need) || (kind == "unblock_ip" && allowed.iter().any(|x| x == crate::httpblock::KIND))
+}
+
 pub fn execute(a: &pb::Action, allowed: &[String], data_dir: &str, central_host: &str, state: &State) -> (bool, String) {
     let need = needed(&a.kind);
-    if !allowed.iter().any(|x| x == need) {
+    if !permitted(&a.kind, allowed) {
         return (false, format!("Action “{need}” is not enabled on this server (sudo tyrosecd actions enable)"));
     }
     if intervenes(&a.kind) && tyrosd_core::safemode::active() {
@@ -431,7 +441,15 @@ pub fn execute(a: &pb::Action, allowed: &[String], data_dir: &str, central_host:
         "restore" => restore(a, state),
         "quarantine" => quarantine(&a.path, data_dir),
         "block_ip" => block_ip(&a.ip, a.duration_s, data_dir, central_host),
-        "unblock_ip" => unblock_ip(&a.ip, data_dir),
+        "unblock_ip" => {
+            if allowed.iter().any(|x| x == "block_ip") {
+                unblock_ip(&a.ip, data_dir)
+            } else {
+                Ok(format!("{} unblocked", a.ip.trim()))
+            }
+            .inspect(|_| crate::httpblock::unblock(&a.ip, data_dir))
+        }
+        "block_http" => crate::httpblock::block(a, data_dir, central_host),
         "decoy_place" => crate::decoy::place(a, data_dir, &crate::decoy::webroots()),
         "decoy_remove" => crate::decoy::remove(a, data_dir),
         "harden_apply" => crate::harden::apply(a, data_dir, &crate::decoy::webroots()),
@@ -452,9 +470,20 @@ pub fn execute(a: &pb::Action, allowed: &[String], data_dir: &str, central_host:
 /// Execute an action at most once (security review: repetition of the same ID by the central server, lost
 /// response, restart). The ID is durably recorded as running **before** execution.
 /// → `None`: already running (report nothing, the result follows), otherwise (ok, message) to report.
+/// What a finished measure reaches (chain/1, field `affects` of the action result): `new` = only later attempts, `existing` = what already
+/// runs or lies there, `both`. `block_ip` drops every inbound packet of the address (nftables hook input, priority -5, no
+/// connection-tracking exception), so a connection that is open stalls as well; it is not closed with a reset. Empty = not stated.
+pub fn affects_of(kind: &str) -> &'static str {
+    match kind {
+        "block_ip" | "isolate" => "both",
+        "quarantine" | "restore" | "proc_kill" | "proc_hold" => "existing",
+        "exec_guard" | "decoy_place" => "new",
+        _ => "",
+    }
+}
+
 pub fn execute_once(a: &pb::Action, allowed: &[String], data_dir: &str, central_host: &str, state: &State) -> Option<(bool, String)> {
-    let need = needed(&a.kind);
-    if !allowed.iter().any(|x| x == need) {
+    if !permitted(&a.kind, allowed) {
         // do not record: after local enabling, the central server may send the same action again
         return Some(execute(a, allowed, data_dir, central_host, state));
     }
@@ -722,6 +751,22 @@ fn blockable(ip: &IpAddr, central_host: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn blockable_pub(ip: &IpAddr, central_host: &str) -> Result<(), String> {
+    blockable(ip, central_host)
+}
+pub(crate) fn run_pub(cmd: &str, args: &[&str]) -> Result<(), String> {
+    run(cmd, args)
+}
+pub(crate) fn have_pub(cmd: &str) -> bool {
+    have(cmd)
+}
+pub(crate) fn now_s_pub() -> i64 {
+    now_s()
+}
+pub(crate) fn write_private_pub(target: &Path, data: &[u8]) {
+    write_private(target, data)
+}
+
 fn have(cmd: &str) -> bool {
     ["/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/"].iter().any(|d| Path::new(&format!("{d}{cmd}")).exists())
 }
@@ -741,10 +786,57 @@ fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
 fn nft_ready() -> Result<(), String> {
     run("nft", &[NFT_SETUP])?;
     let o = Command::new("nft").args(["list", "chain", "inet", "tyrosec", "input"]).output().map_err(|e| e.to_string())?;
-    if !String::from_utf8_lossy(&o.stdout).contains("@block4") {
-        run("nft", &["add rule inet tyrosec input ip saddr @block4 drop; add rule inet tyrosec input ip6 saddr @block6 drop"])?;
+    let list = String::from_utf8_lossy(&o.stdout);
+    if !list.contains("@block4") {
+        run("nft", &[&input_rules(false)])?;
+    } else if tyrosd_metrics::netcnt::enabled() && !list.contains("counter") {
+        // 0.9.21: rules of an older agent have no counter. One atomic nft call (a single transaction): the own chain is emptied and
+        // filled again with the counting rules, so there is no moment without drop rule; the sets, and with them every block, stay.
+        // Only the agent's own chain is touched. A failure leaves the old rules as they were (fail-open, counters stay "not collected").
+        let _ = run("nft", &[&input_rules(true)]);
     }
     Ok(())
+}
+
+/// The drop rules of the own chain `input` (0.9.21: with `counter` unless the counters are switched off); `flush` = replace the
+/// existing rules in the same transaction (migration of rules written by an older agent)
+fn input_rules(flush: bool) -> String {
+    let c = if tyrosd_metrics::netcnt::enabled() { "counter " } else { "" };
+    let f = if flush { "flush chain inet tyrosec input; " } else { "" };
+    format!("{f}add rule inet tyrosec input ip saddr @block4 {c}drop; add rule inet tyrosec input ip6 saddr @block6 {c}drop")
+}
+
+#[cfg(test)]
+mod counter_rule_tests {
+    use super::*;
+
+    #[test]
+    fn input_rules_count_and_migrate_atomically() {
+        let r = input_rules(false);
+        assert_eq!(r, "add rule inet tyrosec input ip saddr @block4 counter drop; add rule inet tyrosec input ip6 saddr @block6 counter drop");
+        let m = input_rules(true);
+        assert!(m.starts_with("flush chain inet tyrosec input; add rule"), "{m}");
+        // only the own chain is flushed, never a ruleset or another table
+        assert_eq!(m.matches("flush").count(), 1);
+        assert!(!m.contains("ruleset") && !m.contains("delete") && !m.contains("table inet"), "{m}");
+    }
+
+    /// Lab hook (only inside a network namespace prepared by `ci/lab/a21/netcounters.sh`; without `TYROSD_NFT_LAB` it does nothing):
+    /// `migrate` = what `block_ip` does before a block (`nft_ready`), `read` = one sample of the packet counters
+    #[test]
+    fn lab_net_counters() {
+        match std::env::var("TYROSD_NFT_LAB").as_deref() {
+            Ok("migrate") => println!("LAB migrate {:?}", nft_ready()),
+            Ok("read") => {
+                // the foreign reading runs in its own thread: the first sample starts it, the second one shows its result
+                let mut r = tyrosd_metrics::netcnt::Reader::default();
+                let _ = r.sample();
+                tyrosd_metrics::netcnt::wait_foreign(std::time::Duration::from_secs(15));
+                println!("LAB read {:?}", r.sample());
+            }
+            _ => {}
+        }
+    }
 }
 
 const NFT_SETUP: &str = "add table inet tyrosec; \
@@ -1157,6 +1249,7 @@ pub fn on_safe_mode(data_dir: &str, on: bool) {
     } else {
         maintain_blocks(data_dir, true);
     }
+    crate::httpblock::on_safe_mode(data_dir, on);
     for h in SAFE_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         h(data_dir, on);
     }
@@ -1168,7 +1261,7 @@ pub static SAFE_HOOKS: Mutex<Vec<SafeHook>> = Mutex::new(Vec::new());
 
 /// Kinds that intervene (refused while safe mode is on); lifting/undoing is always allowed
 fn intervenes(kind: &str) -> bool {
-    matches!(kind, "block_ip" | "quarantine" | "restore" | "harden_apply" | "isolate" | "proc_hold" | "proc_kill" | "decoy_place")
+    matches!(kind, "block_ip" | "block_http" | "quarantine" | "restore" | "harden_apply" | "isolate" | "proc_hold" | "proc_kill" | "decoy_place")
 }
 
 /// `actions disable block_ip`: lift every block now (test report F14 – they used to stay until expiry)
@@ -1235,6 +1328,15 @@ pub fn maintain_blocks(data_dir: &str, reapply: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn affects_is_stated_only_where_it_is_known() {
+        assert_eq!(affects_of("block_ip"), "both");
+        assert_eq!(affects_of("quarantine"), "existing");
+        assert_eq!(affects_of("exec_guard"), "new");
+        assert_eq!(affects_of("unblock_ip"), "");
+        assert_eq!(affects_of("something_else"), "");
+    }
+
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
@@ -1599,6 +1701,7 @@ mod tests {
                 status: 200,
                 size: 1000,
                 ua: format!("Mozilla/5.0 browser {}", i % 15),
+                ts_ms: 0,
             };
             tyrosd_source_weblog::share::note(&r, false);
         }

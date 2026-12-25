@@ -1,0 +1,7 @@
+Origin: Ubuntu
+Label: Ubuntu
+Suite: noble-backports
+Version: 24.04
+Codename: noble
+NotAutomatic: yes
+ButAutomaticUpgrades: yes

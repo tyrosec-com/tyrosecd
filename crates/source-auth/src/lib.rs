@@ -167,6 +167,14 @@ pub fn journal_message(v: &serde_json::Value) -> Option<&str> {
 const OTP_MODULES: &[&str] = &["pam_google_authenticator", "pam_oath", "pam_duo", "pam_yubico", "pam_u2f", "pam_totp", "pam_privacyidea", "pam_linotp",
     "pam_radius_auth", "pam_2fa", "pam_mfa", "pam_okta", "pam_securid", "pam_otp", "pam_motp", "pam_authy"];
 
+/// A single `auth` line counts as second factor only if it is binding: control `required`/`requisite` (not `optional`,
+/// `sufficient`, `[..]`), an OTP module, and no `nullok` (users without a secret would log in with the password only)
+fn otp_line(ctl: &str, module: &str, args: &[&str]) -> bool {
+    matches!(ctl, "required" | "requisite")
+        && OTP_MODULES.iter().any(|m| module.contains(m))
+        && !args.iter().any(|a| a.to_ascii_lowercase().starts_with("nullok"))
+}
+
 /// B6 (0.9.15): does sshd's PAM stack (`<root>/etc/pam.d/sshd` with its `@include`/`include`/`substack` files) use a
 /// one-time-code or second-factor module in an `auth` line? Without one, `keyboard-interactive/pam` only asks for the
 /// account password.
@@ -177,13 +185,13 @@ pub fn pam_otp_in(root: &str) -> bool {
         }
         seen.push(name.to_string());
         let path = if name.starts_with('/') { format!("{}{name}", root.trim_end_matches('/')) } else { format!("{}/etc/pam.d/{name}", root.trim_end_matches('/')) };
-        let Ok(text) = std::fs::read_to_string(path) else { return false };
+        let Some(text) = tyrosd_core::fsutil::safe_read_string(path, tyrosd_core::fsutil::CONFIG_MAX) else { return false };
         text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).any(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
             match w.as_slice() {
                 ["@include", f, ..] => walk(root, f, depth + 1, seen),
                 [kind, ctl, f, ..] if kind.trim_start_matches('-') == "auth" && (*ctl == "include" || *ctl == "substack") => walk(root, f, depth + 1, seen),
-                [kind, ..] if kind.trim_start_matches('-') == "auth" => OTP_MODULES.iter().any(|m| l.contains(m)),
+                [kind, ctl, module, args @ ..] if kind.trim_start_matches('-') == "auth" => otp_line(ctl, module, args),
                 _ => false,
             }
         })
@@ -228,6 +236,7 @@ pub fn parse_line(msg: &str) -> Option<LoginEvent> {
             count: 1,
             invalid_user: false,
             first_ts_ns: now_ns(),
+            ..Default::default()
         });
     }
     if let Some(c) = re_fail().captures(msg) {
@@ -341,6 +350,7 @@ pub fn auth_log_line(check: &SshdCheck, line: &str) -> Option<LoginEvent> {
         return None;
     }
     e.service = SERVICE_UNVERIFIED.into();
+    e.session_pid = pid;
     Some(e)
 }
 
@@ -353,7 +363,11 @@ pub fn run(stop: Arc<AtomicBool>, emit: impl Fn(LoginEvent) + Send + 'static) {
     if has_journal {
         let tx = tx.clone();
         // field filter on fields set by the journal itself: same fields = OR, different = AND
-        journal_follow(&["_COMM=sshd", "_COMM=sshd-session", "_UID=0"], move |v| match journal_message(v).and_then(parse_line) {
+        journal_follow(&["_COMM=sshd", "_COMM=sshd-session", "_UID=0"], move |v| match journal_message(v).and_then(parse_line).map(|mut e| {
+            // chain/1 (L5): the sshd session process (`_PID` is set by the journal itself) - joins the login to the shell it starts
+            e.session_pid = v.get("_PID").and_then(|p| p.as_str()).and_then(|p| p.parse().ok()).unwrap_or(0);
+            e
+        }) {
             Some(e) => tx.send(e).is_ok(),
             None => true,
         });
@@ -657,12 +671,33 @@ mod tests {
         std::fs::write(pam.join("common-auth"), "# auth required pam_google_authenticator.so\nauth required pam_unix.so\n").unwrap();
         std::fs::write(pam.join("common-session"), "session optional pam_google_authenticator.so\n").unwrap();
         assert!(!pam_otp_in(&r));
-        std::fs::write(pam.join("sshd"), "@include common-auth\nauth required pam_google_authenticator.so nullok\n").unwrap();
+        std::fs::write(pam.join("sshd"), "@include common-auth\nauth required pam_google_authenticator.so\n").unwrap();
         assert!(pam_otp_in(&r));
-        // RHEL style: auth substack password-auth with Duo
+        // only a binding factor counts: nullok / optional / sufficient / bracket control / comment do not
+        for (line, want) in [
+            ("auth required pam_google_authenticator.so nullok", false),
+            ("auth required pam_google_authenticator.so nullok_secure", false),
+            ("auth optional pam_google_authenticator.so", false),
+            ("auth sufficient pam_google_authenticator.so", false),
+            ("auth sufficient pam_google_authenticator.so nullok", false),
+            ("auth optional pam_duo.so", false),
+            ("-auth sufficient pam_duo.so", false),
+            ("auth [success=ok default=die] pam_google_authenticator.so", false),
+            ("# auth required pam_google_authenticator.so", false),
+            ("auth required pam_google_authenticator.so", true),
+            ("auth required pam_google_authenticator.so secret=/home/${USER}/.ga echo_verification_code", true),
+            ("auth requisite pam_oath.so usersfile=/etc/users.oath window=20", true),
+            ("-auth required pam_duo.so", true),
+        ] {
+            std::fs::write(pam.join("sshd"), format!("{line}\n")).unwrap();
+            assert_eq!(pam_otp_in(&r), want, "{line}");
+        }
+        // RHEL style: auth substack password-auth with a required factor
         std::fs::write(pam.join("sshd"), "auth substack password-auth\naccount required pam_nologin.so\n").unwrap();
-        std::fs::write(pam.join("password-auth"), "auth required pam_env.so\n-auth sufficient pam_duo.so\n").unwrap();
+        std::fs::write(pam.join("password-auth"), "auth required pam_env.so\n-auth required pam_duo.so\n").unwrap();
         assert!(pam_otp_in(&r));
+        std::fs::write(pam.join("password-auth"), "auth required pam_env.so\n-auth sufficient pam_duo.so\n").unwrap();
+        assert!(!pam_otp_in(&r));
         // include loops and paths outside /etc/pam.d are ignored
         std::fs::write(pam.join("sshd"), "@include sshd\n@include ../../x\n").unwrap();
         assert!(!pam_otp_in(&r));
@@ -782,6 +817,8 @@ mod tests {
         // PID already gone → accepted, but unconfirmed
         let e = auth_log_line(&c, &line(999)).unwrap();
         assert_eq!((e.service.as_str(), e.ip.as_str()), (SERVICE_UNVERIFIED, "198.51.100.7"));
+        // chain/1 (L5): the sshd session process of the log line is carried along
+        assert_eq!(e.session_pid, 999);
         // not a login line → not checked at all
         assert!(auth_log_line(&c, "Nov 16 10:00:00 web1 sshd[999]: Connection closed by 1.2.3.4 port 22").is_none());
         std::fs::remove_dir_all(&base).ok();
@@ -805,6 +842,29 @@ mod tests {
         a.push(fail(SERVICE_UNVERIFIED));
         assert_eq!(a.push(parse_line("Accepted password for root from 198.51.100.7 port 2 ssh2").unwrap()).len(), 3);
         assert!(a.flush(true).is_empty());
+    }
+
+    #[test]
+    fn b3_24_failed_attempts_are_three_events_with_24_counted() {
+        // 0.9.21 (B3): the agent aggregates ("count" per event); the sum is what counts (10 + 10 + 4), also from lines of the journal and
+        // with the lines sshd writes around a failed attempt (they are no attempts)
+        let mut a = Aggregator::new(Duration::from_secs(300));
+        let mut events = Vec::new();
+        for i in 0..24 {
+            for l in [
+                format!("Failed password for alice from 198.51.100.30 port {} ssh2", 40000 + i),
+                format!("Connection closed by authenticating user alice 198.51.100.30 port {} [preauth]", 40000 + i),
+                "PAM 1 more authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.30  user=alice".to_string(),
+            ] {
+                if let Some(e) = parse_line(&l) {
+                    events.extend(a.push(e));
+                }
+            }
+        }
+        events.extend(a.flush(true));
+        assert_eq!(events.iter().map(|e| e.count).collect::<Vec<_>>(), vec![10, 10, 4]);
+        assert_eq!(events.iter().map(|e| e.count).sum::<u32>(), 24);
+        assert!(events.iter().all(|e| !e.success && e.ip == "198.51.100.30" && e.user == "alice"));
     }
 
     #[test]

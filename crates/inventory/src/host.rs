@@ -20,6 +20,33 @@ pub struct Ssh {
     /// The control center uses it to check CVE preconditions (e.g. OpenSSH issues that need PAM off).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub use_pam: Option<bool>,
+    /// `AuthenticationMethods` as configured (first value, lower-case, at most 256 characters); None: not set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication_methods: Option<String>,
+    /// A login with a plain password (without a key or a second factor) is possible, see [`password_possible`].
+    /// Older agents do not send this field: the control center then falls back to the two flags above.
+    pub password_possible: bool,
+}
+
+/// Can someone log in with a password alone? Conservative: only clear evidence lowers the answer.
+/// - password login is configured when `PasswordAuthentication` is on, or `KbdInteractiveAuthentication` is on together
+///   with PAM (`UsePAM` unset counts as on - Debian/Ubuntu ship `UsePAM yes`; only an explicit `no` removes it) and PAM
+///   asks for no one-time code or second factor (`otp`);
+/// - `AuthenticationMethods` takes it back when EVERY alternative (separated by blanks, steps separated by commas)
+///   demands `publickey`, e.g. `publickey,password` or `publickey,keyboard-interactive:pam`; `publickey password`
+///   (two alternatives) stays possible.
+pub fn password_possible(password: bool, kbd: bool, use_pam: Option<bool>, methods: Option<&str>, otp: bool) -> bool {
+    let configured = password || (kbd && use_pam != Some(false) && !otp);
+    if !configured {
+        return false;
+    }
+    let Some(m) = methods else { return true };
+    let alts: Vec<&str> = m.split_whitespace().collect();
+    if alts.is_empty() {
+        return true;
+    }
+    let all_key = alts.iter().all(|alt| alt.split(',').any(|step| step.split(':').next() == Some("publickey")));
+    !all_key
 }
 
 /// Read the sshd configuration: first value wins (like sshd), `Include` is expanded in place,
@@ -30,7 +57,8 @@ pub fn ssh(root: &str) -> Ssh {
         return Ssh::default();
     }
     let mut vals: Vec<(String, String)> = Vec::new();
-    read_conf(root, &main, &mut vals, 0);
+    let mut match_password = false;
+    read_conf(root, &main, &mut vals, 0, &mut match_password);
     let get = |k: &str| vals.iter().find(|(key, _)| key == k).map(|(_, v)| v.to_lowercase());
     let yes = |k: &str, default: bool| get(k).map(|v| v == "yes").unwrap_or(default);
     let mut ports: Vec<u16> = vals.iter().filter(|(k, _)| k == "port").filter_map(|(_, v)| v.parse().ok()).collect();
@@ -40,26 +68,37 @@ pub fn ssh(root: &str) -> Ssh {
     ports.dedup();
     // ChallengeResponseAuthentication is the old name of KbdInteractiveAuthentication
     let kbd = get("kbdinteractiveauthentication").or_else(|| get("challengeresponseauthentication"));
+    let methods_full = get("authenticationmethods");
+    let password_authentication = yes("passwordauthentication", true);
+    let kbd_interactive_authentication = kbd.map(|v| v == "yes").unwrap_or(true);
+    let use_pam = get("usepam").and_then(|v| match v.as_str() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    });
+    // second factor in sshd's PAM stack (only read when it could matter)
+    let otp = kbd_interactive_authentication && !password_authentication && tyrosd_source_auth::pam_otp_in(root);
     Ssh {
         present: true,
         permit_root_login: get("permitrootlogin").unwrap_or_else(|| "prohibit-password".into()),
-        password_authentication: yes("passwordauthentication", true),
-        kbd_interactive_authentication: kbd.map(|v| v == "yes").unwrap_or(true),
+        password_authentication,
+        kbd_interactive_authentication,
         permit_empty_passwords: yes("permitemptypasswords", false),
         ports,
-        use_pam: get("usepam").and_then(|v| match v.as_str() {
-            "yes" => Some(true),
-            "no" => Some(false),
-            _ => None,
-        }),
+        use_pam,
+        // a Match block with PasswordAuthentication yes: for those users a password works (conservative: possible)
+        password_possible: match_password || password_possible(password_authentication, kbd_interactive_authentication, use_pam, methods_full.as_deref(), otp),
+        authentication_methods: methods_full.map(|v| v.chars().take(256).collect()),
     }
 }
 
-fn read_conf(root: &str, path: &str, out: &mut Vec<(String, String)>, depth: u8) {
+/// `match_password`: a `Match` block (rest of this file) allows `PasswordAuthentication yes` - for some users a password works
+fn read_conf(root: &str, path: &str, out: &mut Vec<(String, String)>, depth: u8, match_password: &mut bool) {
     if depth > 4 {
         return;
     }
     let Some(s) = tyrosd_core::fsutil::safe_read_string(path, tyrosd_core::fsutil::CONFIG_MAX) else { return };
+    let mut in_match = false;
     for line in s.lines() {
         let l = line.trim();
         if l.is_empty() || l.starts_with('#') {
@@ -69,7 +108,14 @@ fn read_conf(root: &str, path: &str, out: &mut Vec<(String, String)>, depth: u8)
         let key = it.next().unwrap_or("").to_lowercase();
         let val = it.next().unwrap_or("").trim().trim_start_matches('=').trim().trim_matches('"').to_string();
         if key == "match" {
-            return; // from here on only conditional values
+            in_match = true; // from here on only conditional values: not global, but remembered for password_possible
+            continue;
+        }
+        if in_match {
+            if key == "passwordauthentication" && val.eq_ignore_ascii_case("yes") {
+                *match_password = true;
+            }
+            continue;
         }
         if key == "include" {
             for pat in val.split_whitespace() {
@@ -77,7 +123,7 @@ fn read_conf(root: &str, path: &str, out: &mut Vec<(String, String)>, depth: u8)
                 let mut files = expand(&full);
                 files.sort();
                 for f in files {
-                    read_conf(root, &f, out, depth + 1);
+                    read_conf(root, &f, out, depth + 1, match_password);
                 }
             }
             continue;
@@ -508,6 +554,91 @@ blacklist pcspkr"), (false, false));
         assert!(!s.kbd_interactive_authentication);
         assert_eq!(s.ports, vec![2222]);
         assert_eq!(s.use_pam, None, "UsePAM not set: unknown");
+    }
+
+    fn pw_of(conf: &str, pam: Option<&str>) -> Ssh {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().to_str().unwrap();
+        std::fs::create_dir_all(format!("{r}/etc/ssh/sshd_config.d")).unwrap();
+        std::fs::write(format!("{r}/etc/ssh/sshd_config"), conf).unwrap();
+        if let Some(p) = pam {
+            std::fs::create_dir_all(format!("{r}/etc/pam.d")).unwrap();
+            std::fs::write(format!("{r}/etc/pam.d/sshd"), p).unwrap();
+        }
+        ssh(r)
+    }
+
+    #[test]
+    fn password_possible_corpora() {
+        let kbd_yes = "PasswordAuthentication no\nKbdInteractiveAuthentication yes\nUsePAM yes\n";
+        // Ubuntu default
+        assert!(pw_of("Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\nUsePAM yes\n", None).password_possible);
+        assert!(pw_of("# nothing\n", None).password_possible, "defaults: password possible");
+        // everything off (also with the old name of the kbd switch)
+        assert!(!pw_of("PasswordAuthentication no\nKbdInteractiveAuthentication no\n", None).password_possible);
+        assert!(!pw_of("PasswordAuthentication no\nChallengeResponseAuthentication no\n", None).password_possible);
+        // kbd + PAM without AuthenticationMethods
+        assert!(pw_of(kbd_yes, None).password_possible);
+        // UsePAM unset: unknown, conservative
+        assert!(pw_of("PasswordAuthentication no\nKbdInteractiveAuthentication yes\n", None).password_possible);
+        // UsePAM no: kbd gives no password
+        assert!(!pw_of("PasswordAuthentication no\nKbdInteractiveAuthentication yes\nUsePAM no\n", None).password_possible);
+        // key AND PAM step
+        let s = pw_of(&format!("{kbd_yes}AuthenticationMethods publickey,keyboard-interactive:pam\n"), None);
+        assert!(!s.password_possible);
+        assert_eq!(s.authentication_methods.as_deref(), Some("publickey,keyboard-interactive:pam"));
+        assert!(s.kbd_interactive_authentication, "raw flags stay as before");
+        let s = pw_of(&format!("{kbd_yes}AuthenticationMethods PublicKey,Keyboard-Interactive\n"), None);
+        assert!(!s.password_possible);
+        assert_eq!(s.authentication_methods.as_deref(), Some("publickey,keyboard-interactive"), "lower-case");
+        assert!(!pw_of("PasswordAuthentication yes\nAuthenticationMethods publickey,password\n", None).password_possible);
+        assert!(!pw_of("PasswordAuthentication yes\nAuthenticationMethods publickey\n", None).password_possible);
+        // two alternatives: key OR password
+        assert!(pw_of("PasswordAuthentication yes\nAuthenticationMethods publickey password\n", None).password_possible);
+        // all alternatives need the key
+        assert!(!pw_of("PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nAuthenticationMethods publickey,password publickey,keyboard-interactive\n", None).password_possible);
+        // one alternative without a key
+        assert!(pw_of("PasswordAuthentication yes\nAuthenticationMethods publickey,password keyboard-interactive\n", None).password_possible);
+        assert!(pw_of("PasswordAuthentication yes\nAuthenticationMethods any\n", None).password_possible);
+        // '=' notation and quotes
+        let s = pw_of("PasswordAuthentication=yes\nAuthenticationMethods = \"publickey,password\"\n", None);
+        assert!(s.password_authentication && !s.password_possible);
+        assert_eq!(s.authentication_methods.as_deref(), Some("publickey,password"));
+        // comments
+        let s = pw_of("PasswordAuthentication yes\n#AuthenticationMethods publickey\n", None);
+        assert!(s.password_possible && s.authentication_methods.is_none());
+        // Match blocks do not count
+        assert!(pw_of("PasswordAuthentication yes\nMatch User x\n  AuthenticationMethods publickey\n", None).password_possible);
+        // ... but a Match block that allows passwords makes a password possible (the global fields stay as configured)
+        let s = pw_of("PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch User x\n  PasswordAuthentication yes\n", None);
+        assert!(s.password_possible && !s.password_authentication);
+        assert!(!pw_of("PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch User x\n  PasswordAuthentication no\n  X11Forwarding yes\n", None).password_possible);
+        assert!(!pw_of("PasswordAuthentication no\nKbdInteractiveAuthentication no\n", None).password_possible);
+    }
+
+    #[test]
+    fn password_possible_include_and_otp() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().to_str().unwrap();
+        std::fs::create_dir_all(format!("{r}/etc/ssh/sshd_config.d")).unwrap();
+        std::fs::write(format!("{r}/etc/ssh/sshd_config.d/10-keys.conf"), "AuthenticationMethods publickey,password\n").unwrap();
+        std::fs::write(format!("{r}/etc/ssh/sshd_config"), "Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\nAuthenticationMethods any\n").unwrap();
+        let s = ssh(r);
+        assert!(!s.password_possible, "first value (from the Include) wins");
+        assert_eq!(s.authentication_methods.as_deref(), Some("publickey,password"));
+        // PAM one-time code: kbd is more than a password
+        let kbd = "PasswordAuthentication no\nKbdInteractiveAuthentication yes\nUsePAM yes\n";
+        assert!(!pw_of(kbd, Some("auth required pam_google_authenticator.so\n@include common-auth\n")).password_possible);
+        assert!(pw_of(kbd, Some("@include common-auth\n")).password_possible);
+        // PasswordAuthentication yes stays a password even with a PAM second factor
+        assert!(pw_of("PasswordAuthentication yes\nUsePAM yes\n", Some("auth required pam_oath.so\n")).password_possible);
+    }
+
+    #[test]
+    fn long_authentication_methods_are_cut() {
+        let long = "publickey ".repeat(100);
+        let s = pw_of(&format!("PasswordAuthentication yes\nAuthenticationMethods {long}\n"), None);
+        assert!(s.authentication_methods.unwrap().chars().count() <= 256);
     }
 
     #[test]

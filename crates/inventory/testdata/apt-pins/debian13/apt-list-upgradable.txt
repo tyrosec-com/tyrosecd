@@ -1,0 +1,2 @@
+login.defs/stable-security 1:4.17.5-0+deb13u1 all [upgradable from: 1:4.17.4-2]
+passwd/stable-security 1:4.17.5-0+deb13u1 amd64 [upgradable from: 1:4.17.4-2]

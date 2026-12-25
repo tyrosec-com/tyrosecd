@@ -1,0 +1,6 @@
+Origin: Debian
+Label: Debian
+Suite: stable-updates
+Version: 13-updates
+Codename: trixie-updates
+No-Support-for-Architecture-all: Packages

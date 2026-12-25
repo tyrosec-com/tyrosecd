@@ -26,6 +26,8 @@ const MAX_UNPLACED: usize = DELETE_MIN * UNPLACED_WEIGHT + 100;
 /// Signal 5 (backups deleted, 0.9.15): deleted backup files of one program within the window. Backups are usually few,
 /// large archives; rotation deletes one set per run (WordPress backup plugins: up to ~5 files) – 10 is above that.
 pub const BACKUP_DELETE_MIN: usize = 10;
+/// A dated backup set older than this many days may be removed by a rotation without a report (0.9.19)
+pub const ROTATION_MIN_AGE_DAYS: i64 = 7;
 /// bits per byte: encrypted/compressed data is close to 8, text and code stay well below 6
 pub const ENTROPY_MIN: f64 = 7.5;
 const MAX_PROCS: usize = 256;
@@ -65,6 +67,11 @@ pub struct Finding {
     pub count: usize,
     pub detail: String,
     pub examples: Vec<String>,
+    /// 0.9.19: every deleted backup path (not only the examples) lies in a container file system (`backup_delete` only)
+    pub all_container: bool,
+    /// 0.9.21 (`mass_delete` only): (all counted deletions of the process, of them in installer work folders). The centre downgrades
+    /// the report only when (almost) ALL deletions were in installer folders - the 5 examples alone are chosen by whoever deletes.
+    pub deleted: Option<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -80,10 +87,30 @@ struct ProcState {
     deletes: VecDeque<(u64, String)>,
     /// (time, path) of deleted files whose folder is unknown (`/name`, see `unplaced`), counted by `UNPLACED_WEIGHT`
     unplaced: VecDeque<(u64, String)>,
-    reported: bool,
+    /// 0.9.21 (review H1): one report state PER SIGNAL - a (downgraded) report of one signal must never keep the later, real signals
+    /// of the same process (rename, note, entropy) from being reported
+    rep_rename: bool,
+    rep_note: bool,
+    rep_overwrite: bool,
+    rep_delete: bool,
+    /// 0.9.21 (review H2), whole life of the process: counted deletions / of them in installer work folders; the report of `mass_delete`
+    /// carries them. `del_clean`: the report was made with (almost) only installer deletions - if other deletions follow, it is reported again once
+    del_total: u32,
+    del_inst: u32,
+    del_clean: bool,
+    del_followup: bool,
     /// (time, path) of deleted backup files (signal 5, reported on its own)
     backups: VecDeque<(u64, String)>,
     backups_reported: bool,
+    /// over the whole life of the process (not tied to the 60 s window): distinct dates found in deleted backup paths (at most 64),
+    /// number of deleted backup files, one without a date seen, one outside a container file system seen
+    bk_days: Vec<i64>,
+    bk_total: u32,
+    bk_undated: bool,
+    bk_host: bool,
+    /// the report was made while all paths were in a container file system; a host path afterwards is reported once more
+    bk_reported_container: bool,
+    bk_followup: bool,
 }
 
 #[derive(Default)]
@@ -153,6 +180,26 @@ pub fn entropy(data: &[u8]) -> f64 {
     }).sum()
 }
 
+/// 0.9.21 (review H2): folder that the installer of a CMS extension creates and empties itself: Shopware (`custom/plugins/.<random>/`, hidden
+/// work folder), WordPress (`wp-content/upgrade/`, `upgrade-temp-backup/`), TYPO3 (`typo3temp/`). IDENTICAL to `installer_temp_path` of the
+/// ingest (`ingest/src/rules.rs`; both have the same test table).
+pub fn installer_temp_path(p: &str) -> bool {
+    let l = p.trim().to_ascii_lowercase();
+    if !l.starts_with('/') || l.contains("/../") || l.ends_with("/..") || l.contains('\0') {
+        return false;
+    }
+    if let Some(i) = l.find("/custom/plugins/.") {
+        let seg = l[i + "/custom/plugins/".len()..].split('/').next().unwrap_or("");
+        return seg.len() >= 2 && !seg.starts_with("..") && !seg.starts_with(".git") && !seg.starts_with(".ssh");
+    }
+    l.contains("/wp-content/upgrade/") || l.contains("/wp-content/upgrade-temp-backup/") || l.contains("/typo3temp/")
+}
+
+/// At least 95 % of the counted deletions are in installer folders (and there are some)
+pub fn installer_share_ok(total: u32, inst: u32) -> bool {
+    total > 0 && u64::from(inst) * 100 >= u64::from(total) * 95
+}
+
 /// Folders whose content is regenerated and emptied in bulk on purpose
 pub fn disposable(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
@@ -216,6 +263,101 @@ fn regenerated(l: &str, backup_from: usize) -> bool {
 /// `backup-2026`, `db_backups` …), or the file name says backup (`site-backup-1.tar.gz`, Proxmox `*.vma*`); editor copies (`x.conf.bak`) do not.
 /// `l` may be any case. Session/cache folders inside never count.
 pub fn backup_path(path: &str) -> bool {
+    // build output and dependency folders (`.next`, `node_modules`, ...) are no backup folders (0.9.18 rule in `regenerated`: a
+    // build folder BELOW a real backup folder stays a backup); 0.9.19 had the same idea as a whole-path rule, merged into this
+    backup_path_any(path)
+}
+
+/// 0.9.19: path inside the file system of a container that the agent sees from outside (systemd-nspawn
+/// `/var/lib/machines/<n>/`, LXC rootfs, Docker/Podman layers). Deletions there are real, but the timer or cron job inside
+/// the container is not visible to the host agent - the report says so and is rated lower.
+pub fn container_fs(path: &str) -> bool {
+    const P: &[&str] = &[
+        "/var/lib/machines/",
+        "/var/lib/lxc/",
+        "/var/lib/lxd/storage-pools/",
+        "/var/lib/lxd/containers/",
+        "/var/lib/incus/containers/",
+        "/var/lib/docker/overlay2/",
+        "/var/lib/containers/storage/overlay/",
+        "/var/lib/docker/containers/",
+    ];
+    P.iter().any(|p| path.starts_with(p))
+}
+
+/// Days since 1970-01-01 of a calendar date (proleptic Gregorian)
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Latest calendar date (`2026-12-02`, `2026_12_02`, `20261202`, year 2000-2099) found in a path, as days since 1970.
+/// A date that does not exist or lies in the future does not count (so a name cannot fake an old date).
+pub fn dated_days(path: &str, today: i64) -> Option<i64> {
+    let b = path.as_bytes();
+    let dig = |i: usize, n: usize| -> Option<i64> {
+        let s = b.get(i..i + n)?;
+        s.iter().all(u8::is_ascii_digit).then(|| s.iter().fold(0i64, |a, c| a * 10 + (c - b'0') as i64))
+    };
+    let sep = |i: usize| matches!(b.get(i), Some(b'-') | Some(b'_') | Some(b'.'));
+    let mut best: Option<i64> = None;
+    for i in 0..b.len().saturating_sub(7) {
+        if i > 0 && b[i - 1].is_ascii_digit() {
+            continue; // middle of a longer number
+        }
+        let Some(y) = dig(i, 4).filter(|y| (2000..2100).contains(y)) else { continue };
+        let (m, d, end) = if sep(i + 4) {
+            match (dig(i + 5, 2), sep(i + 7), dig(i + 8, 2)) {
+                (Some(m), true, Some(d)) => (m, d, i + 10),
+                _ => continue,
+            }
+        } else {
+            match (dig(i + 4, 2), dig(i + 6, 2)) {
+                (Some(m), Some(d)) => (m, d, i + 8),
+                _ => continue,
+            }
+        };
+        // `20261202093000` (date + time) is fine, a long digit run is no date
+        if b[end.min(b.len())..].iter().take_while(|c| c.is_ascii_digit()).count() > 6 {
+            continue;
+        }
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+            continue;
+        }
+        let days = days_from_civil(y, m, d);
+        if days > today + 1 {
+            continue;
+        }
+        best = Some(best.map_or(days, |x| x.max(days)));
+    }
+    best
+}
+
+/// Rotation, not deletion: every deleted backup path carries a date at least `min_age_days` old. A backup rotation removes
+/// the oldest set(s) - one or two dates, the files of one backup run; an attacker or wiper also removes the recent ones or
+/// many different old dates (12 daily archives `full-2026-11-NN.tar.gz` are a wipe, not a rotation), and a file without a
+/// date counts as recent.
+pub fn rotation_only(paths: &[&str], now_s: u64, min_age_days: i64) -> bool {
+    let today = (now_s / 86_400) as i64;
+    let mut dates: Vec<i64> = Vec::new();
+    for p in paths {
+        match dated_days(p, today) {
+            Some(d) if today - d >= min_age_days => {
+                if !dates.contains(&d) {
+                    dates.push(d);
+                }
+            }
+            _ => return false,
+        }
+    }
+    !dates.is_empty() && dates.len() <= 2
+}
+
+fn backup_path_any(path: &str) -> bool {
     const WORDS: &[&str] = &["backup", "backups", "bak", "snapshot", "snapshots", "dump", "dumps", "vzdump", "borg", "restic", "rsnapshot", "timeshift",
         "duplicity", "duplicati", "bacula", "bareos", "veeam", "updraft", "backwpup", "sicherung", "sicherungen"];
     let l = path.to_ascii_lowercase();
@@ -301,13 +443,15 @@ impl Detector {
             s.renames.push_back((now, e.clone(), new.to_string()));
         }
         let same: Vec<&(u64, String, String)> = s.renames.iter().filter(|r| r.1 == e).collect();
-        if same.len() >= RENAME_MIN && !s.reported {
-            s.reported = true;
+        if same.len() >= RENAME_MIN && !s.rep_rename {
+            s.rep_rename = true;
             return Some(Finding {
                 signal: "rename_extension",
                 count: same.len(),
                 detail: format!("{} files renamed to *.{e} within {WINDOW_S} s", same.len()),
                 examples: same.iter().rev().take(5).map(|r| r.2.clone()).collect(),
+                all_container: false,
+                deleted: None,
             });
         }
         None
@@ -327,9 +471,9 @@ impl Detector {
         let dirs: HashSet<&str> = v.iter().map(|(_, d)| d.as_str()).collect();
         let n = dirs.len();
         let examples: Vec<String> = v.iter().rev().take(5).map(|(_, d)| format!("{d}/{name}")).collect();
-        if n >= NOTE_DIRS_MIN && !s.reported {
-            s.reported = true;
-            return Some(Finding { signal: "ransom_note", count: n, detail: format!("note “{name}” created in {n} folders within {WINDOW_S} s"), examples });
+        if n >= NOTE_DIRS_MIN && !s.rep_note {
+            s.rep_note = true;
+            return Some(Finding { signal: "ransom_note", count: n, detail: format!("note “{name}” created in {n} folders within {WINDOW_S} s"), examples, all_container: false, deleted: None });
         }
         None
     }
@@ -343,13 +487,15 @@ impl Detector {
         if s.overwrites.len() < MAX_ITEMS {
             s.overwrites.push_back((now, path.to_string()));
         }
-        if s.overwrites.len() >= OVERWRITE_MIN && !s.reported {
-            s.reported = true;
+        if s.overwrites.len() >= OVERWRITE_MIN && !s.rep_overwrite {
+            s.rep_overwrite = true;
             return Some(Finding {
                 signal: "overwrite_random",
                 count: s.overwrites.len(),
                 detail: format!("{} text files overwritten with near-random content within {WINDOW_S} s", s.overwrites.len()),
                 examples: s.overwrites.iter().rev().take(5).map(|r| r.1.clone()).collect(),
+                all_container: false,
+                deleted: None,
             });
         }
         None
@@ -370,7 +516,12 @@ impl Detector {
         if unplaced && !known {
             return None;
         }
+        let inst = installer_temp_path(path);
         let s = self.state(key, now);
+        s.del_total = s.del_total.saturating_add(1);
+        if inst {
+            s.del_inst = s.del_inst.saturating_add(1);
+        }
         if unplaced {
             if s.unplaced.len() < MAX_UNPLACED {
                 s.unplaced.push_back((now, path.to_string()));
@@ -379,13 +530,31 @@ impl Detector {
             s.deletes.push_back((now, path.to_string()));
         }
         let weighted = s.deletes.len() + s.unplaced.len() / UNPLACED_WEIGHT;
-        if weighted >= DELETE_MIN && !s.reported {
-            s.reported = true;
+        let clean_now = installer_share_ok(s.del_total, s.del_inst);
+        // 0.9.21 (review H1/H2): the first report was (almost) only installer deletions - the centre may rate it low. If other
+        // deletions follow, the share drops below 95 %: one more report with the new figures (the centre keeps it critical)
+        let followup = s.rep_delete && s.del_clean && !s.del_followup && !clean_now;
+        if (weighted >= DELETE_MIN && !s.rep_delete) || followup {
+            if followup {
+                s.del_followup = true;
+            } else {
+                s.rep_delete = true;
+                s.del_clean = clean_now;
+            }
+            let all: Vec<&String> = s.deletes.iter().chain(s.unplaced.iter()).map(|r| &r.1).collect();
+            // examples spread evenly over the whole wave (oldest .. newest), not the 5 newest: those are chosen by whoever deletes
+            let examples: Vec<String> = if all.len() <= 5 {
+                all.iter().map(|p| (*p).clone()).collect()
+            } else {
+                (0..5).map(|i| all[i * (all.len() - 1) / 4].clone()).collect()
+            };
             return Some(Finding {
                 signal: "mass_delete",
-                count: weighted,
+                count: if followup { weighted.max(s.del_total as usize) } else { weighted },
                 detail: format!("{weighted} files deleted within {WINDOW_S} s"),
-                examples: s.deletes.iter().chain(s.unplaced.iter()).rev().take(5).map(|r| r.1.clone()).collect(),
+                examples,
+                all_container: false,
+                deleted: Some((s.del_total, s.del_inst)),
             });
         }
         None
@@ -396,17 +565,60 @@ impl Detector {
         if !backup_path(path) {
             return None;
         }
+        let today = (now / 86_400) as i64;
         let s = self.state(key, now);
         if s.backups.len() < MAX_ITEMS {
             s.backups.push_back((now, path.to_string()));
         }
-        if s.backups.len() >= BACKUP_DELETE_MIN && !s.backups_reported {
-            s.backups_reported = true;
+        // lifetime figures of the process (the window above forgets after WINDOW_S: a wiper that takes one day's set per minute
+        // must not look like a rotation in every single window)
+        s.bk_total = s.bk_total.saturating_add(1);
+        match dated_days(path, today) {
+            Some(d) => {
+                if !s.bk_days.contains(&d) && s.bk_days.len() < 64 {
+                    s.bk_days.push(d);
+                }
+            }
+            None => s.bk_undated = true,
+        }
+        let in_container = container_fs(path);
+        if !in_container {
+            s.bk_host = true;
+        }
+        // reported while only container paths were seen, and now a path outside: one more report, rated normally
+        if s.backups_reported && s.bk_reported_container && !s.bk_followup && !in_container {
+            s.bk_followup = true;
             return Some(Finding {
                 signal: "backup_delete",
-                count: s.backups.len(),
-                detail: format!("{} backup files deleted within {WINDOW_S} s", s.backups.len()),
+                count: s.bk_total as usize,
+                detail: format!("{} backup files deleted, now also outside a container file system", s.bk_total),
                 examples: s.backups.iter().rev().take(5).map(|r| r.1.clone()).collect(),
+                all_container: false,
+                deleted: None,
+            });
+        }
+        if s.backups_reported {
+            return None;
+        }
+        // the window is full, or the process has taken many dates / many files over its life
+        let slow = s.bk_total as usize >= BACKUP_DELETE_MIN && (s.bk_days.len() >= 3 || s.bk_total >= 50);
+        if s.backups.len() >= BACKUP_DELETE_MIN || slow {
+            // 0.9.19: a rotation only removes the files of one or two old dated sets (a container backup job: `2026-12-01_*` after
+            // 16 days); a recent or undated file, three or more dates, 50 or more files, or a cut list means this is no rotation
+            let paths: Vec<&str> = s.backups.iter().map(|r| r.1.as_str()).collect();
+            let rotation = s.backups.len() < MAX_ITEMS && !s.bk_undated && s.bk_days.len() <= 2 && s.bk_total < 50 && rotation_only(&paths, now, ROTATION_MIN_AGE_DAYS);
+            if rotation {
+                return None;
+            }
+            s.backups_reported = true;
+            s.bk_reported_container = !s.bk_host;
+            return Some(Finding {
+                signal: "backup_delete",
+                count: (s.bk_total as usize).max(s.backups.len()),
+                detail: format!("{} backup files deleted within {WINDOW_S} s", s.backups.len().max(1)),
+                examples: s.backups.iter().rev().take(5).map(|r| r.1.clone()).collect(),
+                all_container: !s.bk_host,
+                deleted: None,
             });
         }
         None
@@ -701,6 +913,128 @@ mod tests {
         assert_eq!(hit.unwrap().signal, "mass_delete");
     }
 
+    /// 0.9.19: Next.js build output / node_modules with a folder called `backups` is no backup; real backups stay
+    #[test]
+    fn build_output_is_no_backup_but_real_backups_are() {
+        for p in [
+            "/srv/app/.next/server/app/(app)/backups/page/a.json",
+            "/srv/app/.next/server/app/backups.html",
+            "/srv/app/node_modules/backup/lib/x.js",
+            "/srv/app/vendor/x/node_modules/backups/a.js",
+            "/srv/app/.nuxt/dist/backups/a.js",
+            "/srv/app/.svelte-kit/output/backups/a.js",
+        ] {
+            assert!(!backup_path(p), "{p}");
+        }
+        // real backups, also in folders that merely contain a similar name
+        for p in ["/var/backups/mysql/db.sql.gz", "/srv/backup/daily/site.tar.gz", "/srv/next/backups/site.tar.gz", "/home/a/next.js/backups/x.zip",
+            "/srv/app/node_modules_backup/x.tar"] {
+            assert!(backup_path(p), "{p}");
+        }
+        // 10 deleted files in .next: no report; 10 in a real backup folder: report
+        let mut d = Detector::default();
+        for i in 0..30 {
+            assert!(d.backup_delete("pid:1", 7000, &format!("/srv/app/.next/server/app/(app)/backups/page/{i}.json")).is_none());
+        }
+    }
+
+    #[test]
+    fn dates_in_paths() {
+        let t = |y, m, d| days_from_civil(y, m, d);
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        let today = t(2026, 12, 17);
+        assert_eq!(dated_days("/var/backups/box1/2026-12-02_03-00/db.bak", today), Some(t(2026, 12, 2)));
+        assert_eq!(dated_days("/b/box1-20261201.bak", today), Some(t(2026, 12, 1)));
+        assert_eq!(dated_days("/b/x_2026_11_30_0300.bak", today), Some(t(2026, 11, 30)));
+        assert_eq!(dated_days("/b/x-20261201093000.tgz", today), Some(t(2026, 12, 1)));
+        // the latest date counts; no date, impossible date, future date, long digit run: none
+        assert_eq!(dated_days("/b/2026-11-01/x-2026-12-03.bak", today), Some(t(2026, 12, 3)));
+        for p in ["/b/site.tar.gz", "/b/2026-13-01.bak", "/b/2026-12-45.bak", "/b/2027-01-30.bak", "/b/x-202612010930001234.tgz", "/b/12026-12-01.bak"] {
+            assert_eq!(dated_days(p, today), None, "{p}");
+        }
+    }
+
+    /// 0.9.19: container rotation (old dated sets) is quiet; a wiper that also takes recent or undated backups is reported
+    #[test]
+    fn backup_rotation_is_quiet_but_recent_deletion_is_not() {
+        let now = days_from_civil(2026, 12, 17) as u64 * 86_400 + 4 * 3600;
+        let dir = "/var/lib/machines/box1/var/backups/box1";
+        let mut d = Detector::default();
+        for i in 0..12 {
+            let p = format!("{dir}/2026-12-0{}_03-00/part{i}.bak", 1 + (i % 2));
+            assert!(d.backup_delete("pid:1", now, &p).is_none(), "{p}");
+        }
+        // the same process now also removes yesterday's set: the whole batch counts, report once
+        let hit = d.backup_delete("pid:1", now, &format!("{dir}/2026-12-16_03-00/part0.bak"));
+        assert_eq!(hit.unwrap().signal, "backup_delete");
+        // undated files: reported as before
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..12 {
+            hit = hit.or(d.backup_delete("pid:2", now, &format!("/srv/backup/daily/site-{i}.tar.gz")));
+        }
+        assert!(hit.is_some());
+        // dated but recent (3 days): reported
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..12 {
+            hit = hit.or(d.backup_delete("pid:3", now, &format!("/srv/backup/2026-12-14/site-{i}.tar.gz")));
+        }
+        assert!(hit.is_some());
+        // review PoC: a wiper that takes only old archives of many different dates is no rotation
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 1..=12 {
+            hit = hit.or(d.backup_delete("pid:4", now, &format!("/srv/backup/full-2026-11-{i:02}.tar.gz")));
+        }
+        let hit = hit.expect("12 old dated archives are reported");
+        assert!(!hit.all_container);
+        // review 2: one old day's set per minute (6 days, 60 files, 6 windows) is a wipe, not a rotation
+        let mut d = Detector::default();
+        let mut hit = None;
+        for day in 1..=6u64 {
+            let t = now + day * 60;
+            for i in 0..10 {
+                hit = hit.or(d.backup_delete("pid:8", t, &format!("/srv/backup/full-2026-11-{day:02}/part{i}.tar.gz")));
+            }
+        }
+        assert!(hit.is_some(), "date set over the life of the process, not per window");
+        // a single old day's set stays quiet (rotation), also when spread over several windows
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..20u64 {
+            hit = hit.or(d.backup_delete("pid:9", now + i * 40, &format!("/srv/backup/full-2026-11-03/part{i}.tar.gz")));
+        }
+        assert!(hit.is_none());
+        // review 2: reported while only container paths were seen, then host backups follow: a second report, not container-rated
+        let mut d = Detector::default();
+        let mut reports = Vec::new();
+        for i in 0..10 {
+            reports.extend(d.backup_delete("pid:10", now, &format!("/var/lib/machines/box1/var/backups/b{i}.tar.gz")));
+        }
+        for i in 0..30 {
+            reports.extend(d.backup_delete("pid:10", now, &format!("/srv/backup/host{i}.tar.gz")));
+        }
+        assert_eq!(reports.iter().map(|f| f.all_container).collect::<Vec<_>>(), vec![true, false]);
+        // container flag only if every deleted path is inside a container file system, not just the last examples
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 1..=12 {
+            let p = if i < 8 { format!("/srv/backup/site-{i}.tar.gz") } else { format!("/var/lib/machines/box1/var/backups/site-{i}.tar.gz") };
+            hit = hit.or(d.backup_delete("pid:6", now, &p));
+        }
+        assert!(hit.is_none() || !hit.unwrap().all_container);
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 1..=12 {
+            hit = hit.or(d.backup_delete("pid:7", now, &format!("/var/lib/machines/box1/var/backups/site-{i}.tar.gz")));
+        }
+        assert!(hit.unwrap().all_container);
+        assert!(container_fs("/var/lib/machines/box1/var/backups/x") && container_fs("/var/lib/docker/overlay2/ab/diff/x"));
+        assert!(container_fs("/var/lib/lxd/containers/c1/rootfs/var/backups/x") && container_fs("/var/lib/incus/containers/c1/rootfs/x"));
+        assert!(!container_fs("/var/backups/x") && !container_fs("/srv/var/lib/machines/x"));
+    }
+
     /// V4-06 (0.9.15): deleting backups is reported on its own – once per process, from 10 files in a minute
     #[test]
     fn backups_deleted() {
@@ -761,5 +1095,96 @@ mod tests {
         for i in 0..100u64 {
             assert!(d.rename("pid:1", i * 5, &format!("/srv/a/f{i}.doc"), &format!("/srv/a/f{i}.doc.enc")).is_none());
         }
+    }
+
+    /// 0.9.21 review H1: a mass_delete report (installer rated) must not keep the real signals of the same process from being reported
+    #[test]
+    fn each_signal_is_reported_on_its_own() {
+        let mut d = Detector::default();
+        let mut del = None;
+        for i in 0..DELETE_MIN {
+            del = del.or(d.delete("pid:7", 100, &format!("/var/www/shopware/custom/plugins/.S_I/d/src/Sub/f{i}.php"), true));
+        }
+        assert_eq!(del.expect("mass_delete").signal, "mass_delete");
+        // the same process afterwards: rename with extension, ransom note, random overwrite - every one is reported
+        let mut ren = None;
+        for i in 0..RENAME_MIN {
+            ren = ren.or(d.rename("pid:7", 101, &format!("/srv/data/a{i}.jpg"), &format!("/srv/data/a{i}.jpg.lockd")));
+        }
+        assert_eq!(ren.expect("rename after mass_delete").signal, "rename_extension");
+        let mut note = None;
+        for i in 0..NOTE_DIRS_MIN {
+            note = note.or(d.create("pid:7", 102, &format!("/srv/data/d{i}/README-RESTORE-FILES.txt")));
+        }
+        assert_eq!(note.expect("note after mass_delete").signal, "ransom_note");
+        let noisy: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let mut ow = None;
+        for i in 0..OVERWRITE_MIN {
+            ow = ow.or(d.overwrite("pid:7", 103, &format!("/srv/site/f{i}.php"), &noisy));
+        }
+        assert_eq!(ow.expect("entropy after mass_delete").signal, "overwrite_random");
+        // and the other way round: a rename report does not hide the mass deletion
+        let mut d = Detector::default();
+        for i in 0..RENAME_MIN {
+            d.rename("pid:8", 100, &format!("/srv/data/a{i}.jpg"), &format!("/srv/data/a{i}.jpg.lockd"));
+        }
+        let mut del = None;
+        for i in 0..DELETE_MIN {
+            del = del.or(d.delete("pid:8", 101, &format!("/srv/data/m{i}.jpg"), true));
+        }
+        assert!(del.is_some());
+    }
+
+    /// 0.9.21 review H2: counts per folder class, examples spread over the wave, follow-up report when real files are deleted afterwards
+    #[test]
+    fn mass_delete_reports_installer_share() {
+        let inst = |i: usize| format!("/var/www/shopware/custom/plugins/.S_I/d/src/Sub/f{i}.php");
+        // only installer folders: the share is 100 %
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..DELETE_MIN {
+            hit = hit.or(d.delete("pid:1", 100, &inst(i), true));
+        }
+        let f = hit.expect("reported");
+        assert_eq!(f.deleted, Some((DELETE_MIN as u32, DELETE_MIN as u32)));
+        assert!(installer_share_ok(DELETE_MIN as u32, DELETE_MIN as u32));
+        // attack: 195 real files first, the 5 newest deletions are installer files - the examples (spread) and the counts show it
+        let mut d = Detector::default();
+        let mut hit = None;
+        for i in 0..195 {
+            assert!(d.delete("pid:2", 100, &format!("/var/www/shopware/public/media/p/a{i}.jpg"), true).is_none());
+        }
+        for i in 0..5 {
+            hit = hit.or(d.delete("pid:2", 100, &inst(i), true));
+        }
+        let f = hit.expect("reported");
+        assert_eq!(f.deleted, Some((200, 5)));
+        assert!(!installer_share_ok(200, 5));
+        assert!(f.examples.iter().filter(|p| !installer_temp_path(p)).count() >= 3, "{:?}", f.examples);
+        // installer wave first (clean report), real deletions afterwards: ONE more report with the new figures
+        let mut d = Detector::default();
+        let mut reports = Vec::new();
+        for i in 0..DELETE_MIN {
+            reports.extend(d.delete("pid:3", 100, &inst(i), true));
+        }
+        for i in 0..400 {
+            reports.extend(d.delete("pid:3", 101, &format!("/var/www/shopware/public/media/p/b{i}.jpg"), true));
+        }
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert!(installer_share_ok(reports[0].deleted.unwrap().0, reports[0].deleted.unwrap().1));
+        let (t, n) = reports[1].deleted.unwrap();
+        assert!(!installer_share_ok(t, n) && n == DELETE_MIN as u32, "{t} {n}");
+    }
+
+    /// parity with `installer_temp_path` of the ingest (same table in `ingest/src/rules.rs`)
+    #[test]
+    fn installer_paths() {
+        for p in ["/var/www/shopware/custom/plugins/.S_I/vendor/x.php", "/srv/wp/wp-content/upgrade/plugin-1/a.php", "/srv/wp/wp-content/upgrade-temp-backup/plugins/a/b.php", "/srv/t3/public/typo3temp/assets/x.js"] {
+            assert!(installer_temp_path(p), "{p}");
+        }
+        for p in ["/var/www/shopware/custom/plugins/MyPlugin/a.php", "/var/www/shopware/custom/plugins/.git/x", "/var/www/shopware/custom/plugins/.ssh/x", "/var/www/shopware/custom/plugins/../../etc/passwd", "/var/www/shopware/custom/plugins/.X/../../../data/a", "/srv/wp/wp-content/uploads/a.jpg", "custom/plugins/.S/a", "/srv/a/../custom/plugins/.S_I/x"] {
+            assert!(!installer_temp_path(p), "{p}");
+        }
+        assert!(installer_share_ok(200, 190) && !installer_share_ok(200, 189) && !installer_share_ok(0, 0));
     }
 }

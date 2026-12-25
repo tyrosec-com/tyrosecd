@@ -1,0 +1,8 @@
+ARG BASE=ubuntu:24.04
+FROM ${BASE}
+# Debian 11 (bullseye) is archived: point the package sources to archive.debian.org
+RUN if grep -q bullseye /etc/os-release 2>/dev/null; then sed -i "s#deb.debian.org/debian-security#archive.debian.org/debian-security#; s#deb.debian.org/debian#archive.debian.org/debian#" /etc/apt/sources.list; fi; \
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nginx openssl ca-certificates >/dev/null && rm -rf /var/lib/apt/lists/*
+RUN openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj /CN=spike.test -keyout /etc/ssl/spike.key -out /etc/ssl/spike.crt 2>/dev/null
+COPY nginx.conf /etc/nginx/nginx.conf
+CMD ["nginx","-g","daemon off;"]

@@ -1,0 +1,69 @@
+Package: openssh-client
+Source: openssh
+Version: 1:9.2p1-2+deb12u7
+Architecture: amd64
+
+Package: openssh-server
+Source: openssh
+Version: 1:9.2p1-2+deb12u7
+Architecture: amd64
+
+Package: openssh-sftp-server
+Source: openssh
+Version: 1:9.2p1-2+deb12u7
+Architecture: amd64
+
+Package: libldb-dev
+Source: samba (2:4.17.12+dfsg-0+deb12u2)
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u2
+Architecture: amd64
+
+Package: libldb2
+Source: samba (2:4.17.12+dfsg-0+deb12u2)
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u2
+Architecture: amd64
+
+Package: libsmbclient
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u2
+Architecture: amd64
+
+Package: libwbclient-dev
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u2
+Architecture: amd64
+
+Package: libwbclient0
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u2
+Architecture: amd64
+
+Package: python3-ldb
+Source: samba (2:4.17.12+dfsg-0+deb12u2)
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u2
+Architecture: amd64
+
+Package: python3-samba
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u2
+Architecture: amd64
+
+Package: samba
+Version: 2:4.17.12+dfsg-0+deb12u2
+Architecture: amd64
+
+Package: samba-ad-dc
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u2
+Architecture: all
+
+Package: samba-common
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u2
+Architecture: all
+
+Package: samba-common-bin
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u2
+Architecture: amd64
+

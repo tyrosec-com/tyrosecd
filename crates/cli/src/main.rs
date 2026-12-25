@@ -9,11 +9,13 @@ mod credaccess;
 mod decoy;
 mod execguard;
 mod commands;
+mod crawler;
 mod isolate;
 mod keepout;
 mod procs;
 mod sshapproval;
 mod harden;
+mod httpblock;
 mod monitor;
 mod selfguard;
 mod unitlimits;
@@ -178,6 +180,11 @@ enum Cmd {
         #[arg(long, default_value_t = 40)]
         max_findings: usize,
     },
+    /// Local state of the agent: version, build, update, SSH session model (as the service wrote it)
+    Status {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: String,
+    },
     /// Deploy window: mark changes until `end` (or expiry) as deploy
     Deploy {
         #[command(subcommand)]
@@ -218,6 +225,69 @@ enum Cmd {
     },
     /// Overview of every command an admin types on the server, each with how to undo it
     Commands,
+    /// eBPF capability of this kernel (stage E0) and TLS readability of the web servers (stage T0): read only,
+    /// nothing is attached or started; `probe` = run the probe again now, `tls` = show the TLS measurement
+    Ebpf {
+        /// probe | tls | status | enable | disable | reset | run
+        action: String,
+        /// enable/run: sensor groups, comma separated (exec,net,udp,integrity; default exec)
+        #[arg(long)]
+        sensors: Option<String>,
+        /// enable: `auto` (only together with the central policy, default) or `on` (this server alone decides)
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        /// enable/run: kernel data may fill gaps of the process table (default: shadow = compare only)
+        #[arg(long)]
+        live: bool,
+        /// probe: also make the active bpf(2) test calls (child process; needs kernel 5.8+ with BTF); without it the standard build only reads files
+        #[arg(long)]
+        active: bool,
+        /// probe --active: also on kernels/distributions of the block list (RHEL family, Amazon Linux 1/2, SLES, Debian 9/10, Ubuntu 20.04 and older, UEK, kernels below 5.8) - at your own risk
+        #[arg(long)]
+        force: bool,
+        /// run: seconds (default 30)
+        #[arg(long, default_value_t = 30)]
+        seconds: u64,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: String,
+    },
+    /// (internal) eBPF sensor helper, started by the agent
+    #[command(hide = true)]
+    EbpfWorker {
+        #[arg(long)]
+        config: String,
+    },
+    /// (internal) program that the eBPF self test starts and looks for
+    #[command(hide = true)]
+    EbpfSelftestChild,
+    /// TLS observer (stages T1-T3, OFF by default, observer only): status | enable | disable | scan | shadow | helper
+    Tls {
+        /// status | enable | disable | scan | shadow | helper (helper is started by the agent)
+        action: String,
+        /// enable: confirm that you read the notice (clear text of the web server's TLS traffic is read in memory, judged in
+        /// shadow mode, and only redacted findings are kept on this server)
+        #[arg(long)]
+        yes: bool,
+        /// enable: confirm the hint that mail services were seen on this server
+        #[arg(long)]
+        confirm_mail: bool,
+        /// enable/helper: also judge path and query (measurement of the overlap with the log rules)
+        #[arg(long)]
+        include_uri: bool,
+        /// enable: start only together with the central policy (`tls` with `enabled` and the consent `ack`); the central
+        /// server can always stop it. Without this flag the local key alone decides (it is still stopped by a central `disable`)
+        #[arg(long)]
+        auto: bool,
+        /// helper: stop after this many seconds (measurements)
+        #[arg(long)]
+        secs: Option<u64>,
+        #[arg(long)]
+        batch_ms: Option<u64>,
+        #[arg(long)]
+        min_len: Option<u32>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: String,
+    },
     /// Access logs for web attack detection: list (what is read, web servers seen) | add PATH… | remove PATH…
     Weblog {
         #[command(subcommand)]
@@ -248,6 +318,8 @@ enum Cmd {
     },
     /// System capabilities (backend matrix)
     Probe,
+    /// Print the third-party notices and licence texts that belong to this program (rule sets used by the trial patterns)
+    Licenses,
     /// internal: one run of the scan of existing files (started by the agent as a child process)
     #[command(name = "atrest-child", hide = true)]
     AtrestChild {
@@ -398,10 +470,21 @@ fn scan_cfg(c: &Common, roots: Vec<String>, full_hash: bool) -> ScanConfig {
     }
 }
 
+/// 0.9.21: an update never turns the sensor build into the standard build (see `update::artifact_name`); set before any subcommand,
+/// so that `tyrosecd update` (by hand, cron, script) holds exactly like the service does
+fn init_build() {
+    update::set_sensor_build(cfg!(feature = "ebpf"));
+}
+
 fn main() -> Result<()> {
+    init_build();
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Probe => probe(),
+        Cmd::Licenses => {
+            print!("{}", tyrosd_source_weblog::oss::licenses());
+            Ok(())
+        }
         Cmd::AtrestChild { data_dir, cursor, roots, max_files, max_entries, max_secs, duty, no_limits } => {
             let o = atrest::Opts { roots, cursor, max_files, max_entries, max_secs, duty_pct: duty.clamp(1, 100), max_bytes: atrest::MAX_BYTES };
             std::process::exit(atrest::child_main(&data_dir, o, !no_limits));
@@ -524,6 +607,29 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Status { config } => {
+            let dd = AgentConfig::load(&config).map(|c| c.data_dir).unwrap_or_else(|_| "/var/lib/tyrosecd".into());
+            println!("tyrosecd {} ({} build)", update::AGENT_VERSION, if update::sensor_build() { "sensors" } else { "standard" });
+            if let Some(u) = update::state_json(&dd) {
+                println!("last update attempt: {} {}", u["result"].as_str().unwrap_or("-"), u["error"].as_str().unwrap_or(""));
+            }
+            // the service writes the file at every change and once a minute; with the service stopped it is stale (age shown)
+            match std::fs::read(std::path::Path::new(&dd).join("session_state.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
+                Some(j) => {
+                    let age = tyrosd_core::now_ns() / 1_000_000_000 - j["updated"].as_i64().unwrap_or(0);
+                    println!(
+                        "SSH session model: {} (central policy {}, local key {}{}) · open {} · tracked {} · reports sent {} · {}s ago",
+                        j["mode"].as_str().unwrap_or("?"),
+                        j["central"].as_str().unwrap_or("?"),
+                        if j["local_allowed"].as_bool().unwrap_or(true) { "allowed" } else { "forbidden" },
+                        if j["env_off"].as_bool().unwrap_or(false) { ", TYROSD_SESSION=0" } else { "" },
+                        j["open"], j["tracked"], j["reports_sent"], age.max(0)
+                    );
+                }
+                None => println!("SSH session model: off (no state file: service not started yet)"),
+            }
+            Ok(())
+        }
         Cmd::Update { base, check, config } => {
             let cfg = AgentConfig::load(&config).ok();
             let base = base
@@ -531,6 +637,10 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("--base missing (no update_base in the configuration)"))?;
             log(format!("installed: {} · source {base}", update::AGENT_VERSION));
             let dd = cfg.as_ref().map(|c| c.data_dir.clone()).unwrap_or_else(|| "/var/lib/tyrosecd".into());
+            if let Some(s) = update::state_json(&dd).filter(|s| s["result"] == "failed" || s["result"] == "downloading") {
+                // 0.9.20: an interrupted download is continued, not started again
+                log(format!("last attempt: {} {} bytes of {} ({}) {}", s["variant"], s["bytes"], s["total"], s["result"], s["error"]));
+            }
             match update::check(&base, &dd)? {
                 None => log("no newer signed version"),
                 Some(m) if check => log(format!("available: {} (signature valid)", m.version)),
@@ -550,6 +660,27 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Weblog { action, config } => weblog_cli(action, &config),
+        Cmd::Tls { action, yes, confirm_mail, include_uri, auto, secs, batch_ms, min_len, config } => {
+            let dd = AgentConfig::load(&config).map(|c| c.data_dir).unwrap_or_else(|_| "/var/lib/tyrosecd".into());
+            tls_cli(&dd, &action, yes, confirm_mail, include_uri, auto, secs, batch_ms, min_len)
+        }
+        Cmd::Ebpf { action, sensors, mode, live, active, force, seconds, config } => {
+            let dd = AgentConfig::load(&config).map(|c| c.data_dir).unwrap_or_else(|_| "/var/lib/tyrosecd".into());
+            ebpf_cli(&dd, &action, EbpfArgs { sensors, mode, live, active, force, seconds })
+        }
+        Cmd::EbpfSelftestChild => Ok(()),
+        Cmd::EbpfWorker { config } => {
+            #[cfg(feature = "ebpf")]
+            {
+                let cfg: tyrosd_ebpf::wire::WorkerCfg = serde_json::from_str(&config).map_err(|e| anyhow::anyhow!("bad helper configuration: {e}"))?;
+                std::process::exit(tyrosd_ebpf::worker::run(cfg));
+            }
+            #[cfg(not(feature = "ebpf"))]
+            {
+                let _ = config;
+                bail!("this build has no eBPF sensors");
+            }
+        }
         Cmd::SshApproval { action, value, config } => {
             let dd = AgentConfig::load(&config).map(|c| c.data_dir).unwrap_or_else(|_| "/var/lib/tyrosecd".into());
             sshapproval::cli(&dd, &action, value.as_deref())
@@ -639,6 +770,12 @@ fn main() -> Result<()> {
                             log(format!("{n} IP block(s) lifted"));
                         }
                     }
+                    if k.iter().any(|x| x == httpblock::KIND) {
+                        let n = httpblock::lift(&dd);
+                        if n > 0 {
+                            log(format!("{n} HTTP block(s) lifted"));
+                        }
+                    }
                     if k.iter().any(|x| x == "isolate") && std::path::Path::new(&format!("{dd}/isolation.json")).exists() {
                         let _ = isolate::unisolate(&dd);
                         log("Isolation lifted");
@@ -683,6 +820,375 @@ fn main() -> Result<()> {
 
 /// At most this many access logs can be added by hand
 const MAX_MANUAL_LOGS: usize = 50;
+
+/// Stage T0 from the finished inventory: listeners and package versions come from it, the rest is read from /proc
+fn tls_measure(inv: &tyrosd_inventory::Inventory) -> Option<serde_json::Value> {
+    let listeners: Vec<tyrosd_ebpf::tls::Listen> =
+        inv.listeners.iter().map(|l| tyrosd_ebpf::tls::Listen { proto: l.proto.clone(), port: l.port, pid: l.pid.max(0) as u32 }).collect();
+    let pkgs: Vec<(String, String)> = inv.software.packages.iter().filter(|p| p.source == "pkg" && p.location.is_empty()).map(|p| (p.name.clone(), p.version.clone())).collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    // It reads files of foreign programs (the program file of a web server can lie on a hanging network file system): own thread
+    // with a time limit; the inventory thread never waits longer than 5 s (review 2026-12-19, N6). A measurement that hangs
+    // blocks only its own thread; no second one is started while it hangs.
+    static TLS_BUSY: AtomicBool = AtomicBool::new(false);
+    let timeout = || Some(serde_json::json!({"status": "timeout", "detail": "the measurement did not finish within 5 s (a program file on a slow or hanging file system?)"}));
+    if TLS_BUSY.swap(true, Ordering::SeqCst) {
+        return timeout();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("tls-measure".into()).spawn(move || {
+        // a panic while reading foreign files must never reach the agent
+        let v = tyrosd_core::guard::isolated("tls probe", || tyrosd_ebpf::tls::probe(std::path::Path::new("/"), &listeners, now)).and_then(|mut p| {
+            tyrosd_ebpf::tls::fill_versions(&mut p, &pkgs);
+            serde_json::to_value(&p).ok()
+        });
+        TLS_BUSY.store(false, Ordering::SeqCst);
+        let _ = tx.send(v);
+    });
+    if spawned.is_err() {
+        TLS_BUSY.store(false, Ordering::SeqCst);
+        return None;
+    }
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(v) => v,
+        Err(_) => timeout(),
+    }
+}
+
+/// `tyrosecd tls ...` (0.9.20, stage T1): the TLS observer. Off by default; only this command switches it on.
+#[allow(clippy::too_many_arguments)]
+fn tls_cli(dd: &str, action: &str, yes: bool, confirm_mail: bool, include_uri: bool, auto: bool, secs: Option<u64>, batch_ms: Option<u64>, min_len: Option<u32>) -> Result<()> {
+    use tyrosd_tls::config;
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    match action {
+        "status" => {
+            let m = config::read(dd);
+            let st = std::fs::read_to_string(std::path::Path::new(dd).join("tls-state.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"switch": m, "state": st, "precondition": config::precondition(dd).err(), "notice_version": config::TEXT_VERSION, "findings_to_central": tyrosd_tls::supervisor::sending_now(dd)}))?);
+            Ok(())
+        }
+        "scan" => {
+            let s = tyrosd_tls::support::scan(std::path::Path::new("/"));
+            println!("{}", serde_json::to_string_pretty(&s)?);
+            Ok(())
+        }
+        "shadow" => {
+            let p = std::path::Path::new(dd).join("tls-shadow.jsonl");
+            let t = std::fs::read_to_string(&p).unwrap_or_default();
+            let lines: Vec<&str> = t.lines().collect();
+            for l in &lines[lines.len().saturating_sub(50)..] {
+                println!("{l}");
+            }
+            Ok(())
+        }
+        "disable" => {
+            let mut m = config::read(dd);
+            m.mode = "off".into();
+            m.since = now();
+            config::write(dd, &m)?;
+            println!("TLS observer: OFF. The helper ends within seconds and the kernel unloads its probes.");
+            let key = std::path::Path::new(dd).join(tyrosd_ebpf::policy::LOCAL_FILE).exists();
+            match tyrosd_ebpf::unit::remove_unless_needed("", key) {
+                Ok(tyrosd_ebpf::unit::Left::Removed) => println!("Removed the systemd drop-in ebpf.conf (bpf, perf_event_open). Takes effect with: systemctl daemon-reload && systemctl restart tyrosecd"),
+                Ok(tyrosd_ebpf::unit::Left::Kept) => println!("The systemd drop-in ebpf.conf stays: the eBPF sensors are enabled (tyrosecd ebpf disable removes both)."),
+                Ok(tyrosd_ebpf::unit::Left::Nothing) => {}
+                Err(e) => println!("Could not remove the systemd drop-in ebpf.conf ({e}): remove it by hand or run tyrosecd ebpf disable."),
+            }
+            Ok(())
+        }
+        "enable" => {
+            if !cfg!(feature = "tls-bpf") {
+                bail!("This build contains no sensors (standard release): nothing was changed. The sensor build is a separate file (tyrosecd-sensors-<arch>, see the changelog).");
+            }
+            if let Err(why) = config::precondition(dd) {
+                bail!("not possible on this server: {why}");
+            }
+            let mail = config::mail_services(std::path::Path::new("/"));
+            println!(
+                "TLS observer (shadow mode) - please read this notice (notice version 2: it names the sending of findings; a confirmation of the older text does not cover it)\n\
+                 - The agent reads the DECRYPTED requests that the web server receives (body, headers) in memory and judges them\n\
+                   with the web rules. Nothing is changed, blocked or sent to the web server.\n\
+                 - The clear text never leaves this server and is never written to disk. Only findings are kept: rule, place\n\
+                   (target, offset, length), a salted hash of the match and a short excerpt of the match itself (at most 96 bytes)\n\
+                   in which every word that is not part of an attack vocabulary is replaced by `*`. Names, addresses, numbers,\n\
+                   passwords and free text around a match are not kept. This is a filter, not a guarantee: a visitor can still\n\
+                   type an attack word, and field names are kept when they look like identifiers.\n\
+                 - Findings stay in {dd}/tls-shadow.jsonl on this server. Only when the central policy of this server is switched on\n\
+                   AND confirmed there, a short report per finding goes to the central server as a trial hit (rule, method, path\n\
+                   without parameters, source address, status; never the excerpt, the hash, the host name or any content). The source\n\
+                   address (IP) of a visitor is personal data. Of the path only simple words stay, other parts are replaced by `*`.\n\
+                   Without the central confirmation nothing is sent. Trial hits raise no alert.\n\
+                 - Shadow mode: findings are counted and written to {dd}/tls-shadow.jsonl, but they raise no alert.\n\
+                 - Requests of your visitors contain personal data. You are the controller for your server traffic; check that this\n\
+                   fits your privacy notice and agreements before you continue.\n\
+                 {}
+                 - Switch off at any time: tyrosecd tls disable",
+                tyrosd_ebpf::unit::NOTICE
+            );
+            if !mail.is_empty() {
+                println!(
+                    "\nHint: mail or webmail services seem to run on this server ({}). The recording can touch mail content; \
+                     activation is your own responsibility. Add --confirm-mail to go on.",
+                    mail.join(", ")
+                );
+                if !confirm_mail {
+                    bail!("confirmation for the mail hint is missing (--confirm-mail)");
+                }
+            }
+            if !yes {
+                bail!("not switched on: add --yes to confirm that you read the notice above");
+            }
+            let m = config::Mode { mode: if auto { "auto" } else { "shadow" }.into(), since: now(), text_version: config::TEXT_VERSION, mail_ack: !mail.is_empty() && confirm_mail, include_uri };
+            config::write(dd, &m)?;
+            // the service unit filters bpf and perf_event_open: the helper cannot start under the standard unit without the small
+            // drop-in (the same one as `tyrosecd ebpf enable` writes; no effect where it is there already or there is no unit)
+            match tyrosd_ebpf::unit::install("") {
+                Ok(true) => println!(
+                    "Wrote /etc/systemd/system/tyrosecd.service.d/ebpf.conf (allows bpf and perf_event_open for the agent; {}). To take effect: systemctl daemon-reload && systemctl restart tyrosecd",
+                    tyrosd_ebpf::unit::unit_kind("").map(|k| k.text()).unwrap_or("systemd unit")
+                ),
+                Ok(false) if !tyrosd_ebpf::unit::has_unit("") => println!("No systemd unit of tyrosecd found (manual start, container or masked unit): no drop-in written. Where the agent runs under another supervisor, allow bpf and perf_event_open in its system call filter yourself."),
+                Ok(false) => {}
+                Err(e) => println!("Could not write the systemd drop-in (the helper will not start under the service until it exists: tyrosecd ebpf enable): {e}"),
+            }
+            if auto {
+                println!("TLS observer: mode AUTO (starts within about 30 seconds if a supported web server runs AND the central policy enables it with your consent: tyrosecd tls status).");
+            } else {
+                println!("TLS observer: shadow mode ON (starts within about 30 seconds if a supported web server runs: tyrosecd tls status).");
+            }
+            Ok(())
+        }
+        // lab tests: the supervisor of the agent in the foreground (it never returns)
+        "supervise" => {
+            // lab only: stands in for the heartbeat; TYROSD_TLS_LAB_POLICY_FILE holds the policy JSON (`{"tls":{...}}`), read every second
+            if let Some(f) = tyrosd_tls::lab_env("TYROSD_TLS_LAB_POLICY_FILE") {
+                let _ = std::thread::Builder::new().name("tls-lab-policy".into()).spawn(move || loop {
+                    let v: serde_json::Value = std::fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                    tyrosd_tls::config::set_central(&v);
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                });
+            }
+            tyrosd_tls::supervisor::supervise(dd);
+            Ok(())
+        }
+        "helper" => {
+            let mut a: Vec<String> = Vec::new();
+            if include_uri {
+                a.push("--include-uri".into());
+            }
+            if let Some(s) = secs {
+                a.push("--secs".into());
+                a.push(s.to_string());
+            }
+            if let Some(b) = batch_ms {
+                a.push("--batch-ms".into());
+                a.push(b.to_string());
+            }
+            if let Some(m) = min_len {
+                a.push("--min-len".into());
+                a.push(m.to_string());
+            }
+            std::process::exit(tyrosd_tls::helper::helper_main(&a));
+        }
+        other => bail!("unknown action `{other}` (status | enable | disable | scan | shadow)"),
+    }
+}
+
+#[cfg_attr(not(feature = "ebpf"), allow(dead_code))]
+struct EbpfArgs {
+    sensors: Option<String>,
+    mode: String,
+    live: bool,
+    active: bool,
+    force: bool,
+    seconds: u64,
+}
+
+/// `tyrosecd ebpf probe|tls|status|enable|disable|reset|run`
+fn ebpf_cli(data_dir: &str, action: &str, a: EbpfArgs) -> Result<()> {
+    match action {
+        "status" => {
+            let probe = tyrosd_ebpf::probe(std::path::Path::new("/"), data_dir, false);
+            let local = tyrosd_ebpf::policy::read_local(data_dir);
+            let off = tyrosd_ebpf::policy::read_auto_off(data_dir);
+            let dec = tyrosd_ebpf::policy::current(data_dir, &probe.level, &probe.kernel);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "probe_level": probe.level, "probe_reason": probe.reason, "local_key": local, "auto_off": off,
+                    "would_run_now": dec.run, "why_not": dec.why_not, "sensors": dec.sensors,
+                    "hard_switches": {"env_TYROSD_EBPF_0": std::env::var("TYROSD_EBPF").is_ok_and(|v| v == "0"), "file_ebpf_disable": std::path::Path::new(data_dir).join("ebpf.disable").exists()},
+                    "build_has_sensors": cfg!(feature = "ebpf"),
+                    "systemd_unit": tyrosd_ebpf::unit::has_unit(""), "systemd_dropin": tyrosd_ebpf::unit::present(""),
+                }))?
+            );
+            Ok(())
+        }
+        "enable" => {
+            // the standard build has no sensors: nothing is written (no key, no systemd drop-in that widens the system call filter)
+            if !cfg!(feature = "ebpf") {
+                bail!("This build contains no sensors (standard release): nothing was changed. The sensor build is a separate file (tyrosecd-sensors-<arch>, see the changelog).");
+            }
+            let sensors: Vec<String> = a.sensors.as_deref().unwrap_or("exec").split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+            if let Some(bad) = sensors.iter().find(|s| !tyrosd_ebpf::policy::KNOWN.contains(&s.as_str())) {
+                bail!("unknown sensor `{bad}` (exec, net, udp, integrity)");
+            }
+            if a.mode != "auto" && a.mode != "on" {
+                bail!("--mode is `auto` (needs the central policy) or `on` (this server alone decides)");
+            }
+            let l = tyrosd_ebpf::policy::Local { ebpf: a.mode.clone(), sensors, run: if a.live { "live".into() } else { "shadow".into() } };
+            tyrosd_ebpf::policy::write_local(data_dir, &l)?;
+            // the service unit filters system calls: bpf and perf_event_open need the small drop-in (only here, only by root)
+            match tyrosd_ebpf::unit::install("") {
+                Ok(true) => log("Wrote /etc/systemd/system/tyrosecd.service.d/ebpf.conf (allows bpf and perf_event_open for the agent). To take effect: systemctl daemon-reload && systemctl restart tyrosecd"),
+                Ok(false) => {}
+                Err(e) => log(format!("Could not write the systemd drop-in: {e}")),
+            }
+            log(format!("eBPF sensors: local key set ({}). They start only when the probe says level A{}. Undo: tyrosecd ebpf disable", a.mode, if a.mode == "auto" { " and the central policy enables them" } else { "" }));
+            log("The running agent takes it up within a few seconds (no restart needed). Look at it: tyrosecd ebpf status");
+            Ok(())
+        }
+        "disable" => {
+            let _ = std::fs::remove_file(std::path::Path::new(data_dir).join(tyrosd_ebpf::policy::LOCAL_FILE));
+            if let Ok(true) = tyrosd_ebpf::unit::remove("") {
+                log("Removed the systemd drop-in ebpf.conf. Takes effect with: systemctl daemon-reload && systemctl restart tyrosecd");
+            }
+            log("eBPF sensors: local key removed - they stop within a few seconds and the programs leave the kernel.");
+            Ok(())
+        }
+        "reset" => {
+            tyrosd_ebpf::policy::clear_auto_off(data_dir);
+            log("eBPF sensors: the automatic switch-off is cleared (the local key still decides).");
+            Ok(())
+        }
+        "run" => ebpf_run(data_dir, a),
+        "probe" => {
+            let listed = if a.active { tyrosd_ebpf::active_list_block(std::path::Path::new("/"), data_dir) } else { None };
+            if let Some(why) = listed {
+                if a.force {
+                    log(format!("WARNING: this kernel/distribution is on the block list of the active probe ({why}): its BPF code is back-ported and a bpf(2) call can hang or crash such a kernel. You asked for --force; do this only on a test machine you can reboot."));
+                } else {
+                    log(format!("Not done: this kernel/distribution is on the block list of the active probe ({why}). Add --force only on a test machine you can reboot."));
+                }
+            }
+            let e = tyrosd_ebpf::probe_ex2(std::path::Path::new("/"), data_dir, true, a.active, a.active && a.force);
+            println!("{}", serde_json::to_string_pretty(&e)?);
+            if e.reason == "passive_only" {
+                log("Passive check only (files read, no bpf(2) call). To try the kernel calls as well, on kernel 5.8 or newer with BTF: tyrosecd ebpf probe --active");
+            }
+            Ok(())
+        }
+        "tls" => {
+            let inv = tyrosd_inventory::collect();
+            match tls_measure(&inv) {
+                Some(v) => println!("{}", serde_json::to_string_pretty(&v)?),
+                None => anyhow::bail!("measurement failed"),
+            }
+            Ok(())
+        }
+        other => anyhow::bail!("unknown action `{other}` (probe | tls)"),
+    }
+}
+
+/// `tyrosecd ebpf run --sensors exec,net --seconds 30`: runs the sensors in the foreground for a measurement (root
+/// decides by typing it; the probe must say level A) and prints the state at the end
+fn ebpf_run(data_dir: &str, a: EbpfArgs) -> Result<()> {
+    #[cfg(not(feature = "ebpf"))]
+    {
+        let _ = (data_dir, a);
+        bail!("this build has no eBPF sensors");
+    }
+    #[cfg(feature = "ebpf")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STOP_RUN: AtomicBool = AtomicBool::new(false);
+        let probe = tyrosd_ebpf::probe(std::path::Path::new("/"), data_dir, false);
+        if probe.level != "A" {
+            bail!("level {} ({}): the sensors cannot run on this kernel", probe.level, probe.reason);
+        }
+        let sensors: Vec<String> = a.sensors.as_deref().unwrap_or("exec").split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+        let dec = tyrosd_ebpf::policy::Decision { run: true, sensors, live: a.live, why_not: String::new() };
+        let sup = tyrosd_ebpf::supervisor::Supervisor {
+            data_dir: data_dir.to_string(),
+            budget: tyrosd_ebpf::supervisor::Budget::default(),
+            spawner: Box::new(tyrosd_ebpf::supervisor::ProcessSpawner),
+            decide: Box::new(move || dec.clone()),
+            hooks: tyrosd_ebpf::supervisor::Hooks {
+                snapshot: Some(Box::new(|| tyrosd_detect::net::established().into_iter().map(|c| (c.remote().rsplit_once(':').map(|(x, _)| x.to_string()).unwrap_or_default(), c.rport)).collect())),
+                notify: Box::new(|k, d| log(format!("{k}: {d}"))),
+                trouble: tyrosd_ebpf::supervisor::taint_watch(),
+            },
+            kernel: probe.kernel.clone(),
+            tune: if cfg!(feature = "lab") { std::env::var("TYROSD_EBPF_TUNE").ok().and_then(|t| serde_json::from_str(&t).ok()) } else { None },
+        };
+        let h = std::thread::spawn(move || sup.run(&STOP_RUN));
+        // lab only (feature `lab`): the real proc connector next to the sensors, for the comparison run of live mode; it
+        // fills the process table through `proctable::on_exec` exactly like the agent does
+        #[cfg(feature = "lab")]
+        if std::env::var("TYROSD_EBPF_LAB_CONNECTOR").is_ok_and(|v| v == "1") {
+            tyrosd_core::proctable::set_active(true);
+            let beat = tyrosd_core::supervise::register("lab-connector", true);
+            std::thread::spawn(move || {
+                let _ = tyrosd_detect::procconn::listen(&STOP_RUN, &beat, |_| {}, |_, _, _| {});
+            });
+        }
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(a.seconds) && !h.is_finished() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let mut st = tyrosd_ebpf::supervisor::status().unwrap_or_default();
+        // the agent side of the cost (parsing, rules): CPU of this process and its memory
+        // SAFETY: getrusage fills the struct
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+        let ms = |t: libc::timeval| t.tv_sec as u64 * 1000 + t.tv_usec as u64 / 1000;
+        st["agent_cpu_ms"] = (ms(ru.ru_utime) + ms(ru.ru_stime)).into();
+        st["agent_rss_kb"] = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))).unwrap_or(0).into();
+        st["run_seconds"] = t0.elapsed().as_secs().into();
+        // lab only: what the process table holds for the programs of the generator (marker `argument-eins`): comparison of
+        // the fields that live mode fills in with the ones read from /proc
+        #[cfg(feature = "lab")]
+        if std::env::var("TYROSD_EBPF_LAB_CONNECTOR").is_ok_and(|v| v == "1") {
+            let (mut total, mut gone, mut with_cmd, mut exe_ok, mut euid_none, mut euid_some, mut start_none) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut sample: Vec<serde_json::Value> = Vec::new();
+            for e in tyrosd_core::proctable::recent(Duration::from_secs(120)) {
+                if !e.cmdline.contains("argument-eins") && e.comm != "true" {
+                    continue;
+                }
+                total += 1;
+                if e.cmdline.contains("argument-eins") {
+                    with_cmd += 1;
+                }
+                if e.exe == "/usr/bin/true" {
+                    exe_ok += 1;
+                }
+                if e.euid.is_none() {
+                    euid_none += 1;
+                } else {
+                    euid_some += 1;
+                }
+                if e.start.is_none() {
+                    start_none += 1;
+                }
+                if e.exited.is_some() {
+                    gone += 1;
+                }
+                if sample.len() < 3 && e.start.is_none() {
+                    sample.push(serde_json::json!({"pid": e.pid, "comm": e.comm, "exe": e.exe, "cmdline": e.cmdline, "uid": e.uid, "euid": e.euid, "exited": e.exited.is_some()}));
+                }
+            }
+            st["lab_proctable"] = serde_json::json!({
+                "entries": total, "with_cmdline": with_cmd, "exe_usr_bin_true": exe_ok, "exited": gone, "euid_known": euid_some, "euid_unknown": euid_none, "start_unknown": start_none,
+                "exec_total": tyrosd_core::proctable::EXEC_TOTAL.load(Ordering::Relaxed), "exec_gone": tyrosd_core::proctable::EXEC_GONE.load(Ordering::Relaxed),
+                "exec_no_cmdline": tyrosd_core::proctable::EXEC_NO_CMDLINE.load(Ordering::Relaxed), "sample_filled": sample,
+            });
+        }
+        STOP_RUN.store(true, Ordering::Relaxed);
+        let _ = h.join();
+        println!("{}", serde_json::to_string_pretty(&st)?);
+        Ok(())
+    }
+}
 
 /// `tyrosecd weblog …` (0.9.14): access logs added by hand are stored in the agent configuration (root only, like
 /// `actions enable`); the running agent reads the list again every 30 s – no restart needed
@@ -768,6 +1274,28 @@ struct FileRuleSink {
     spool: Arc<Spool>,
 }
 
+/// 0.9.21: file changes by a process of an SSH session become session actions (persistence, cleanup, files); only with the session model on
+struct SessionFileSink;
+
+impl Sink for SessionFileSink {
+    fn emit(&self, e: &tyrosd_core::Event) {
+        if !tyrosd_core::session::active() {
+            return;
+        }
+        let Some(pid) = e.pid.filter(|p| *p > 0) else { return };
+        let op = match e.op {
+            tyrosd_core::Op::Create => "create",
+            tyrosd_core::Op::Modify => "modify",
+            tyrosd_core::Op::Delete => "delete",
+            tyrosd_core::Op::Rename => "rename",
+            _ => return,
+        };
+        // a history file that shrank to (almost) nothing was emptied: "truncate"
+        let op = if op == "modify" && e.meta.as_ref().is_some_and(|m| m.size <= 2) { "truncate" } else { op };
+        tyrosd_core::session::on_file(if e.first_ts_ns > 0 { e.first_ts_ns } else { e.ts_ns }, pid, &e.path, op);
+    }
+}
+
 impl Sink for FileRuleSink {
     fn emit(&self, e: &tyrosd_core::Event) {
         if let Some(d) = self.rules.check(e) {
@@ -841,20 +1369,29 @@ impl Sink for RansomSink {
                 let pid = e.pid.unwrap_or(0).max(0) as u32;
                 if !tyrosd_detect::behavior::scheduled_job(pid, &tyrosd_detect::proc::trusted_chain(pid, 12)) {
                     let who = if comm.is_empty() { "unknown process".to_string() } else { comm.to_string() };
+                    // 0.9.19: inside a container's file system the host cannot see the timer/cron job of the container
+                    // (nspawn container backup rotation): still reported, but one level lower and with that explanation
+                    let in_container = f.all_container; // all deleted paths, not only the examples
+                    let note = if in_container {
+                        "\nThe files are in the file system of a container; a timer or cron job inside the container is not visible to the host agent."
+                    } else {
+                        ""
+                    };
                     let _ = self.spool.push(
                         tyrosd_core::now_ns(),
                         pb::envelope::Body::Detection(pb::Detection {
                             rule: "backup_deleted".into(),
-                            severity: "high".into(),
+                            severity: if in_container { "medium" } else { "high" }.into(),
                             title: format!("Backups deleted: {who} ({})", f.detail),
                             detail: format!(
-                                "Not started by cron or a systemd timer – attackers delete backups before encrypting or wiping (T1490).\nExamples:\n{}",
+                                "Not started by cron or a systemd timer – attackers delete backups before encrypting or wiping (T1490).{note}\nExamples:\n{}",
                                 f.examples.join("\n")
                             ),
                             pid,
                             exe: exe.to_string(),
                             proc_chain: e.proc_chain.clone(),
                             key: format!("backup_deleted|{key}"),
+                            chain: String::new(),
                         }),
                     );
                 }
@@ -906,14 +1443,22 @@ impl Sink for RansomSink {
                 rule: "ransomware".into(),
                 severity: "critical".into(),
                 title: format!("Possible ransomware: {who} ({})", f.detail),
-                detail: format!("Signal: {}
-Examples:
-{}", f.signal, f.examples.join("
-")),
+                // 0.9.21: `Deleted:` line (mass_delete) BEFORE the examples – older centres read everything after `Examples:` as paths
+                detail: format!(
+                    "Signal: {}
+{}Examples:
+{}",
+                    f.signal,
+                    f.deleted.map(|(n, i)| format!("Deleted: {n} files counted, {i} of them in installer folders
+")).unwrap_or_default(),
+                    f.examples.join("
+")
+                ),
                 pid: e.pid.unwrap_or(0).max(0) as u32,
                 exe: exe.to_string(),
                 proc_chain: e.proc_chain.clone(),
                 key: format!("ransomware|{key}|{}", f.signal),
+                chain: String::new(),
             }),
         );
     }
@@ -979,6 +1524,14 @@ impl Sink for WebshellSink {
         let note = e.note.as_deref().unwrap_or("");
         if note.split(',').any(|n| n == "pkg") {
             return;
+        }
+        // chain/1 (trial, off by default): a new web code file joins the chain of the request that made it; the writer is the
+        // fanotify process where fanotify is the backend (0 = unknown: inotify, scan)
+        if matches!(e.op, tyrosd_core::Op::Create | tyrosd_core::Op::Rename) && tyrosd_core::chain::enabled() && web_code(&e.path) {
+            let (wp, wexe, lineage) = if e.backend == tyrosd_core::Backend::Fanotify { (e.pid.unwrap_or(0).max(0) as u32, e.exe.as_deref().unwrap_or(""), e.proc_chain.as_slice()) } else { (0, "", &[][..]) };
+            // the time of the kernel event (not of this call: the file events wait in a debounce queue for a moment)
+            let at = if e.first_ts_ns > 0 { e.first_ts_ns / 1_000_000 } else { tyrosd_core::chain::now_ms() };
+            tyrosd_core::chain::note_file_ex(at, &e.path, wp, wexe, lineage);
         }
         let deploy = note.split(',').any(|n| n.starts_with("deploy:"));
         let job = (e.path.clone(), e.comm.clone().unwrap_or_default(), e.proc_chain.clone(), deploy, e.pid.unwrap_or(0), e.exe.clone().unwrap_or_default(), false);
@@ -1052,6 +1605,7 @@ impl Sink for CacheCodeSink {
                         exe: exe.clone(),
                         proc_chain: e.proc_chain.clone(),
                         key,
+                        chain: String::new(),
                     }),
                 );
             }
@@ -1076,6 +1630,21 @@ impl Sink for CacheCodeSink {
         if self.tx.try_send(job).is_err() {
             self.budget.lock().unwrap().2 += 1;
         }
+    }
+}
+
+/// Consecutive failed update runs (0.9.19): the pause after a failure doubles with it
+static UPDATE_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Text for a detection of a file written during a deploy window: the window and, if known, who opened it (account, SSH
+/// address). Only information - the rating of the finding does not depend on it (0.9.19).
+fn deploy_note(deploy: bool) -> String {
+    if !deploy {
+        return String::new();
+    }
+    match tyrosd_core::deploy::opened_by() {
+        Some(by) => format!("\n(written during a deploy window opened by {by})"),
+        None => "\n(written during a deploy window)".to_string(),
     }
 }
 
@@ -1106,6 +1675,7 @@ fn webshell_worker(spool: Arc<Spool>) -> WebshellSink {
                                 exe: exe.clone(),
                                 proc_chain: chain.clone(),
                                 key,
+                                chain: String::new(),
                             }),
                         );
                     }
@@ -1135,13 +1705,15 @@ Written by: {comm}") };
                                 tyrosd_core::now_ns(),
                                 pb::envelope::Body::Detection(pb::Detection {
                                     rule: "malware_hash".into(),
-                                    severity: if deploy { "medium" } else { "critical" }.into(),
+                                    // 0.9.19: a deploy window never lowers a malware finding (an intruder can open or time one)
+                                    severity: "critical".into(),
                                     title: format!("Known malware (hash): {}", path.rsplit('/').next().unwrap_or(&path)),
-                                    detail: format!("{}{by}", tyrosd_yara::hash_detail(&path, h)),
+                                    detail: format!("{}{by}{}", tyrosd_yara::hash_detail(&path, h), deploy_note(deploy)),
                                     pid: pid.max(0) as u32,
                                     exe: exe.clone(),
                                     proc_chain: chain.clone(),
                                     key,
+                                    chain: String::new(),
                                 }),
                             );
                         }
@@ -1152,18 +1724,20 @@ Written by: {comm}") };
                         if !recent.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
                             recent.insert(key.clone(), std::time::Instant::now());
                             let by = if comm.is_empty() { String::new() } else { format!("\nWritten by: {comm}") };
-                            let sev = if deploy { "medium" } else { tyrosd_yara::severity(&yh) };
+                            // 0.9.19: never lowered by a deploy window (the window and its marker can be forged by an intruder)
+                            let sev = tyrosd_yara::severity(&yh);
                             let _ = spool.push(
                                 tyrosd_core::now_ns(),
                                 pb::envelope::Body::Detection(pb::Detection {
                                     rule: "yara".into(),
                                     severity: sev.into(),
                                     title: format!("Malware signature in file: {} ({})", path.rsplit('/').next().unwrap_or(&path), yh[0].rule),
-                                    detail: format!("{}{by}{}", tyrosd_yara::detail(&path, &yh), if deploy { "\n(written during a deploy window)" } else { "" }),
+                                    detail: format!("{}{by}{}", tyrosd_yara::detail(&path, &yh), deploy_note(deploy)),
                                     pid: pid.max(0) as u32,
                                     exe: exe.clone(),
                                     proc_chain: chain.clone(),
                                     key,
+                                    chain: String::new(),
                                 }),
                             );
                         }
@@ -1196,7 +1770,8 @@ Written by: {comm}") };
                     pb::envelope::Body::Detection(pb::Detection {
                         rule: "webshell_written".into(),
                         // critical only where the web server can run it; a file in /tmp is staging at most → high
-                        severity: if deploy || !web { "high" } else { "critical" }.into(),
+                        // 0.9.19: a deploy window does not lower a web shell pattern any more (before: critical -> high)
+                        severity: if !web { "high" } else { "critical" }.into(),
                         title: format!(
                             "Malicious code detected in file: {}{}",
                             path.rsplit('/').next().unwrap_or(&path),
@@ -1205,13 +1780,14 @@ Written by: {comm}") };
                         detail: format!(
                             "{path}\nPattern: {}{by}{}{}",
                             hits.join(", "),
-                            if deploy { "\n(written during a deploy window)" } else { "" },
+                            deploy_note(deploy),
                             if cache { "\nIn an application cache folder: the application loads this code on every request; a backdoor there survives a cleanup of the code folders" } else { "" }
                         ),
                         pid: pid.max(0) as u32,
                         exe,
                         proc_chain: chain,
                         key,
+                        chain: String::new(),
                     }),
                 );
             };
@@ -1418,6 +1994,7 @@ fn run_agent(config: &str) -> Result<()> {
         Box::new(RecentPhpSink(recent_php.clone())),
         Box::new(webshell),
         Box::new(FileRuleSink { rules: Default::default(), spool: spool.clone() }),
+        Box::new(SessionFileSink),
     ];
     if let Some(j) = &cfg.events_jsonl {
         sinks.push(Box::new(JsonlSink::open(Some(j))?));
@@ -1496,6 +2073,13 @@ fn run_agent(config: &str) -> Result<()> {
         } else {
             actions::lift_blocks(&cfg.data_dir);
         }
+        // HTTP block (blocking plan): same rule – only while its key is on, and only in enforce mode do blocks come back
+        httpblock::configure(&cfg);
+        if cfg.actions.iter().any(|a| a == httpblock::KIND) {
+            httpblock::maintain(&cfg.data_dir, true);
+        } else {
+            httpblock::lift(&cfg.data_dir);
+        }
         // Safe mode: lift / restore the active rules on every change, report the change (delivered once the central
         // server is reachable again – the spool keeps it)
         {
@@ -1538,10 +2122,16 @@ fn run_agent(config: &str) -> Result<()> {
                 let enabled = move || actions::enabled(&cfg_path2);
                 sender::heartbeat_loop(client, sp, be, st, Duration::from_secs(20), enabled, move |ack| {
                     actions::maintain_blocks(&act_dir, false);
+                    httpblock::maintain(&act_dir, false);
                     // central policy (0.8.0): only applies together with the local key of each measure
                     {
                         let pol: serde_json::Value = serde_json::from_str(&ack.policy).unwrap_or_default();
                         let local = actions::enabled(&cfg_path);
+                        tyrosd_ebpf::policy::set_central(&pol);
+                        // TLS observer: central stop / consent (no key = an older central server = the local key alone decides)
+                        tyrosd_tls::config::set_central(&pol);
+                        // SSH session model (0.9.21): "off" (default) | "notable" | "full"; the local key `session` can only forbid
+                        tyrosd_core::session::set_central(pol["session"].as_str().unwrap_or("off"));
                         execguard::apply_policy(pol["exec_guard"].as_str().unwrap_or("shadow"), local.iter().any(|k| k == "exec_guard"));
                         // SSH approval (0.9.0): offered phones, exceptions, signed decisions
                         sshapproval::on_ack(&act_dir, &ack.devices, &pol);
@@ -1557,7 +2147,9 @@ fn run_agent(config: &str) -> Result<()> {
                                     continue; // currently running in another thread – its result follows
                                 };
                                 log(format!("Action {} #{}: {}", a.kind, a.id, message));
-                                let _ = sp2.push(tyrosd_core::now_ns(), pb::envelope::Body::ActionResult(pb::ActionResult { id: a.id, ok, message }));
+                                let affects = actions::affects_of(&a.kind);
+                                tyrosd_core::chain::note_action(tyrosd_core::chain::now_ms(), &a.kind, &a.ip, &a.path, ok, affects);
+                                let _ = sp2.push(tyrosd_core::now_ns(), pb::envelope::Body::ActionResult(pb::ActionResult { id: a.id, ok, message, affects: affects.into() }));
                             }
                         });
                     }
@@ -1612,11 +2204,29 @@ fn run_agent(config: &str) -> Result<()> {
                                 UPDATE_APPLIED.store(true, Ordering::SeqCst);
                                 STOP.store(true, Ordering::SeqCst);
                             }
-                            Ok(None) => UPDATING.store(false, Ordering::SeqCst),
+                            Ok(None) => {
+                                UPDATE_FAILS.store(0, Ordering::SeqCst);
+                                UPDATING.store(false, Ordering::SeqCst)
+                            }
+                            Err(e) if update::is_held(&e) => {
+                                // a sensor build with a release that has no sensors file: told once an hour at most, nothing downloaded
+                                log(format!("{e:#}"));
+                                std::thread::sleep(Duration::from_secs(6 * 3600));
+                                UPDATING.store(false, Ordering::SeqCst);
+                            }
                             Err(e) => {
                                 log(format!("Update rejected: {e:#}"));
-                                // do not retry on every heartbeat
-                                std::thread::sleep(Duration::from_secs(3600));
+                                // do not retry on every heartbeat; temporary network trouble (timeout) is retried
+                                // sooner than a rejected signature
+                                let seed = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos() as u64)
+                                    .unwrap_or(1);
+                                // consecutive failures double the pause (10-15 min -> 20-30 -> 40-60, at most one hour): a slow line
+                                // must not download the same binary again every quarter of an hour
+                                let n = UPDATE_FAILS.fetch_add(1, Ordering::SeqCst).min(4);
+                                let pause = update::pause_after_failure(&e, seed).saturating_mul(1 << n).min(Duration::from_secs(3600));
+                                std::thread::sleep(pause);
                                 UPDATING.store(false, Ordering::SeqCst);
                             }
                         }
@@ -1748,7 +2358,23 @@ fn run_agent(config: &str) -> Result<()> {
     {
         let (sp, st) = (spool.clone(), stop.clone());
         std::thread::Builder::new().name("auth".into()).spawn(move || {
+            // chain/1 (0.9.21): a confirmed login after many failed attempts opens a session chain "login -> programs of the session"
+            // (only with the chain correlation on, i.e. the kernel sensors or `chain.conf`); nothing else changes for the login
+            let gate = std::sync::Mutex::new(tyrosd_core::chain::LoginGate::default());
             tyrosd_source_auth::run(st, move |e| {
+                if tyrosd_core::chain::enabled() {
+                    if let Ok(mut g) = gate.lock() {
+                        // only confirmed sources count (journal): lines of auth.log can be forged and would open a chain of a stranger
+                        if tyrosd_core::chain::on_login_event(&mut g, e.success, &e.service, &e.ip, e.count, e.session_pid, &e.user, &e.method, tyrosd_core::chain::now_ms()) {
+                            log(format!("Attack chain: SSH session opened (session process {})", e.session_pid));
+                        }
+                    }
+                }
+                // 0.9.21: SSH session model (off unless the central policy `session` and the local key allow it): a successful login whose
+                // sshd process is known is followed to its end; the session process must name the same user (verified in `session`)
+                if e.success && (e.service == "ssh" || e.service == "ssh_unverified") && e.session_pid > 1 {
+                    tyrosd_core::session::note_login(e.session_pid as i32, &e.user, &e.ip, &e.method, e.port);
+                }
                 let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Login(e));
             })
         })?;
@@ -1758,6 +2384,9 @@ fn run_agent(config: &str) -> Result<()> {
     {
         let sp = spool.clone();
         let r = decoy::start_watch(&cfg.data_dir, move |id, path, pid| {
+            if decoy::own_read(pid) {
+                return; // 0.9.19: the agent's own integrity check of the decoy (see `decoy::annotate`)
+            }
             let p = tyrosd_core::procinfo::lookup(pid);
             let comm = p.comm.clone().unwrap_or_default();
             // Backup and scanning programs routinely read everything – notice only
@@ -1771,6 +2400,7 @@ fn run_agent(config: &str) -> Result<()> {
                 exe: p.exe.clone().unwrap_or_default(),
                 proc_chain: p.chain.clone(),
                 key: format!("decoy:{id}"),
+                chain: String::new(),
             };
             let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Detection(d));
         });
@@ -1803,6 +2433,7 @@ fn run_agent(config: &str) -> Result<()> {
                 exe: exe.clone(),
                 proc_chain: p.chain.clone(),
                 key: format!("{path}|{exe}"),
+                chain: String::new(),
             };
             let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Detection(d));
         });
@@ -1834,6 +2465,15 @@ fn run_agent(config: &str) -> Result<()> {
         let (sp, st, recent) = (spool.clone(), stop.clone(), recent_php.clone());
         let rp = recent_path.clone();
         let (weblog_config, weblog_initial) = (config.to_string(), cfg.weblogs.clone());
+        tyrosd_source_weblog::outside::set_probe_ips(&cfg.outside_probe_ips);
+        tyrosd_source_weblog::oss::set_enabled(cfg.web_oss);
+        tyrosd_source_weblog::oss::set_groups(&cfg.web_oss_groups);
+        tyrosd_source_weblog::stats::set_enabled(cfg.web_stats);
+        tyrosd_source_weblog::set_xmlrpc_multicall(cfg.web_xmlrpc_multicall);
+        // 0.9.21: known admin sources (state file in the data directory, switch TYROSD_ADMIN_SOURCES=0)
+        tyrosd_source_weblog::admin_sources::set_state_dir(&cfg.data_dir);
+        tyrosd_metrics::netcnt::set_enabled(cfg.net_counters);
+        tyrosd_source_weblog::clientip::set_trusted(&cfg.trusted_proxies);
         std::thread::Builder::new().name("weblog".into()).spawn(move || {
             let saver = {
                 let (recent, st) = (recent.clone(), st.clone());
@@ -1855,6 +2495,13 @@ fn run_agent(config: &str) -> Result<()> {
                 move || {
                     let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
                     if let Ok(c) = AgentConfig::load(&path) {
+                        tyrosd_source_weblog::outside::set_probe_ips(&c.outside_probe_ips);
+                        tyrosd_source_weblog::oss::set_enabled(c.web_oss);
+                        tyrosd_source_weblog::oss::set_groups(&c.web_oss_groups);
+                        tyrosd_source_weblog::stats::set_enabled(c.web_stats);
+                        tyrosd_source_weblog::set_xmlrpc_multicall(c.web_xmlrpc_multicall);
+                        tyrosd_metrics::netcnt::set_enabled(c.net_counters);
+                        tyrosd_source_weblog::clientip::set_trusted(&c.trusted_proxies);
                         *l = c.weblogs;
                     }
                     l.clone()
@@ -1864,6 +2511,7 @@ fn run_agent(config: &str) -> Result<()> {
                 let body = match o {
                     tyrosd_source_weblog::Out::Detect(d) => pb::envelope::Body::Detection(d),
                     tyrosd_source_weblog::Out::Login(l) => pb::envelope::Body::Login(l),
+                    tyrosd_source_weblog::Out::Stats(w) => pb::envelope::Body::WebStats(w),
                 };
                 let _ = sp.push(tyrosd_core::now_ns(), body);
             });
@@ -1884,12 +2532,136 @@ fn run_agent(config: &str) -> Result<()> {
             }
         })?;
     }
+    // Attack chains (chain/1, trial): OFF unless <data_dir>/chain.conf names `minimal` (web log + new files, no kernel
+    // sensor) and/or `send` (report chains to the central server). With the kernel sensors running the chains exist anyway
+    // (stage E3); `send` is the only thing that leaves the host. TYROSD_CHAIN=0 switches everything off.
+    if std::env::var("TYROSD_CHAIN").is_ok_and(|v| v == "0") {
+        // M4: also the in-memory correlation of the full mode (eBPF sensors) is off
+        tyrosd_core::chain::set_kill(true);
+    }
+    {
+        let (sp, st, dd) = (spool.clone(), stop.clone(), cfg.data_dir.clone());
+        std::thread::Builder::new().name("chain-send".into()).spawn(move || {
+            let mut last_conf = String::from("\u{0}");
+            let mut last_stats = (0u64, 0u64, 0u64);
+            let mut checked = Instant::now() - Duration::from_secs(60);
+            while !st.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(1));
+                if checked.elapsed() >= Duration::from_secs(5) {
+                    checked = Instant::now();
+                    let conf = if std::env::var("TYROSD_CHAIN").is_ok_and(|v| v == "0") { String::new() } else { std::fs::read_to_string(std::path::Path::new(&dd).join("chain.conf")).unwrap_or_default() };
+                    if conf != last_conf {
+                        tyrosd_core::chain::apply_conf(&conf);
+                        last_conf = conf;
+                    }
+                }
+                let stats = tyrosd_core::chain::send_stats();
+                if stats != last_stats {
+                    last_stats = stats;
+                    log(format!("Attack chains: {} sent, {} held back by the flood brake or the hourly ceiling, {} not sendable ({})", stats.0, stats.1, stats.2, tyrosd_core::chain::last_send_error()));
+                }
+                for r in tyrosd_core::chain::take_reports(tyrosd_core::chain::now_ms()) {
+                    push_chain_report(&sp, r);
+                }
+            }
+        })?;
+    }
+    // eBPF capability probe (stage E0, 0.9.20): once per boot, 45 s after the start, child process with time limit;
+    // read only – nothing is attached. Switch off with TYROSD_EBPF_PROBE=0.
+    tyrosd_ebpf::start(cfg.data_dir.clone());
+    // eBPF sensors (stages E1/E2, 0.9.20): OFF unless the local key, the central policy and the probe allow it; the helper
+    // is a child process, a failure switches only the sensors off - the agent keeps its older sources either way
+    #[cfg(feature = "ebpf")]
+    {
+        let sp = spool.clone();
+        tyrosd_ebpf::start_sensors(
+            cfg.data_dir.clone(),
+            &monitor::STOP,
+            tyrosd_ebpf::supervisor::Hooks {
+                snapshot: Some(Box::new(|| tyrosd_detect::net::established().into_iter().map(|c| (c.remote().rsplit_once(':').map(|(x, _)| x.to_string()).unwrap_or_default(), c.rport)).collect())),
+                notify: Box::new(move |kind, detail| {
+                    log(format!("eBPF sensors: {kind} {detail}"));
+                    let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: kind.into(), host: None, detail: detail.chars().take(200).collect() }));
+                }),
+                trouble: tyrosd_ebpf::supervisor::taint_watch(),
+            },
+        );
+    }
+    // SSH session model (0.9.21): the thread only looks at the sessions of logins seen while the policy is on (nothing otherwise)
+    tyrosd_core::session::set_local(cfg.session);
+    {
+        let (sp, st) = (spool.clone(), stop.clone());
+        let sdir = cfg.data_dir.clone();
+        std::thread::Builder::new().name("session".into()).spawn(move || {
+            let mut step = 0u64;
+            // transparency (review M7): every change of the mode is a line in the journal and in `session_state.json` (for `tyrosecd status`)
+            let mut shown: Option<tyrosd_core::session::Mode> = None;
+            let mut written = std::time::Instant::now() - Duration::from_secs(3600);
+            while !st.load(Ordering::Relaxed) {
+                let now_mode = tyrosd_core::session::mode();
+                if shown != Some(now_mode) {
+                    let j = tyrosd_core::session::state_json();
+                    if shown.is_some() || now_mode != tyrosd_core::session::Mode::Off {
+                        log(format!(
+                            "SSH session model: {} (central policy: {}, local key session: {}{})",
+                            tyrosd_core::session::mode_name(now_mode),
+                            j["central"].as_str().unwrap_or("off"),
+                            if j["local_allowed"].as_bool().unwrap_or(true) { "allowed" } else { "forbidden" },
+                            if j["env_off"].as_bool().unwrap_or(false) { ", TYROSD_SESSION=0" } else { "" }
+                        ));
+                    }
+                    shown = Some(now_mode);
+                    written = std::time::Instant::now() - Duration::from_secs(3600);
+                }
+                if written.elapsed() >= Duration::from_secs(60) {
+                    let mut j = tyrosd_core::session::state_json();
+                    j["updated"] = serde_json::json!(tyrosd_core::now_ns() / 1_000_000_000);
+                    let _ = std::fs::write(std::path::Path::new(&sdir).join("session_state.json"), serde_json::to_vec(&j).unwrap_or_default());
+                    written = std::time::Instant::now();
+                }
+                // about 4 steps a second: the sshd session process of a new login is looked for quickly (the first commands of a script)
+                // switched off (the default): there is nothing to look at, a slow beat is enough
+                let nap = if tyrosd_core::session::mode() == tyrosd_core::session::Mode::Off { 2000 } else { 250 };
+                std::thread::sleep(Duration::from_millis(nap));
+                step += 1;
+                // a panic in the model must not end the agent: the step is skipped
+                let outs = tyrosd_core::guard::isolated("session step", || tyrosd_core::session::tick(step)).unwrap_or_default();
+                for o in outs {
+                    let body = match o {
+                        tyrosd_core::session::Out::Login(l) => pb::envelope::Body::Login(l),
+                        tyrosd_core::session::Out::Report(r) => pb::envelope::Body::SessionReport(r),
+                    };
+                    let _ = sp.push(tyrosd_core::now_ns(), body);
+                }
+            }
+        })?;
+    }
+    // TLS observer (stage T1): the supervisor does nothing while the switch is off (default), see tyrosecd tls enable
+    tyrosd_tls::start(cfg.data_dir.clone());
+    // 0.9.21: findings of the TLS observer go to the central server as trial hits - only with the central notice confirmed (the supervisor
+    // queues nothing otherwise), see `tyrosd_tls::supervisor::send_allowed`
+    {
+        let (sp, st, dd_tls) = (spool.clone(), stop.clone(), cfg.data_dir.clone());
+        std::thread::Builder::new().name("tls-findings".into()).spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(3));
+                // the permission is checked again for every pick-up (N1): withdrawn = the queue is emptied, nothing leaves
+                for f in tyrosd_tls::supervisor::take_findings(tyrosd_tls::supervisor::sending_now(&dd_tls)) {
+                    if let Some(d) = tls_detection(&f) {
+                        let _ = sp.push(tyrosd_core::now_ns(), pb::envelope::Body::Detection(d));
+                    }
+                }
+            }
+        })?;
+    }
     // Server inventory: collect every 10 min, send on change (otherwise every 6 h)
     {
         let (sp, st) = (spool.clone(), stop.clone());
         let every = cfg.inventory_interval_s.clamp(30, 86400);
         let (dd_atrest, yara_atrest) = (cfg.data_dir.clone(), cfg.yara);
         std::thread::Builder::new().name("inventory".into()).spawn(move || {
+            // 0.9.20 (stage T0): the TLS measurement is repeated at most every 6 hours
+            let mut tls_last: Option<(std::time::Instant, Option<serde_json::Value>)> = None;
             let mut last = String::new();
             let mut last_sent = std::time::Instant::now();
             std::thread::sleep(Duration::from_secs(20));
@@ -1906,8 +2678,28 @@ fn run_agent(config: &str) -> Result<()> {
                 // enabled, foreign drop-ins, freezes); a change of state resends at once, counters alone do not
                 let mut inv = inv;
                 let (block, unit) = (actions::block_health(), selfguard::view());
-                inv.agent_state = format!("{}|{}|{:?}", block.broken(), block.last_error, unit.findings());
-                inv.agent = serde_json::to_value(serde_json::json!({ "block": block, "unit": unit })).ok();
+                // blocking plan S0: capability and mode of the HTTP block (the central server shows "report only" without nftables)
+                let http = httpblock::status(&dd_atrest);
+                // 0.9.20: state of the last update download (result/variant/error/bytes) – only the result and error resend at once
+                let upd = update::state_json(&dd_atrest);
+                let upd_key = upd.as_ref().map(|u| format!("{}|{}", u["result"], u["error"])).unwrap_or_default();
+                // 0.9.21 (review M7): the SSH session model is visible on the host and in the inventory (mode and reasons; changes resend)
+                let sess = tyrosd_core::session::state_json();
+                inv.agent_state = format!("{}|{}|{:?}|{}|{}|{upd_key}|{}|{}", block.broken(), block.last_error, unit.findings(), http["mode"], http["capability"], sess["mode"], sess["central"]);
+                // 0.9.21: the last 10 update attempts (`update_history`) and the build (standard | sensors)
+                let hist = update::history_json(&dd_atrest);
+                inv.agent = serde_json::to_value(serde_json::json!({ "block": block, "unit": unit, "http_block": http, "update": upd, "update_history": hist, "session_state": sess,
+                    "build": if update::sensor_build() { "sensors" } else { "standard" } })).ok();
+                // 0.9.20: eBPF capability (stage E0, result of the probe thread) and TLS readability (stage T0) – information only
+                inv.ebpf = tyrosd_ebpf::current();
+                // 0.9.21: state of the chain correlation and the reports its brake dropped
+                inv.chain_state = tyrosd_core::chain::chain_state().into();
+                inv.chain_dropped = tyrosd_core::chain::send_stats().1;
+                if !std::env::var("TYROSD_EBPF_PROBE").is_ok_and(|v| v == "0") && tls_last.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(6 * 3600)) {
+                    tls_last = Some((std::time::Instant::now(), tls_measure(&inv)));
+                }
+                inv.tls_probe = tls_last.as_ref().and_then(|(_, v)| v.clone());
+                inv.tls_state = tyrosd_tls::supervisor::inventory_state(&dd_atrest);
                 let fp = tyrosd_inventory::fingerprint(&inv);
                 if fp != last || last_sent.elapsed() > Duration::from_secs(6 * 3600) {
                     if let Ok(js) = serde_json::to_vec(&inv) {
@@ -1962,6 +2754,10 @@ fn run_agent(config: &str) -> Result<()> {
     {
         let (sp, dd) = (spool.clone(), cfg.data_dir.clone());
         std::thread::Builder::new().name("update-confirm".into()).spawn(move || {
+            // 0.9.21 RC3 (M40): a rollback by the guard becomes a line of the update history
+            if update::note_rollback(&dd) {
+                log("Update history: the last update was rolled back by the guard");
+            }
             std::thread::sleep(Duration::from_secs(120));
             if let Some((from, to)) = update::confirm(&dd) {
                 log(format!("Update {from} → {to} confirmed"));
@@ -1999,7 +2795,9 @@ fn run_agent(config: &str) -> Result<()> {
                     // this report, not the agent
                     let cc = tyrosd_check::CheckConfig { webroots: decoy::webroots(), state_dir: Some(dd.clone()), ..Default::default() };
                     match tyrosd_core::guard::isolated("compromise check", || tyrosd_check::run(cc)) {
-                        Some(report) => {
+                        Some(mut report) => {
+                            // 0.9.19: decoy hashes (planted / now) and changed or missing decoys in the report
+                            let _ = tyrosd_core::guard::isolated("decoy integrity", || decoy::annotate(&mut report, &dd));
                             log(format!("Compromise check done: {} findings", report.findings.len()));
                             if let Ok(js) = serde_json::to_vec(&report) {
                                 let z = zstd::encode_all(&js[..], 3).unwrap_or_default();
@@ -2025,6 +2823,11 @@ fn run_agent(config: &str) -> Result<()> {
         pb::envelope::Body::Lifecycle(pb::Lifecycle { kind: "stop".into(), host: None, detail: if UPDATE_APPLIED.load(Ordering::SeqCst) { "update".into() } else { format!("SIGTERM{}", monitor::stopped_by()) } }),
     );
     stop.store(true, Ordering::Relaxed);
+    // last chain report before the end (stop, restart, update): what still waits for its quiet time or its update interval goes out
+    // now, before the sender gets its last 6 seconds (review 2026-12-19 M2)
+    for r in tyrosd_core::chain::flush_reports() {
+        push_chain_report(&spool, r);
+    }
     // 0.9.18 (F2): wait for the sender at most 6 s. It may sit in a request to a central server that does not answer (connect
     // timeout 10 s, read timeout 60 s); the spool keeps whatever was not delivered. Before, the stop took 36–90 s and ended with
     // SIGKILL after systemd's timeout.
@@ -2190,5 +2993,123 @@ mod backup_delete_tests {
         }
         assert!(spool2.stats().items >= 1, "real backups deleted by rsync --delete outside a job: reported");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(all(test, not(feature = "ebpf"), not(feature = "tls-bpf")))]
+mod no_sensor_build_tests {
+    use super::*;
+
+    fn args() -> EbpfArgs {
+        EbpfArgs { sensors: None, mode: "auto".into(), live: false, active: false, force: false, seconds: 1 }
+    }
+
+    /// The standard release has no sensors: `ebpf enable` and `tls enable` must say so and write nothing (no local key,
+    /// no systemd drop-in that widens the system call filter, no TLS switch).
+    #[test]
+    fn enable_in_a_build_without_sensors_writes_nothing() {
+        let d = std::env::temp_dir().join(format!("tyrosd-nosensor-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let dd = d.to_str().unwrap();
+        let e = ebpf_cli(dd, "enable", args()).unwrap_err().to_string();
+        assert!(e.contains("contains no sensors"), "{e}");
+        let e = tls_cli(dd, "enable", true, true, false, false, None, None, None).unwrap_err().to_string();
+        assert!(e.contains("contains no sensors"), "{e}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing may be written");
+        let _ = std::fs::remove_dir(&d);
+    }
+}
+
+/// A TLS finding (the subset of `tyrosd_tls::supervisor::outgoing`) as a detection: the rule name `tls.<target>.<kind>` is the one the central
+/// server files as a trial hit (`detect:tls_web_attack`). Method, path without parameters (secret-like segments masked), source address,
+/// status - nothing of the request itself.
+fn tls_detection(f: &serde_json::Value) -> Option<pb::Detection> {
+    // the same sanitising as when queuing (a finding that does not follow the rule grammar is not sent at all)
+    let f = &tyrosd_tls::supervisor::outgoing(f)?;
+    let rule = f.get("rule")?.as_str()?.to_string();
+    let g = |k: &str| f.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let path = tyrosd_core::chainwire::scrub_path(&tyrosd_tls::supervisor::safe_path(g("path")));
+    let (method, target) = (tyrosd_core::chainwire::scrub(g("method"), 8), tyrosd_core::chainwire::scrub(g("target"), 40));
+    let status = f.get("status").and_then(|x| x.as_u64()).map(|s| format!(" -> {s}")).unwrap_or_default();
+    let ip = g("ip").parse::<std::net::IpAddr>().map(|a| a.to_string()).unwrap_or_default();
+    Some(pb::Detection {
+        title: "Attack pattern in an encrypted web request (trial)".into(),
+        severity: "medium".into(),
+        detail: format!("{} {}{}{}
+where: {}", method, path, status, if ip.is_empty() { String::new() } else { format!(" from {ip}") }, target),
+        key: format!("tls:{rule}:{ip}"),
+        rule,
+        ..Default::default()
+    })
+}
+
+fn push_chain_report(sp: &Arc<Spool>, r: tyrosd_core::chain::Report) {
+    let _ = sp.push(
+        tyrosd_core::now_ns(),
+        pb::envelope::Body::Detection(pb::Detection {
+            rule: "chain".into(),
+            severity: r.severity.into(),
+            title: r.title,
+            detail: r.detail,
+            key: format!("chain:{}", r.id),
+            chain: r.json,
+            ..Default::default()
+        }),
+    );
+}
+
+#[cfg(test)]
+mod build_flag_tests {
+    use super::*;
+
+    #[test]
+    fn manual_update_knows_the_build() {
+        // `main()` sets the flag first, so the CLI branch `update` sees the same value as the service
+        update::set_sensor_build(!cfg!(feature = "ebpf"));
+        init_build();
+        assert_eq!(update::sensor_build(), cfg!(feature = "ebpf"));
+    }
+}
+
+#[cfg(test)]
+mod tls_detection_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn f() -> serde_json::Value {
+        json!({"rule":"tls.body.sqli","target":"body","method":"POST","path":"/reset/482913?token=SECRETSECRET1","ip":"203.0.113.9","status":200,"ts":5})
+    }
+
+    /// 0.9.21 review (test 5): path with `?token=`, `/reset/<token>`, invalid address, control characters
+    #[test]
+    fn a_finding_becomes_a_detection_without_secrets_or_control_characters() {
+        let d = tls_detection(&f()).expect("detection");
+        assert_eq!(d.rule, "tls.body.sqli");
+        assert!(d.detail.contains("POST /reset/* -> 200 from 203.0.113.9"), "{}", d.detail);
+        assert!(!d.detail.contains("482913") && !d.detail.contains("SECRET"), "{}", d.detail);
+        assert_eq!(d.key, "tls:tls.body.sqli:203.0.113.9");
+        // long token in the path, query with credentials, user name with a dot
+        let mut g = f();
+        g["path"] = json!("/reset/AbCdEfGh0123456789AbCdEfGh0123456789/profil/anna.meier?password=hunter2");
+        let d = tls_detection(&g).unwrap();
+        assert!(!d.detail.contains("AbCdEf") && !d.detail.contains("anna") && !d.detail.contains("hunter2"), "{}", d.detail);
+        // invalid address: no `from`, no echo of the text
+        let mut g = f();
+        g["ip"] = json!("not-an-ip\nfrom 1.2.3.4");
+        let d = tls_detection(&g).unwrap();
+        assert!(!d.detail.contains("from") && !d.detail.contains("1.2.3.4") && d.key == "tls:tls.body.sqli:", "{:?} {}", d.detail, d.key);
+        // control characters in method and target
+        let mut g = f();
+        g["method"] = json!("PO\u{0}ST\r\nX");
+        g["target"] = json!("bo\u{1b}[31mdy");
+        let d = tls_detection(&g).unwrap();
+        assert!(d.detail.lines().count() == 2, "{:?}", d.detail);
+        assert!(d.detail.chars().all(|c| !c.is_control() || c == '\n'), "{:?}", d.detail);
+        // a rule outside the grammar of the central server is not sent
+        let mut g = f();
+        g["rule"] = json!("tls.a.b.c");
+        assert!(tls_detection(&g).is_none());
+        g["rule"] = json!("chain");
+        assert!(tls_detection(&g).is_none());
     }
 }

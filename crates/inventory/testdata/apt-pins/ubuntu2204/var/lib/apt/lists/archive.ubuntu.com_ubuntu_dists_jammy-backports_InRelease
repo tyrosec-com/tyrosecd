@@ -1,0 +1,7 @@
+Origin: Ubuntu
+Label: Ubuntu
+Suite: jammy-backports
+Version: 22.04
+Codename: jammy
+NotAutomatic: yes
+ButAutomaticUpgrades: yes

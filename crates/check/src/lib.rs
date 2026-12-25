@@ -29,6 +29,7 @@ pub mod svcconf;
 pub mod system;
 pub mod timeline;
 pub mod web;
+pub mod webperm;
 pub mod webconf;
 pub mod webhard;
 pub mod wordpress;
@@ -291,6 +292,7 @@ pub fn run(mut cfg: CheckConfig) -> Report {
     web::check(&mut ctx);
     persistence::check(&mut ctx);
     rootexec::check(&mut ctx);
+    webperm::check(&mut ctx);
     system::check(&mut ctx);
     webhard::check_all(&mut ctx);
     exposure::check_tools(&mut ctx);

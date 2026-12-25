@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tyrosec.com/schema/chain-v1.schema.json",
+  "title": "tyrosec.chain/1",
+  "description": "Attack/process chain of one incident, as the agent sends it in Detection.chain (UTF-8 JSON, at most 16384 bytes). Structured values only, no sentences: the central server translates kind/reason/source keys. Versioning: `schema` carries the major version; inside a major version fields are only added and receivers ignore fields they do not know. `outcome` is `succeeded` or `blocked` only when `outcome_by` names the evidence, else `unknown`. Every text value is already redacted by the agent (argv, query strings, secrets) and is scrubbed again on arrival.",
+  "type": "object",
+  "required": ["schema", "id", "t0", "sensor", "conf", "score", "lost", "truncated", "nodes", "edges", "gaps"],
+  "properties": {
+    "schema": {"const": "tyrosec.chain/1"},
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,64}$", "description": "stable per chain; the same id is sent again when the chain grows"},
+    "t0": {"type": "integer", "minimum": 1000000000000, "maximum": 4000000000000, "description": "epoch ms of the first node (node.t is relative to it)"},
+    "sensor": {"enum": ["on", "degraded", "off"], "description": "on = kernel sensors run; degraded = they lost events around this chain; off = minimal mode (web log and new files only). The state `none` (sensors never enabled on this host) is a statement of the central server when it shows a host; it is not part of the wire format and the ingest refuses it from an agent"},
+    "conf": {"type": "number", "minimum": 0, "maximum": 1, "description": "1.0 = exactly one request fits the first program start; lower = several could have caused it"},
+    "score": {"type": "integer", "minimum": 0, "maximum": 100000},
+    "lost": {"type": "integer", "minimum": 0, "maximum": 1000000000, "description": "kernel events lost around the chain (sensor ring full, rate limit)"},
+    "truncated": {"type": "integer", "minimum": 0, "maximum": 1000000000, "description": "nodes that did not fit (summarized in one node of kind `more`)"},
+    "nodes": {"type": "array", "minItems": 1, "maxItems": 24, "items": {"$ref": "#/$defs/node"}},
+    "edges": {"type": "array", "maxItems": 48, "items": {"$ref": "#/$defs/edge"}},
+    "gaps": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/gap"}}
+  },
+  "$defs": {
+    "node": {
+      "type": "object",
+      "required": ["id", "kind", "t", "t_prec", "source", "conf", "props", "outcome"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^n[0-9]{1,4}$", "description": "stable per chain: nodes are appended, never renumbered"},
+        "kind": {"enum": ["request", "process", "connection", "file", "login", "action", "alert", "more"]},
+        "t": {"type": "integer", "minimum": 0, "maximum": 604800000, "description": "ms after t0"},
+        "t_prec": {"enum": ["exact", "log", "scan", "inferred"], "description": "exact = kernel/fanotify time; log = access-log second raster, up to 3 s late; scan = periodic scan; inferred = derived from another event"},
+        "source": {"type": "string", "pattern": "^[a-z0-9_+.-]{1,32}$", "description": "where the node was observed: weblog, ebpf_exec, ebpf_exec_parent, ebpf_connect, fim, action_result, auth, agent"},
+        "conf": {"type": "number", "minimum": 0, "maximum": 1, "description": "how sure that the node itself happened (not how sure it belongs to the chain: that is the edge's conf)"},
+        "phase": {"type": "string", "pattern": "^TA[0-9]{4}$", "description": "MITRE ATT&CK tactic id (actions: the tactic of the step they answer)"},
+        "mitre": {"type": "string", "pattern": "^T[0-9]{4}(\\.[0-9]{3})?$", "description": "ATT&CK technique"},
+        "props": {"$ref": "#/$defs/props"},
+        "outcome": {"enum": ["blocked", "succeeded", "unknown"]},
+        "outcome_by": {"type": "string", "pattern": "^[a-z0-9_+.-]{1,32}$", "description": "evidence of a non-unknown outcome: http_status, kernel_exec, fim_create, action_result"}
+      }
+    },
+    "props": {
+      "type": "object",
+      "additionalProperties": false,
+      "maxProperties": 16,
+      "description": "at most 16 keys; strings are redacted and bounded",
+      "properties": {
+        "method": {"type": "string", "maxLength": 8},
+        "path": {"type": "string", "maxLength": 300, "description": "request path WITHOUT query string, or file path"},
+        "ip": {"type": "string", "maxLength": 64, "description": "visitor or destination address (personal data: redacted after 90 days)"},
+        "status": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "size": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "pid": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "ppid": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "uid": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "comm": {"type": "string", "maxLength": 64},
+        "exe": {"type": "string", "maxLength": 300},
+        "argv": {"type": "string", "maxLength": 300, "description": "arguments after argv[0], redacted, at most 300 characters"},
+        "container": {"type": "string", "maxLength": 64, "description": "first 12 characters of the container id"},
+        "port": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "proto": {"type": "string", "maxLength": 8},
+        "op": {"type": "string", "maxLength": 64},
+        "role": {"type": "string", "maxLength": 64},
+        "partial": {"type": "boolean", "description": "only known from the child's parent fields"},
+        "action": {"type": "string", "maxLength": 64},
+        "target": {"type": "string", "maxLength": 300},
+        "result": {"type": "string", "maxLength": 8},
+        "affects": {"type": "string", "maxLength": 8, "description": "new | existing | both"},
+        "mode": {"type": "string", "maxLength": 64},
+        "user": {"type": "string", "maxLength": 64},
+        "session_pid": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "writer_pid": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "n": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "kind `more`: number of nodes left out"},
+        "phase_note": {"type": "string", "maxLength": 64},
+        "redacted": {"type": "boolean"}
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": ["from", "to", "type", "conf", "source"],
+      "properties": {
+        "from": {"type": "string", "pattern": "^n[0-9]{1,4}$"},
+        "to": {"type": "string", "pattern": "^n[0-9]{1,4}$"},
+        "type": {"enum": ["spawns", "triggers", "connects", "writes", "executes", "requests", "follows", "blocks", "authenticates"], "description": "spawns/connects/writes with kernel or fanotify evidence; triggers/follows by time window only; requests by path match; blocks = a measure concerns the step"},
+        "conf": {"type": "number", "minimum": 0, "maximum": 1, "description": ">= 0.95 observed; 0.7-0.9 time window plus path/writer; < 0.7 time only. Never read as proof."},
+        "source": {"type": "string", "pattern": "^[a-z0-9_+.-]{1,32}$", "description": "ebpf_exec, ebpf_connect, fanotify_pid (writer pid known to the chain), fanotify_lineage (writer found by name and parents), path_match, timing, action_result"}
+      }
+    },
+    "gap": {
+      "type": "object",
+      "required": ["between", "reason"],
+      "properties": {
+        "between": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "string", "pattern": "^n[0-9]{1,4}$"}, "description": "nodes around the missing piece (one id: after that node)"},
+        "reason": {"enum": ["sensor_lost", "no_writer_pid", "writer_not_in_chain", "no_sensor", "log_delay", "ambiguous_request", "file_origin_unknown", "parent_unknown", "truncated"]}
+      }
+    }
+  }
+}

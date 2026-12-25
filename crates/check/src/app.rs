@@ -53,6 +53,10 @@ pub struct App {
     /// WordPress only: `ok` | `missing` | `unknown` – the database named in `wp-config.php` exists in the local server's data folder (A2-3)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_state: Option<String>,
+    /// 0.9.21: host names of the websites whose document root is this app (from the web server configuration: `server_name`/`ServerName`
+    /// + `ServerAlias` of the `server`/`VirtualHost` block with this `root`), at most 10 of at most 253 characters. Empty = unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vhosts: Vec<String>,
 }
 
 /// Maximum walk depth below a webroot
@@ -207,7 +211,7 @@ fn existing(root: &Path, rel: &[&str]) -> Vec<String> {
 
 fn app(kind: &str, version: String, root: &Path, media: &[&str], cache: &[&str]) -> App {
     let plugins = crate::plugins::collect(kind, root);
-    App { kind: kind.into(), version, root: root.to_string_lossy().into_owned(), media: existing(root, media), cache: existing(root, cache), plugins, installed: None, edition: None, version_src: None, security_plugin: None, db_state: None }
+    App { kind: kind.into(), version, root: root.to_string_lossy().into_owned(), media: existing(root, media), cache: existing(root, cache), plugins, installed: None, edition: None, version_src: None, security_plugin: None, db_state: None, vhosts: Vec::new() }
 }
 
 fn wp_version(root: &Path) -> String {

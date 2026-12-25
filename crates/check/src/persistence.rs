@@ -61,9 +61,21 @@ pub fn key_fingerprint(line: &str) -> Option<(String, String, String)> {
     Some((ktype, format!("SHA256:{fp}"), format!("{comment}{opts}")))
 }
 
+/// Is the password of the account locked? From the text of `/etc/shadow` (only the second field is looked at, hashes are not
+/// kept): a field starting with `!` or `*` (also `!!`, `*LK*`) is locked. `None`: no shadow text or no entry for the name.
+pub fn password_locked(shadow: Option<&str>, name: &str) -> Option<bool> {
+    shadow?.lines().find_map(|l| {
+        let mut f = l.splitn(3, ':');
+        (f.next() == Some(name)).then(|| f.next().is_some_and(|h| h.starts_with('!') || h.starts_with('*')))
+    })
+}
+
 pub fn check(ctx: &mut Ctx) {
     let skipped0 = tyrosd_core::fsutil::skipped();
     let us = users(ctx);
+    // read only when a system account has a login shell (rare): the file is not opened on normal servers
+    let needs_shadow = us.iter().any(|u| u.uid > 0 && u.uid < 1000 && !(u.shell.ends_with("nologin") || u.shell.ends_with("false") || u.shell.is_empty() || u.shell.ends_with("sync")));
+    let shadow = needs_shadow.then(|| tyrosd_core::fsutil::safe_read_head(ctx.p("/etc/shadow"), tyrosd_core::fsutil::CONFIG_MAX).map(|x| x.0)).flatten();
     // users
     for u in &us {
         if u.uid == 0 && u.name != "root" {
@@ -73,8 +85,22 @@ pub fn check(ctx: &mut Ctx) {
         if login {
             ctx.confirm("login_user", ctx.p("/etc/passwd"), format!("{} (uid {}, {})", u.name, u.uid, u.shell));
             if u.uid > 0 && u.uid < 1000 && !["sync", "halt", "shutdown"].contains(&u.name.as_str()) {
-                let sev = if ["www-data", "nginx", "apache", "nobody", "mysql", "redis"].contains(&u.name.as_str()) { Severity::High } else { Severity::Low };
-                ctx.add(sev, Category::Persistence, "system_user_shell", format!("System user with login shell: {}", u.name), Some(ctx.p("/etc/passwd")), Some(u.shell.clone()));
+                let mut sev = if ["www-data", "nginx", "apache", "nobody", "mysql", "redis"].contains(&u.name.as_str()) { Severity::High } else { Severity::Low };
+                // 0.9.19 (real case: `mysql:x:996:1001::/home/mysql:/bin/sh`): password locked and no home folder - nobody
+                // can log in with a password or a key from the home folder; stays a note (low), the status is in the detail
+                let locked = password_locked(shadow.as_deref(), &u.name);
+                let home_missing = u.home.is_empty() || !std::path::Path::new(&ctx.p(&u.home)).exists();
+                if locked == Some(true) && home_missing {
+                    sev = Severity::Low;
+                }
+                let pw = match locked {
+                    Some(true) => "password locked",
+                    Some(false) => "password set or empty",
+                    None => "password status not readable",
+                };
+                let home = if home_missing { "home folder missing" } else { "home folder exists" };
+                ctx.add(sev, Category::Persistence, "system_user_shell", format!("System user with login shell: {}", u.name), Some(ctx.p("/etc/passwd")),
+                    Some(format!("{}; {pw}; {home}", u.shell)));
             }
         }
     }
@@ -452,7 +478,11 @@ fn modules(ctx: &mut Ctx) {
     if dep.is_none() {
         ctx.report.notes.push("Kernel modules checked by taint flags only (module directory not readable)".into());
     }
-    let (unknown, foreign) = module_findings(dep.as_deref(), &builtin, &loaded);
+    // 0.9.19: live patch modules of the distribution (Canonical Livepatch `lkp_*`, kpatch) - only with their client installed
+    let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let source = |p: &str| std::path::Path::new(p).exists();
+    let lp = |name: &str| livepatch_module(name, osrelease.trim(), &source);
+    let (unknown, foreign) = module_findings_lp(dep.as_deref(), &builtin, &loaded, &lp);
     for (name, line) in unknown {
         ctx.add(Severity::High, Category::Persistence, "kmod_unknown", format!("Loaded kernel module without a file in the module directory: {name}"), None, Some(line.chars().take(160).collect()));
     }
@@ -464,7 +494,36 @@ fn modules(ctx: &mut Ctx) {
 /// Loaded modules → (without a file in the module directory: (name, /proc/modules line); out-of-tree or unsigned
 /// (taint `O`/`E`) but known). Without `modules.dep` (`dep = None`) only the taint flags count: every `O`/`E` module is
 /// listed for confirmation – a rootkit built outside the kernel tree carries `O` as well.
+#[cfg(test)]
 fn module_findings(dep: Option<&str>, builtin: &str, proc_modules: &str) -> (Vec<(String, String)>, Vec<String>) {
+    module_findings_lp(dep, builtin, proc_modules, &|_| false)
+}
+
+/// Is this a live patch module of a client that is installed on this host? Never decided by the name alone:
+/// - Canonical Livepatch: `lkp_<Distro>_<running kernel version with underscores>_<build>` (`lkp_Ubuntu_5_4_0_244_264_generic_123`
+///   for kernel `5.4.0-244-generic`) AND the client (`/var/snap/canonical-livepatch` or `/snap/canonical-livepatch`),
+/// - kpatch: `kpatch_*`/`kpatch-*` AND `/var/lib/kpatch` or the `kpatch` program.
+/// `source` tells whether a path exists. A module that only looks like one stays unknown (high).
+pub fn livepatch_module(name: &str, osrelease: &str, source: &dyn Fn(&str) -> bool) -> bool {
+    // a real live patch registers itself with the kernel: `/sys/kernel/livepatch/<module>` (a plain rootkit module does not)
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') || !source(&format!("/sys/kernel/livepatch/{name}")) {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("lkp_") {
+        let ver: String = osrelease.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        // the distribution word, then the version of the running kernel (release string without the flavour is enough)
+        let after_distro = rest.split_once('_').map(|x| x.1).unwrap_or("");
+        let base = ver.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
+        let kernel_matches = !base.is_empty() && after_distro.strip_prefix(base).is_some_and(|r| r.starts_with('_'));
+        return kernel_matches && (source("/var/snap/canonical-livepatch") || source("/snap/canonical-livepatch"));
+    }
+    if name.starts_with("kpatch_") || name.starts_with("kpatch-") {
+        return source("/var/lib/kpatch") || source("/usr/sbin/kpatch") || source("/usr/bin/kpatch");
+    }
+    false
+}
+
+fn module_findings_lp(dep: Option<&str>, builtin: &str, proc_modules: &str, livepatch: &dyn Fn(&str) -> bool) -> (Vec<(String, String)>, Vec<String>) {
     let norm = |s: &str| -> String {
         let b = s.rsplit('/').next().unwrap_or(s);
         b.split(".ko").next().unwrap_or(b).replace('-', "_")
@@ -479,6 +538,8 @@ fn module_findings(dep: Option<&str>, builtin: &str, proc_modules: &str) -> (Vec
         let Some((name, flags)) = tyrosd_core::kmod::loaded(l).into_iter().next() else { continue };
         let tainted = flags.contains('O') || flags.contains('E');
         match &known {
+            // live patch of an installed client: not unknown, listed for confirmation like other modules from outside the tree
+            Some(k) if !k.contains(&name) && livepatch(&name) => foreign.push(name),
             Some(k) if !k.contains(&name) => unknown.push((name, l.to_string())),
             _ if tainted => foreign.push(name),
             _ => {}
@@ -573,6 +634,74 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHxhUwXi7CwcgL7Y0MQkKM6dTj8mGhPZJXH5R0Ws0f9J
         let (unknown, foreign) = module_findings(None, "", loaded);
         assert!(unknown.is_empty());
         assert_eq!(foreign, vec!["vboxdrv", "diamorphine"]);
+    }
+
+    /// 0.9.19 (real case): a system account with a login shell, locked password and no home folder is only a note;
+    /// with a password, a home folder or no readable shadow the old rating stays
+    #[test]
+    fn system_user_shell_with_locked_password_is_low() {
+        assert_eq!(password_locked(Some("mysql:!:19000::::::\nbob:$6$x:19000::::::\nsvc:*:1::::::\nold:!!:1::::::\n"), "mysql"), Some(true));
+        assert_eq!(password_locked(Some("bob:$6$x:19000::::::\n"), "bob"), Some(false));
+        assert_eq!(password_locked(Some("svc:*LK*:1::::::\n"), "svc"), Some(true));
+        assert_eq!(password_locked(Some("bob::1::::::\n"), "bob"), Some(false), "empty password is not locked");
+        assert_eq!(password_locked(Some("a:!:1\n"), "mysql"), None);
+        assert_eq!(password_locked(None, "mysql"), None);
+        let run = |shadow: Option<&str>, home: bool| {
+            let d = tempfile::tempdir().unwrap();
+            let r = d.path().to_str().unwrap().to_string();
+            std::fs::create_dir_all(format!("{r}/etc")).unwrap();
+            std::fs::write(format!("{r}/etc/passwd"), "root:x:0:0::/root:/bin/bash\nmysql:x:996:1001::/home/mysql:/bin/sh\nwww-data:x:33:33::/var/www:/bin/bash\n").unwrap();
+            if let Some(s) = shadow {
+                std::fs::write(format!("{r}/etc/shadow"), s).unwrap();
+            }
+            if home {
+                std::fs::create_dir_all(format!("{r}/home/mysql")).unwrap();
+            }
+            let cfg = crate::CheckConfig { sysroot: r, ..Default::default() };
+            let mut c = Ctx { cfg, report: Default::default(), pkgs: crate::pkg::PackageDb::load("/nonexistent-root"), verified: Default::default() };
+            check(&mut c);
+            c.report.findings.iter().filter(|f| f.check == "system_user_shell").map(|f| (f.title.clone(), f.severity)).collect::<Vec<_>>()
+        };
+        let sh = "mysql:!:19000::::::\nwww-data:*:19000::::::\n";
+        let got = run(Some(sh), false);
+        assert!(got.iter().any(|(t, s)| t.ends_with("mysql") && *s == Severity::Low), "{got:?}");
+        assert!(got.iter().any(|(t, s)| t.ends_with("www-data") && *s == Severity::Low), "no home at /var/www in the test root: {got:?}");
+        let got = run(Some(sh), true);
+        assert!(got.iter().any(|(t, s)| t.ends_with("mysql") && *s == Severity::High), "home exists: unchanged {got:?}");
+        let got = run(Some("mysql:$6$h:19000::::::\n"), false);
+        assert!(got.iter().any(|(t, s)| t.ends_with("mysql") && *s == Severity::High), "password set: unchanged {got:?}");
+        let got = run(None, false);
+        assert!(got.iter().any(|(t, s)| t.ends_with("mysql") && *s == Severity::High), "no shadow: unchanged {got:?}");
+    }
+
+    /// 0.9.19 (real case 16.12.): Canonical Livepatch module of the running kernel is no unknown module - but only with the client
+    /// installed and the matching kernel; a rootkit with a similar name stays unknown
+    #[test]
+    fn livepatch_modules_need_client_and_kernel() {
+        let dep = "kernel/fs/ext4/ext4.ko.zst:\n";
+        let loaded = "ext4 1069056 1 - Live 0x0 \n\
+                      lkp_Ubuntu_5_4_0_244_264_generic_123 16384 1 - Live 0x0 (OEK)\n\
+                      lkp_Ubuntu_5_4_0_999_1_generic_1 16384 1 - Live 0x0 (OEK)\n\
+                      kpatch_fix1 16384 1 - Live 0x0 (OEK)\n\
+                      diamorphine 16384 0 - Live 0x0 (OE)\n";
+        let none = |_: &str| false;
+        let canonical = |p: &str| p == "/var/snap/canonical-livepatch" || p.starts_with("/sys/kernel/livepatch/");
+        let names = |lp: &dyn Fn(&str) -> bool| module_findings_lp(Some(dep), "", loaded, lp).0.into_iter().map(|x| x.0).collect::<Vec<_>>();
+        // without any client every unknown module is reported (also the ones that look like live patches)
+        let lp = |n: &str| livepatch_module(n, "5.4.0-244-generic", &none);
+        assert_eq!(names(&lp).len(), 4);
+        // Canonical client present: only the patch of the running kernel is accepted, kpatch needs its own client
+        let lp = |n: &str| livepatch_module(n, "5.4.0-244-generic", &canonical);
+        assert_eq!(names(&lp), vec!["lkp_Ubuntu_5_4_0_999_1_generic_1", "kpatch_fix1", "diamorphine"]);
+        let (_, foreign) = module_findings_lp(Some(dep), "", loaded, &lp);
+        assert!(foreign.contains(&"lkp_Ubuntu_5_4_0_244_264_generic_123".to_string()), "listed for confirmation");
+        // kernel numbers must match completely, a longer number is another kernel
+        assert!(!livepatch_module("lkp_Ubuntu_5_4_0_2441_1_generic_1", "5.4.0-244-generic", &canonical));
+        assert!(livepatch_module("kpatch_fix1", "5.14.0-1.el9", &|p| p == "/var/lib/kpatch" || p.starts_with("/sys/kernel/livepatch/")));
+        // client directory and matching name are not enough: the module must be registered under /sys/kernel/livepatch
+        assert!(!livepatch_module("lkp_Ubuntu_5_4_0_244_264_generic_123", "5.4.0-244-generic", &|p| p == "/var/snap/canonical-livepatch"));
+        assert!(!livepatch_module("lkp_Ubuntu_5_4_0_244_1_generic_1/../x", "5.4.0-244-generic", &|_| true));
+        assert!(!livepatch_module("kpatchy", "5.14.0", &|_| true) && !livepatch_module("lkp_", "", &|_| true));
     }
 
     /// A2-5: hostile files in the persistence places (FIFO, device link, huge sparse file) neither hang nor fill the memory; the

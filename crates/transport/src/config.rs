@@ -74,6 +74,59 @@ pub struct AgentConfig {
     /// locally via `tyrosecd weblog add|remove` (0.9.14); read again by the running agent every 30 s
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weblogs: Vec<String>,
+    /// addresses the tyrosec exposure check requests from (0.9.19): requests from them to the check's catalog paths are the
+    /// operator's own check even when the access log has no User-Agent; changed by hand in agent.toml only
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside_probe_ips: Vec<String>,
+    /// 0.9.21: count the web traffic per website in 5-minute buckets (`WebStats`: status, methods, bytes, path kinds, referer kinds,
+    /// attack classes, visitors; no address, no URL, no referer text leaves the server). On by default; `web_stats = false` (or the
+    /// environment `TYROSD_WEB_STATS=0`) switches it off. Read again every 30 s.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub web_stats: bool,
+    /// 0.9.21: count bursts of `system.multicall` answers on `xmlrpc.php` as brute force (needs at least 5 answers of 601-7999 bytes from one
+    /// address within 10 minutes; exempts management tools and confirmed logins). Off by default until real answer sizes are measured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_xmlrpc_multicall: bool,
+    /// 0.9.21: the SSH session model (what a logged-in user did) may run when the central server releases it (`policy.session`). `false` =
+    /// never on this server. Default true; the central default is "off", so nothing changes until the central server asks for it.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub session: bool,
+    /// 0.9.21: packet counters (`NetCounters`): `counter` on the own drop rules of the table `inet tyrosec`, kernel TCP counters,
+    /// sums of the foreign drop rules. On by default; `net_counters = false` (or `TYROSD_NET_COUNTERS=0`) switches it off: no
+    /// counter is added, nothing is read.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub net_counters: bool,
+    /// 0.9.20 trial: evaluate web requests with the patterns derived from open rule sets and report hits to the central
+    /// server's trial phase (nothing is blocked). Off by default; changed by hand in agent.toml only, read again every 30 s.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_oss: bool,
+    /// Groups of the trial patterns that are evaluated (only with `web_oss = true`). Empty = default: `exploit`, `traversal`,
+    /// `scanner`, `rfi`, `xss`. `sqli`, `rce` and `php` only when named here (they need supervision: operator words, GraphQL, OData and
+    /// shell words in harmless requests); `protocol`, `webshell`, `generic` likewise. `all` = every group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_oss_groups: Vec<String>,
+    /// reverse proxies/CDNs in front of the web server whose forwarded client address (extra log field) the agent may trust
+    /// (blocking plan S0; IPs or CIDR networks; by hand in agent.toml only – a header from anywhere else is ignored)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
+    /// addresses/networks the HTTP block (`block_http`) never blocks, in addition to the automatic protection (admin logins of
+    /// the last 30 days, resolvers, central server, private networks); by hand in agent.toml only
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_allow: Vec<String>,
+    /// HTTP block (`block_http`) really blocks. false (default) = "shadow": every action is checked and answered with
+    /// "shadow: would block …", nothing is changed in the firewall. Only effective when the action is enabled locally.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http_block_enforce: bool,
+    /// HTTP block additionally in the `prerouting` hook (ports published by Docker bypass `input`); lab proof first
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http_block_docker: bool,
+    /// longest HTTP block in days (1–30, default 7); the central server cannot ask for more
+    #[serde(default = "default_max_block_days")]
+    pub max_block_days: u32,
+}
+
+fn default_max_block_days() -> u32 {
+    7
 }
 
 fn default_update_sources() -> Vec<String> {
@@ -86,6 +139,10 @@ fn default_inventory_interval() -> u64 {
 
 fn default_safe_after() -> u64 {
     10
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 fn default_true() -> bool {
@@ -201,5 +258,36 @@ mod server_tests {
         let back: AgentConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back.weblogs, vec!["/opt/web/logs/access_log".to_string()]);
         assert_eq!(back.actions, vec!["block_ip".to_string()]);
+    }
+
+    /// 0.9.21: both counters default on and are not written while on
+    #[test]
+    fn web_stats_and_net_counters_default_on() {
+        let c: AgentConfig = toml::from_str("server = \"https://ingest.example.org\"
+").unwrap();
+        assert!(c.web_stats && c.net_counters);
+        let t = toml::to_string_pretty(&c).unwrap();
+        assert!(!t.contains("web_stats") && !t.contains("net_counters"), "{t}");
+        let c: AgentConfig = toml::from_str("server = \"https://ingest.example.org\"
+web_stats = false
+net_counters = false
+").unwrap();
+        assert!(!c.web_stats && !c.net_counters);
+        let t = toml::to_string_pretty(&c).unwrap();
+        assert!(t.contains("web_stats = false") && t.contains("net_counters = false"), "{t}");
+    }
+
+    /// 0.9.20 trial: `web_oss` is off and `web_oss_groups` empty (= safe default groups) unless set by hand; neither is written when unset
+    #[test]
+    fn web_oss_defaults_and_groups() {
+        let c: AgentConfig = toml::from_str("server = \"https://ingest.example.org\"\n").unwrap();
+        assert!(!c.web_oss && c.web_oss_groups.is_empty());
+        let t = toml::to_string_pretty(&c).unwrap();
+        assert!(!t.contains("web_oss"), "{t}");
+        let c: AgentConfig = toml::from_str("server = \"https://ingest.example.org\"\nweb_oss = true\nweb_oss_groups = [\"xss\", \"sqli\"]\n").unwrap();
+        assert!(c.web_oss);
+        assert_eq!(c.web_oss_groups, vec!["xss".to_string(), "sqli".to_string()]);
+        let back: AgentConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(back.web_oss_groups, c.web_oss_groups);
     }
 }

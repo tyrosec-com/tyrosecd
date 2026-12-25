@@ -1,0 +1,6 @@
+Origin: Debian
+Label: Debian
+Suite: stable
+Version: 13.8
+Codename: trixie
+No-Support-for-Architecture-all: Packages

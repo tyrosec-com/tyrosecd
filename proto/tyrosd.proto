@@ -7,6 +7,12 @@
 //   POST /v1/batch      Batch         → BatchAck         (mTLS, CN = Host-ID)
 //   POST /v1/heartbeat  Heartbeat     → HeartbeatAck     (mTLS)
 // Hash chain: Envelope.prev_hash = SHA-256 of the encoded preceding envelope.
+//
+// Sync state: protocol version stays 1 (additive fields only; proto3 receivers skip unknown fields).
+// Level with agent/crates/proto/src/lib.rs of feature/0920-agent-fixes (2026-12-21), extended by the FROZEN 0.9.21
+// CONTRACT (V0, see the end of this file). Tag numbers marked 0.9.21 are final; nobody re-numbers them.
+// Rule for all 0.9.21 fields: 0 / "" / empty repeated = "not sent" for old agents; a real zero is only valid together
+// with the state field of the message (state "ok"). The central server never turns "not sent" into 0.
 syntax = "proto3";
 package tyrosd.v1;
 
@@ -31,6 +37,9 @@ message Envelope {
     InventoryReport inventory = 16;
     Detection detection = 17;   // detection in the agent (reverse shell, web server shell, mining/spam)
     ActionResult action_result = 18;   // result of an action (restore, quarantine, block_ip, unblock_ip)
+    SshApproval ssh_approval = 19;     // since 0.9.0: SSH login waiting for approval on a paired phone
+    SessionReport session_report = 20; // 0.9.21: course of an SSH session (programs, sudo, persistence, files); policy.session
+    WebStats web_stats = 21;           // 0.9.21: web counters per vhost and 5-minute bucket (no IP, no URL, no referer text)
   }
 }
 
@@ -60,8 +69,10 @@ message MetricPoint {
   int64 ts_ns = 1; float cpu_pct_avg = 2; float cpu_pct_max = 3; float load1 = 4;
   uint64 mem_total = 5; uint64 mem_used = 6; uint64 swap_total = 7; uint64 swap_used = 8;
   uint64 net_rx_bps = 9; uint64 net_tx_bps = 10; repeated DiskUsage disks = 11; float steal_pct = 12; uint32 procs = 13;
-  // 14-17: PSI, top processes; 18: traffic per port
+  float psi_cpu = 14; float psi_mem = 15; float psi_io = 16;   // -1 = not available
+  repeated TopProc top = 17;
   repeated PortTraffic ports = 18;
+  NetCounters net = 19;   // 0.9.21: firewall / kernel drop counters (absent = agent too old or switched off)
 }
 message DiskUsage { string mount = 1; uint64 total = 2; uint64 used = 3; uint64 inodes_total = 4; uint64 inodes_used = 5; }
 
@@ -73,6 +84,15 @@ message LoginEvent {
   string method = 6; string key_type = 7; string key_fp = 8; uint32 count = 9; bool invalid_user = 10; int64 first_ts_ns = 11;
   // since 0.9.15: the user typed a password (method password, or keyboard-interactive via PAM without a one-time-code module)
   bool password = 12;
+  // since 0.9.20 (chain/1, L5): PID of the sshd session process named in the log line (0 = unknown); joins a login to the shell it started
+  uint32 session_pid = 13;
+  // 0.9.21 session identity (old agent / no audit id: ses = 0 and the other five are meaningless):
+  uint64 ses = 14;          // kernel audit session id (/proc/<pid>/sessionid); 0 = unknown. Session key: (boot_id, ses)
+  int64 auid = 15;          // login uid (/proc/<pid>/loginuid); only valid if ses != 0 (auid 0 = root is a real value)
+  string tty = 16;          // "pts/0", "notty"; at most 16 bytes [A-Za-z0-9/_-]
+  int64 close_ts_ns = 17;   // 0 = open or end unknown; a second LoginEvent (same boot_id+ses, success=true, count=0) reports the end
+  string end_reason = 18;   // exit | disconnect | timeout | killed | reboot | unknown ("" = not closed)
+  string boot_id = 19;      // /proc/sys/kernel/random/boot_id without dashes (32 hex); audit session ids restart at every boot
 }
 
 message Heartbeat { uint64 last_seq = 1; uint64 spool_bytes = 2; uint64 spool_items = 3; string backend = 4; string agent_version = 5; uint64 uptime_s = 6; uint64 rss_kb = 7; repeated string actions = 8;
@@ -83,17 +103,117 @@ message Heartbeat { uint64 last_seq = 1; uint64 spool_bytes = 2; uint64 spool_it
   // agent health (since 0.9.12): process starts seen / without command line / not evaluated, peak memory, panics
   // isolated in parsers, sensor restarts, sensors stalled right now (comma-separated)
   uint64 exec_total = 16; uint64 exec_no_cmdline = 17; uint64 exec_queue_full = 18; uint64 rss_peak_kb = 19;
-  uint64 panics = 20; uint64 sensor_restarts = 21; string sensors_stalled = 22; }
+  uint64 panics = 20; uint64 sensor_restarts = 21; string sensors_stalled = 22;
+  // since 0.9.17: wall clock (ms); since 0.9.19: process starts without command line whose process was already gone
+  uint64 clock_ms = 23; uint64 exec_gone = 24; }
 message HeartbeatAck { uint32 interval_s = 1; string update_version = 2; string update_base = 3; bool run_check = 4; repeated Action actions = 5;
   // current YARA rule pack and base URL (get.tyrosec.com/rules/<version>) – empty: none offered
-  string rules_version = 6; string rules_base = 7; }
+  string rules_version = 6; string rules_base = 7;
+  // since 0.8.0: central policy as JSON {"exec_guard":"off|shadow|enforce"}; 0.9.21 adds {"session":"off|notable|full"}
+  // (default "off" until the central server releases it; applies only together with the local key of each measure)
+  string policy = 8;
+  repeated ApprovalReply approvals = 9;   // since 0.9.0: decisions on SSH approvals
+  repeated PairedDevice devices = 10;     // since 0.9.0: phones of the account (trusted after local confirmation)
+}
+message SshApproval { string id = 1; string user = 2; string rhost = 3; string tty = 4; int64 requested_at = 5; }
+message ApprovalReply { string id = 1; bool allow = 2; string device_fp = 3; int64 signed_at = 4; bytes signature = 5; }
+message PairedDevice { string fp = 1; string name = 2; bytes public_key = 3; }
 // actions only if enabled locally (tyrosecd actions enable)
 message Action { uint64 id = 1; string kind = 2; string path = 3; string ip = 4; uint32 duration_s = 5; bytes content_zstd = 6; bytes content_hash = 7; uint32 mode = 8; string params = 9; }   // params: JSON (decoy: values, never file content)
-message ActionResult { uint64 id = 1; bool ok = 2; string message = 3; }
+message ActionResult { uint64 id = 1; bool ok = 2; string message = 3;
+  // since 0.9.20 (chain/1, L8): what the measure reaches: "new" (only later attempts), "existing" (what already runs), "both"; empty = not stated
+  string affects = 4;
+}
 message PortTraffic { uint32 port = 1; string dir = 2; uint64 rx_bytes = 3; uint64 tx_bytes = 4; uint32 conns = 5; }
 message InventoryReport { bytes json_zstd = 1; }   // JSON: services, processes, listeners, firewall
 
 // Additions 2026-11-15 (stage C)
 // MetricPoint: float psi_cpu = 14; float psi_mem = 15; float psi_io = 16; repeated TopProc top = 17;
 message TopProc { string comm = 1; float cpu_pct = 2; uint64 rss_kb = 3; uint32 pid = 4; }
-message Detection { string rule = 1; string severity = 2; string title = 3; string detail = 4; uint32 pid = 5; string exe = 6; repeated string proc_chain = 7; string key = 8; }
+message Detection { string rule = 1; string severity = 2; string title = 3; string detail = 4; uint32 pid = 5; string exe = 6; repeated string proc_chain = 7; string key = 8;
+  // since 0.9.20 (chain/1): attack chain as JSON (schema tyrosec.chain/1, UTF-8, at most 16 KB); empty = none. Trial/opt-in only.
+  string chain = 9;
+}
+// 0.9.21 TLS findings (NO new field; format as built in feature/0921-schnell, commit c0b17c1e, A4): Detection.rule = "tls.<target>.<kind>"
+// (lower case [a-z0-9._], at most 64; e.g. "tls.body.sqli"), severity "medium", title fixed, key = "tls:<rule>:<ip>",
+// detail = "<METHOD> <path without query, secret-like segments masked>[ -> <status>][ from <ip>]<LF>where: <target>" (LF = line feed).
+// Sent only if the central policy of the server is on AND the notice is confirmed (tls.ack); at most 120 per hour. NEVER: excerpt, match hash,
+// host name / SNI, headers, body. The ingest files "tls.*" as a trial hit (rule_shadow, detect:tls_web_attack), never as an alert;
+// the central server shows only counts per rule (no path, no address in the map document).
+
+
+// ===== 0.9.21 CONTRACT (V0, frozen 2026-12-21) =====
+
+// Envelope.body = 21: web traffic of one closed 5-minute bucket (one message per bucket; at most 3 buckets are open).
+// Limits: at most 32 vhosts + "_other", at most 16 cls entries per vhost, encoded at most 16 KB (else the agent folds vhosts into "_other").
+// Off switches: agent env TYROSD_WEB_STATS=0 (module not started, nothing sent); ingest env TYROSD_WEB_STATS_ACCEPT=0 (discard).
+message WebStats {
+  int64 start_ts = 1;       // bucket start, Unix seconds, multiple of 300 (UTC)
+  uint32 span_s = 2;        // 300
+  uint64 lines_seen = 3;    // all log lines read in the bucket (incl. unparsable)
+  uint64 lines_parsed = 4;  // lines with status and method; sum of all vhost.req = lines_parsed
+  repeated WebVhost vh = 5;
+  string src_format = 6;    // combined | nginx_json | caddy_json | traefik_json | mixed | unknown
+  uint32 vh_folded = 7;     // vhosts folded into "_other" because of the limit
+  uint32 flags = 8;         // bit0 cpu guard tripped (bucket incomplete), bit1 late lines added to an older bucket
+  string state = 9;         // ok | format_unreadable | cpu_guard   ("ok" is the only state with valid zero counters)
+}
+message WebVhost {
+  string name = 1;          // lower case [a-z0-9._-], at most 253 bytes; "_other"; "_none" = log format has no host
+  uint64 req = 2;           // requests (log lines) of this vhost in the bucket
+  repeated uint32 st = 3;   // exactly 7: 2xx, 3xx, 401/403, 404, other 4xx, 5xx, other (1xx/unparsable). Sum = req
+  repeated uint32 meth = 4; // exactly 4: GET, POST, HEAD, other. Sum = req
+  uint64 bytes_out = 5;
+  uint32 uips = 6;          // distinct client addresses in the bucket (estimate from a 4096-bit bitmap; no address is sent)
+  repeated WebCls cls = 7;  // requests recognised as attack, by class; one request counts in at most one class; regular = req - sum(n)
+  repeated uint32 kind = 8; // exactly 6: page, asset, api, login, admin, other. Sum = req
+  repeated uint32 ref = 9;  // exactly 4: direct, search, external, empty. Sum = req. The referer text is never kept
+}
+message WebCls { string key = 1; uint32 n = 2; }   // key in {cred, sqli, xss, trav, cmd, code, tool, scan, upl} (ids of the attack map)
+
+// MetricPoint.net = 19: cumulative counters (since rule creation / boot). The ingest builds hourly differences; a value below the
+// last one or a changed epoch = reset (the difference is not negative and not counted).
+// Off switches: agent.toml net_counters=false / env TYROSD_NET_COUNTERS=0; ingest env TYROSD_NET_ACCEPT=0.
+message NetCounters {
+  uint64 own_drop_pkts = 1;        // packets dropped by own rules (nft counter in table inet tyrosec)
+  uint64 own_web_drop_pkts = 2;    // of these: rules of kind block_http (own_web <= own)
+  uint64 policy_drop_pkts = 3;     // packets dropped by foreign rules / policy DROP (nft, iptables-save -c)
+  uint64 tcp_out_rsts = 4;         // /proc/net/snmp Tcp.OutRsts
+  uint64 tcp_attempt_fails = 5;    // Tcp.AttemptFails
+  uint64 udp_no_ports = 6;         // Udp.NoPorts
+  uint64 epoch = 7;                // changes when counters restart (own rules rebuilt, boot); 0 = not sent
+  string own_state = 8;            // ok | no_rules | unsupported | off   (value fields of a state other than ok are 0 and ignored)
+  string policy_state = 9;         // ok | unsupported | off | no_permission
+  string snmp_state = 10;          // ok | unsupported | off
+}
+
+// Envelope.body = 20: course of one SSH session, key (boot_id, ses). Cumulative: a later report of the same session replaces an earlier
+// one if it has at least as many actions or final = true. Brakes: at most 60 messages per hour and host, at most 1000 actions per
+// session, at most 32 KB encoded. Default policy.session = "off" until the central server releases it.
+message SessionReport {
+  string boot_id = 1;
+  uint64 ses = 2;               // audit session id; 0 only with match = "ppid"
+  int64 auid = 3;
+  string tty = 4;
+  uint32 login_pid = 5;         // sshd session process (joins to events.meta session_pid)
+  int64 start_ts_ns = 6;
+  int64 end_ts_ns = 7;          // 0 = open / unknown
+  string end_reason = 8;        // same list as LoginEvent.end_reason
+  repeated SessionAction actions = 9;
+  uint32 dropped = 10;          // actions not sent (limit, size, queue)
+  bool actions_complete = 11;   // false if dropped > 0 or the audit id was lost
+  string match = 12;            // audit_id | ppid  (ppid = fallback without audit id, conf at most 70)
+  uint32 conf = 13;             // 0-100
+  bool final = 14;              // session closed, nothing more to come
+  string src_user = 15;         // login user (<= 64 bytes) for sessions without a LoginEvent join
+}
+message SessionAction {
+  int64 ts_ns = 1;
+  string kind = 2;      // exec | sudo | su | persist | file | net
+  uint32 pid = 3; uint32 ppid = 4; uint32 uid = 5;
+  string prog = 6;      // program path or name, at most 128 bytes
+  string cmd = 7;       // command line, scrubbed (ChainScrub rules), at most 512 bytes
+  string target = 8;    // file / persistence path, at most 256 bytes
+  string sub = 9;       // persist: authorized_keys | cron | systemd | rc_local | shell_rc | other; sudo/su: target user; file: op
+  uint32 flags = 10;    // bit0 cmd truncated, bit1 cmd redacted, bit2 writer pid from fanotify, bit3 inferred (no audit id)
+}

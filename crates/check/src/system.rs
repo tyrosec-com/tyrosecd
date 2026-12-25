@@ -236,6 +236,32 @@ fn copy_of_system_file(ctx: &Ctx, p: &str, m: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Running programs whose file lies below `/tmp/.mount_*`: (pid, exe path). Read once per scan, at most 200.
+fn appimage_procs_of(proc_dir: &str) -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(proc_dir) else { return out };
+    for e in rd.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+        if let Ok(exe) = std::fs::read_link(format!("{proc_dir}/{pid}/exe")) {
+            let exe = exe.to_string_lossy().into_owned();
+            if exe.starts_with("/tmp/.mount_") {
+                out.push((pid, exe));
+                if out.len() >= 200 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A file below the AppImage mount `root` is exempt only if a process runs from that mount and `proves(pid, exe)` accepts it
+pub fn appimage_file_exempt(root: &str, procs: &[(i32, String)], proves: &dyn Fn(i32, &str) -> bool) -> bool {
+    // at most 5 processes of the mount are asked (each proof reads that process's mount list)
+    let prefix = format!("{root}/");
+    procs.iter().filter(|(_, exe)| exe.starts_with(&prefix)).take(5).any(|(pid, exe)| proves(*pid, exe))
+}
+
 /// Inode → (PID, program, user ID) of all files in temporary directories that a running process has loaded
 /// (/proc/<pid>/maps). Java unpacks native libraries (jansi, JNA, Netty, Snappy, SQLite-JDBC) to /tmp or
 /// the service's private /tmp and loads them from there – real case: Elasticsearch, libjansi.so.
@@ -321,6 +347,8 @@ fn hidden_tmp_dir_kind(dir: &std::path::Path, name: &str) -> HiddenDir {
 fn tmp_exec(ctx: &mut Ctx) {
     let mut n_copies = 0u64;
     let mut mapped: Option<std::collections::HashMap<u64, (i32, String, u32)>> = None;
+    let mut appimage_procs: Option<Vec<(i32, String)>> = None;
+    let mut appimage_roots: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for t in TMP_DIRS {
         let base = ctx.p(t);
         for e in walkdir::WalkDir::new(&base).max_depth(6).follow_links(false).into_iter().flatten() {
@@ -341,6 +369,19 @@ fn tmp_exec(ctx: &mut Ctx) {
             let Ok(m) = e.metadata() else { continue };
             let mut head = [0u8; 4];
             let elf = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && &head == b"\x7fELF";
+            // 0.9.19 (real case: Collabora as AppImage): programs inside a really mounted AppImage (FUSE mount `/tmp/.mount_*`)
+            // are the AppImage's own files - the name alone is not enough. Only programs can become findings, so only they are
+            // asked; the answer is kept per mount (one proof per mount and run, not per file)
+            if (elf || m.mode() & 0o111 != 0) && m.mode() & 0o6000 == 0 && p.starts_with("/tmp/.mount_") && ctx.cfg.sysroot == "/" {
+                let root = p.split('/').take(3).collect::<Vec<_>>().join("/");
+                let ok = *appimage_roots.entry(root.clone()).or_insert_with(|| {
+                    let procs = appimage_procs.get_or_insert_with(|| appimage_procs_of("/proc"));
+                    appimage_file_exempt(&root, procs, &|pid, exe| tyrosd_core::trust::appimage_for(exe, Some(pid)))
+                });
+                if ok {
+                    continue;
+                }
+            }
             if (elf || m.mode() & 0o111 != 0) && copy_of_system_file(ctx, &p, &m) {
                 n_copies += 1;
                 continue;
@@ -840,6 +881,32 @@ fn ports(ctx: &mut Ctx) -> (Vec<Listener>, HashMap<u64, (i32, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AppImage exemption of files: a process of the right user must run from the mount; simulated `/proc/<pid>/mounts`
+    #[test]
+    fn appimage_files_need_a_process_of_the_mount_user() {
+        let root = "/tmp/.mount_AppXyz1";
+        let mounts = "AppXyz1 /tmp/.mount_AppXyz1 fuse.AppXyz1 ro,nosuid,nodev,relatime,user_id=33,group_id=33 0 0\n\
+                      fake /tmp/.mount_Other tmpfs rw 0 0\n";
+        let procs = vec![(100, format!("{root}/usr/bin/app")), (101, "/tmp/.mount_Other/x".to_string())];
+        // proof as `trust::appimage_for` does it, with the mounts text and the uid of the process given
+        let prove = |uid: u32| move |_pid: i32, exe: &str| tyrosd_core::trust::appimage_with(exe, mounts, Some(uid));
+        assert!(appimage_file_exempt(root, &procs, &prove(33)), "the user of the mount runs the program");
+        assert!(!appimage_file_exempt(root, &procs, &prove(1001)), "another user's process: user_id of the mount differs");
+        assert!(!appimage_file_exempt(root, &[], &prove(33)), "nobody runs from the mount");
+        // a directory named like a mount that is no FUSE mount, even with a process in it
+        assert!(!appimage_file_exempt("/tmp/.mount_Other", &procs, &prove(0)));
+        // load: with many processes in one mount that all fail the proof, at most 5 proofs (mount list reads) are made
+        let many: Vec<(i32, String)> = (0..500).map(|i| (1000 + i, format!("{root}/usr/bin/w{i}"))).collect();
+        let calls = std::cell::Cell::new(0);
+        assert!(!appimage_file_exempt(root, &many, &|_, _| {
+            calls.set(calls.get() + 1);
+            false
+        }));
+        assert_eq!(calls.get(), 5);
+        // a program in another mount does not vouch for this one; prefix confusion (`/tmp/.mount_AppXyz10`) neither
+        assert!(!appimage_file_exempt(root, &[(102, "/tmp/.mount_AppXyz10/bin/x".to_string())], &prove(33)));
+    }
 
     #[test]
     fn port_labels_by_process() {

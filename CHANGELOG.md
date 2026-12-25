@@ -3,6 +3,440 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.21
+Attack map data, session course, TLS findings and new detection checks. Strand A (data for the attack map): web traffic per website, packet counters, SSH session course, inventory additions. Every new part can be switched off on its own
+and fails open (a missing tool, permission or format never stops the agent); the new messages are additive (an older central server ignores them).
+- Web traffic (`WebStats`, new message 21): per website (host name from the log line, else the one website of the log file from the web server configuration
+  or the file name, else `_none`; at most 32 websites + `_other`) and 5-minute bucket: requests by status class, method, kind of path (page, asset, API,
+  login, admin, other), kind of referer (direct, search engine, external, none; the text is dropped), bytes, attack classes (from the existing detection),
+  and an estimate of the number of distinct visitors from a 4096-bit bitmap (no address, no URL leaves the server). Costs about 0.3-0.8 microseconds per
+  log line and under 100 KiB of memory; a CPU guard (3 %) marks a bucket as a lower bound. Off: `TYROSD_WEB_STATS=0` or `web_stats = false`.
+  Log formats: Combined/Common (as before, plus the referer), vhost_combined, and one JSON object per line (Caddy, Traefik, nginx `escape=json`);
+  the inventory shows per log file the format found and how many lines were understood (`web.formats`).
+- Packet counters (`MetricPoint.net`): the agent's own drop rules in `inet tyrosec` get a `counter` (rules written by an older agent are replaced in ONE atomic
+  nft call, only the own chain is touched, the blocks stay), the kernel's reset and no-port counters, and the sums of the foreign drop rules (policy DROP,
+  ufw, fail2ban, Docker, ...) read from `iptables-save -c` / `nft list ruleset` every 10 minutes (sums per category, no address). Off: `TYROSD_NET_COUNTERS=0` or
+  `net_counters = false` (no counter is added, nothing is read).
+- SSH session course (`SessionReport`, new message 20, plus `LoginEvent` fields 14-19): which programs a logged-in user started, `sudo`/`su` with the target user,
+  persistence places (authorized_keys, cron, systemd, rc.local, shell rc), file clean-up, from the login to the end of the session; found by the kernel audit
+  session id (fallback: the parent chain, marked as less certain). OFF by default: only when the central server releases it (`policy.session`) and `session = false`
+  is not set in agent.toml; `TYROSD_SESSION=0` always switches it off. Command lines are masked like the attack chains; limits: 1000 actions, 32 KiB, 60 reports per hour.
+- Inventory: `apps[].vhosts` (host names of the website an app serves), `containers[].image_ref` (Docker image name, tag, creation time), `firewall.counters`,
+  `egress_web` (numbers only), `chain_state`/`chain_dropped`, `ebpf.run` with `events_n`, `lost`, `gaps`, `agent.update_history` (last 10 update attempts, with the byte count)
+  and `agent.build` (standard | sensors).
+- Updates: a sensor build never turns into the standard build by itself. The update takes `tyrosecd-sensors-<arch>` from the same signed manifest; when the release has
+  none the update is HELD (state `held`, told once in 6 hours) and nothing is downloaded or replaced.
+- Admin login from a new source (`admin_login_new_source`, trial rule, severity info): a SUCCESSFUL admin authentication is recognised from the access log by the endpoint class
+  (Shopware `POST /api/oauth/token` 200; WordPress, Joomla, TYPO3, Magento, PrestaShop, Nextcloud and phpMyAdmin pages that only a signed-in session gets answered with 200)
+  and the source address is compared with a small list per website (256 addresses, 30 days, IPv6 as /64, no private or CDN addresses; state file `admin-sources.tsv`
+  in the data directory, mode 0600). The first 7 days after the first start only learn and never report. Kept: address, website, endpoint class, time - no user name, password,
+  URL, query or user agent. At most 20 reports per hour. Off: `TYROSD_ADMIN_SOURCES=0`. Costs well under 1 microsecond per log line.
+  Review fixes (22.12.2026): the alert says "signed-in session" (a 200 proves a session, not an administrator); only STRONG requests (token request, admin-only pages such as
+  `plugins.php`) count as evidence of a known administrator, never WordPress dashboard/profile pages, Nextcloud or phpMyAdmin; a source that hit two different applications or a
+  website that answers the same size for three kinds of requests (catch-all page) is never evidence. State format v2 (first seen, strong requests, applications, flag); the
+  state file and its folder must belong to the agent's user (no link, no group/other bits, folder not writable by others) or the module learns again; written through a
+  random temporary name (`O_EXCL`, no link followed) and `rename`. An extension upload alert (`web_code_uploaded`) carries the line `Source known: first seen N days ago, M admin
+  requests` ONLY when the source is a known administrator of that website (learning phase over, module on, state intact) - the centre downgrades the upload only with this line.
+- Ransomware detection: one report state PER SIGNAL (rename, note, entropy, mass deletion) instead of one flag per process - a (downgraded) report of one signal no longer keeps the
+  later, real signals of the same process from being reported. `mass_delete` carries `Deleted: N files counted, M of them in installer folders` (before `Examples:`; older centres
+  ignore the line), the examples are spread over the whole wave instead of the 5 newest, and when real deletions follow a report that was almost only installer folders, the
+  report is made once more with the new figures.
+- Detection: PHP application servers (Laravel Octane, Laravel-S, Hyperf, Workerman, RoadRunner workers) count as web code (a shell below them is reported like one below
+  PHP-FPM); `caddy php-server` and ReactPHP stay unrecognised. xmlrpc multicall bursts: new rule, OFF (`web_xmlrpc_multicall`), needs measured answer sizes first.
+
+### Quick version (SSH session chains, TLS findings)
+Completes the attack map for two trial paths. Both are additive, need the kernel sensors / the TLS observer (sensor build, local
+switch) and change nothing in the standard release without a switch (no sensors = no program starts and no TLS findings to report).
+- SSH session chains (needs the chain correlation, i.e. the eBPF sensors): a confirmed login (journal, not auth.log) from a source with at
+  least 10 failed attempts in the last 24 hours opens a chain `login -> programs of the session` (root kind `login`, edge `authenticates`;
+  `tyrosec.chain/1` unchanged). Only tools of the story are recorded (shells with arguments, `sudo`, `su`, `curl`, `wget`, `nc`, `python`,
+  `crontab`, `ssh` ...), never `ls`/editors/pagers; the command line is redacted like every chain step. Parents are followed up to the sshd
+  session process (8 levels); orphans (`nohup cmd &`) are joined by the audit session id and login uid from `/proc/<pid>/sessionid` and
+  `loginuid`. A session chain is never reported as `critical` by itself, at most 60 reports an hour (new and updates together), and lives
+  for 8 hours. Sending still needs the existing opt-in (`chain.conf send`).
+- TLS findings reach the central server (shadow only): with the TLS observer on AND the central policy on and confirmed (`tls.ack`), each
+  finding is reported as a detection `tls.<target>.<kind>` (rule, method, path without parameters, source address, status; never the excerpt,
+  the match hash, the host name, headers or content), at most 120 an hour. The central server files it as a trial hit
+  (`detect:tls_web_attack`), the attack map counts it under the TLS observer. A local `shadow` switch alone sends nothing.
+- Review fixes of the 0.9.21 trial paths (2026-12-21):
+  - **TLS notice version 2.** The notice of `tyrosecd tls enable` now names the sending of findings (the source address of a visitor is personal
+    data). Findings leave the host only when the notice of version 2 was confirmed locally (`tls-mode.json` `text_version` >= 2, i.e. a new
+    `tyrosecd tls enable --yes`) AND centrally (`policy.tls.ack_version` >= 2; a central server that says nothing about the version counts as
+    version 1). A confirmation of the old text ("nothing is sent") never covers it: the observer still runs and counts, nothing is sent.
+    `tyrosecd tls status` shows `notice_version` and `findings_to_central`; the inventory key `tls_state.findings_sent` is true only while
+    the helper runs and sending is allowed (the central attack map shows "no counter" without it, never 0).
+  - The permission is checked again whenever the queue is emptied (every 3 s): withdrawn = the queue is dropped, nothing is sent. The rule
+    name follows the grammar of the central server (`tls.<target>.<kind>`, each `[a-z0-9_]` and 1 to 24 characters). The path keeps only plain
+    words (`[A-Za-z_-]`, 24 characters) and file names with a known ending; every other segment (codes, numbers, tokens, `anna.meier`) is `*`
+    (a user name written as a plain word cannot be told from a folder name and stays). Trial period of the central rule `detect:tls_web_attack`
+    (`rule_shadow`): 90 days from 2026-12-20, i.e. until 2027-03-20 - **follow-up date 2027-03-15**: decide then, afterwards the findings alert as "medium".
+  - **Session chains, assignment.** The weak link "user + time" (only where the pid of the log is not an sshd of this pid namespace) now applies
+    only to the first program of a session, only when exactly one session of that user is open in the window, never to an sshd process itself
+    (the monitor of another connection), and not when the parent started after the login line. Two sessions of one user: nothing is assigned.
+    Members of a session (shells, tools) are checked by `/proc/<pid>/stat` start time and parent; an exec of a known pid below another parent, a
+    changed start time, an ended session process or half an hour without use (where not verifiable) ends the entry. The kernel counts process
+    exits but sends no event, so ends are noticed by these checks (`chain::note_exit` is wired and ready for an exit event).
+  - A session chain is an incident only with a step that reaches out or settles in (connection, new file, download with a URL, `crontab` that
+    changes, `at`, accounts, kernel modules) and is reported as `medium` (trial); `bash -c` and `sudo` alone are an administrator's day.
+  - Command lines of session steps: masked together with the program name (rules for `mysql -p`, `curl -u`, `sshpass`, `openssl -pass` need
+    it), before shortening, on the live way and on the replay of the ring (600 raw characters at most); new rules for `useradd -p`,
+    `usermod --password`, `echo SECRET | sudo -S`/`su`/`kinit`.
+  - The ring of recent program starts is emptied by `set_kill(true)` as well as by switching off, and pruned by time every second.
+  - Not changed (design, documented): the login gate (10 failed attempts from confirmed sources) misses logins with fewer attempts, known
+    credentials, or after 512 other addresses pushed the entry out - it detects "brute-force logins", not every session. In minimal mode
+    (`chain.conf minimal`, no sensor) login chains are created and never filled (at most 32, 8 hours): harmless.
+
+### Strand A: review fixes (2026-12-22)
+- `sudo`/`su` target user: the options of `sudo` are read only up to the first word that is no option (`--`, bundled short options, `-ubob`, `--user=`, options with a value
+  such as `-g -h -p -C -r -t -T -U -D -R` skipped, `VAR=x` skipped); the result must look like a user name or `#uid`, otherwise it stays empty (an argument such as
+  `curl -u admin:secret` can no longer become a "target user" and leak).
+- `tyrosecd update` by hand knows the build (standard or sensors) from the first line of `main()`; a sensor build is never replaced by the standard build.
+- Foreign packet counters are read only where the kernel firewall is present (`/sys/module/nf_tables`, `/proc/modules`, else the symbol `nft_register_chain_type`;
+  legacy `iptables-save` only with `/proc/net/ip_tables_names`); otherwise the state is `unsupported` and no program is started; reading runs in its own thread with a
+  time budget (5 s per call, 12 s in total), `nft -t` (terse) first. No kernel module is loaded by the agent.
+- Session search at login: back-off 0.25/0.5/1/2 s, at most 2 `/proc` scans per step (instead of 60 full scans per login); no scan while the session model is off.
+- Web statistics: names known from the web server configuration may use all places, unknown host names at most 8 per bucket, the rest counts under `_other`.
+- Counters of the own drop rules: migration per rule also when IPv6 rules are created anew; nft without JSON is probed once and then `unsupported`.
+- Masking of command lines: new rules for `ssh-keygen -N/-P`, `openssl -k`, `-U user%password` (smbclient and others), `xfreerdp /p:`, here-strings
+  (`chpasswd <<<`), `echo SECRET | sudo -S`; the pipe rule also knows `kinit`, `cryptsetup`, `su`, `smbpasswd`. 8 new cases in the shared corpus
+  (`testdata/chain-redact-v1.json`, runs in the agent and in the ingest).
+- Transparency: new `tyrosecd status` (version, build, last update attempt, session model from `session_state.json`); a journal line at every change of the session mode;
+  the inventory shows `agent.session_state` (mode, central, local_allowed, env_off, counters).
+- Smaller: the web statistics keep no string per line; `legit_login` entries expire; the session thread sleeps 2 s while off; a status outside 100-599 gives no line.
+- PHP application servers: Workerman `start.php` counts only with `workerman`/`webman` in the path or the daemon flag.
+
+### Lab fixes (2026-12-22, RC 2)
+- Packet counters on kernels with the firewall built in (WSL2, some embedded kernels) work under the hardened service unit again: the check "is nf_tables there?" no longer
+  depends on `/proc/kallsyms` (hidden by `ProtectKernelTunables=yes`). Order: module entries, readable symbol list, then the kernel build configuration
+  (`/boot/config-<release>`), and when none of them can tell the reader simply tries and classifies the answer of `nft`. The unit is not loosened.
+- `cred` (web statistics): an ordinary `xmlrpc.php` call answered 200 with a normal size (Jetpack, WordPress app) is no failed login any more; a refusal (401/403/429), the
+  big answer of a multicall and the small fault answer still count.
+- `apps[].vhosts`: two server blocks with the same webroot (nginx and Apache) keep all their names.
+- `egress_web` also counts programs below a web server process (a web shell runs `curl` below PHP). Still a snapshot: connections that are over when the inventory runs are not seen.
+- Session model: program starts of a login session that come before the login line (journal delay) are kept for 30 s and added; the same login line twice opens one
+  session; `actions_complete` is false when the buffer for early starts overflowed. `dropped` stays a lower bound.
+
+### Known limits (0.9.21)
+- The session model and the TLS findings are trials: off by default / shadow only, nothing reaches the central alert list as more than "medium".
+- The session chain gate (10 failed attempts from confirmed sources) misses logins with fewer attempts; in minimal mode (no sensor) login chains stay empty.
+- The own iptables fallback is not counted (the counters need nft); `session` in `agent.toml` acts at the start only; the kernel sends no process-exit event
+  (ends are noticed by checks every few seconds).
+- Own packet counters on kernels with modules and an unused firewall are tested only on a kernel with the firewall built in (WSL, also under the hardened unit), not yet with loadable modules; on a kernel without a readable configuration and without module entries the reader tries `nft` once per 10 minutes (the kernel may load `nf_tables` then).
+- Without a central server that understands messages 20/21 (`WebStats`, `SessionReport`) these data are skipped without breaking the chain: deploy the ingest first.
+- `admin_login_new_source` only learns for the first 7 days after the first start (no report), and needs strong requests before it counts a source as known.
+
+### Follow-up
+- **2027-03-15: TLS trial run** - decide on the central rule `detect:tls_web_attack` (trial until 2027-03-20, afterwards "medium"), based on the measured findings; check the
+  notice version 2 confirmations and the false-alarm rate of `admin_login_new_source` and of the session chains.
+
+
+## 0.9.20 (unreleased)
+Optional kernel sensing (eBPF), HTTP block, attack chains, rule-set trial and patch inventory: everything that acts or sends
+is OFF by default on every server and needs a local switch. **This is not "exactly like 0.9.19" without a switch**: the
+standard release (no sensors, nothing switched on) differs from 0.9.19 in the points of the next list. Sensors never replace an older
+source, no new rule runs as a real alarm (trial rules only write a local log), and nothing the agent does to the host
+(blocking, quarantine, firewall) is new unless `actions enable block_http` / `http_block_enforce` is set by a person.
+- What is new in the standard release WITHOUT any switch (review 2026-12-19; read before a fleet roll-out):
+  - Reading, no new action: the inventory has the new keys `updates` (pending package updates, read from the host's own package
+    index files; at most one scan on an index change, 12 s and 1.5 GiB limits, a run costs roughly 0.2 s CPU and 2 MB of memory on a
+    large apt index), `ebpf` (capability, passive: files only, see below), `tls_probe` (TLS readability of the running web servers, at most every 6 hours:
+    reads `/proc/<pid>/comm`, the ELF header of the web server programs, `/proc/modules`; `TYROSD_EBPF_PROBE=0` switches it off with the eBPF probe) and
+    `agent.http_block` (state of the block). `updates` now takes part in the inventory fingerprint (a changed list of pending updates resends the inventory).
+  - New threads: `chain-send` (1 s clock, reads `chain.conf` every 5 s, the file normally does not exist), `ebpf-probe` (once, 45 s after the start, then ends),
+    `tls-supervisor` (every 30 s reads the small file `tls-mode.json`, normally absent). A once-per-boot child process for the eBPF probe exists ONLY in
+    sensor builds or with the local key / `tyrosecd ebpf probe --active` (see below).
+  - Web detection changed (no switch): a single-page application that answers every probe address with the same page now gets one info hint "Application
+    answers every address with HTTP 200 (catch-all)" instead of an alarm; a newly created PHP file is matched by its exact path, and standard names (`index.php`,
+    `admin.php`, `wp-login.php` ...) written together with 20 or more other files within 30 minutes are no new file (an attacker who replaces such a
+    file during an update wave is not reported as "new PHP file" in that time; upload, cache and tmp folders stay sharp); `web_post_php_upload_dir` is `high` as before for every
+    file the agent saw created, for strong unusual names (`.phtml`, double endings, hidden or 1-2 character names, shell words such as `c99`/`wso`), for files younger than 14 days,
+    for files whose first 4 KiB call `eval`/`assert`/`base64_decode`/`system`/`passthru`/`shell_exec`/`exec`/... (read only, only for this POST, once an hour per file and address) and wherever
+    the file cannot be looked at (unknown web root, file not found), and only `medium` for an existing, older file with an ordinary name and a clean head (plugin and connector
+    scripts; names like `upload.php` or a long hex name decide nothing alone), the evidence says why (`file_check`). Known limits: the modification time is set by whoever writes the
+    file (it only ever adds a reason for `high`), a web shell whose first 4 KiB are clean (long comment header, payload behind it) or that is obfuscated without these calls is `medium`; xmlrpc brute force counts refusals (401/403), answers of 8000 bytes and more and single 300-600 byte fault answers from addresses without other answers,
+    a few passwords per `system.multicall` (answer 600-8000 bytes) are only caught by the general login-attempt counter (15 within 2 minutes), not by the xmlrpc rule;
+    the client address behind a proxy comes from `trusted_proxies` only, a public peer that forwards at least 5 different addresses in 10 lines is taken for an edge
+    server and never blocked (an attacker who rotates 5 or more forged `X-Forwarded-For` values is not blocked either: fail-safe, he is still reported; with log formats
+    that carry the field keep `trusted_proxies` maintained).
+  - Counters and statistics: statistics of probe requests carry the way the client address was determined (`peer`, `resolved`, `unknown_proxy`); new counters in the
+    inventory for the chain and TLS state exist only after a switch.
+  - New alarm texts: the catch-all hint above and the `file_check` line in the upload-POST alarm; all other new rules are trial rules (local log only).
+  - Cost: about 0.3 to 0.7 microseconds more per access-log line for the client-address check (an index over the CDN ranges instead of a list walk), about
+    1 microsecond for the catch-all check on 200 answers; the rule-set trial costs nothing while `web_oss` is off.
+- Update download more robust (no switch, affects only `tyrosecd update` and the automatic update): an idle timeout (60 s without data, 20 s to connect) replaces the fixed 120 s limit, so
+  a slow line (for example 17 KB/s) no longer fails; an interrupted download is resumed (`Range`/`If-Range`, partial file in `update-dl/` with owner-only rights, checked against the signed hash before anything is installed);
+  free space is checked first. The signed manifest may carry an optional compressed entry (`<file>.zst` with `raw_sha256`/`raw_size`): it is decompressed inside the agent (no external tool, output limited to the
+  signed size), and ANY problem with it (missing, wrong hash, damaged, too large, no space) falls back to the plain file in the same run: the plain file is always the last way. The running version stays untouched until
+  the whole file is verified (rollback guard unchanged). Older agents read only the entry of their own file and are not affected. The inventory has `agent.update` (state of the last update attempt: variant, bytes, result, error) and `tyrosecd update` shows it.
+- Order for a roll-out with attack chains: update the central server (ingest) FIRST, then switch `send` on in `chain.conf` on any server. An older ingest
+  does not know the chain update and takes every report of a growing chain as a new event; the agent therefore sends an update of an already
+  reported chain at most once a minute (was 10 s) - except an escalation to `critical`, which goes out at once - and a last report leaves when the agent stops, restarts or updates (what still waits for its quiet time or its update interval is sent first).
+- `web_oss` trial rules (migration `web_oss_rules_shadow`) run in the probation table for 90 days; after that their hits would appear as real
+  alarms: decide before the date whether the rules go live or are removed (reminder: 2027-03-19 at the latest).
+- Build: the standard build and the standard release do NOT contain the sensors (`cargo build --release -p tyrosd-cli`); a build
+  with sensors is a separate artifact (`--features ebpf,tls-bpf`, `tyrosecd-sensors-<arch>`, BPF objects from `ebpf/build.sh` and `crates/tls/bpf/build.sh`; the
+  build stops when an object is missing or does not match its recorded hash: `ebpf/obj/SHA256SUMS` and the checked-in `crates/tls/bpf/SHA256SUMS`). See `ebpf/README-release.txt`, `VERIFY.md`.
+- Attack chains (`tyrosec.chain/1`, trial, OFF by default; stage M0 of the chain view). The correlation of web request, program, connection and new web file (stage E3) now produces a structured chain: nodes (request, process, connection, file, action) with source, time precision, ATT&CK tactic/technique and an `outcome` that is `succeeded`/`blocked` only when a named evidence says so (HTTP status, kernel exec, file event, measure result; otherwise `unknown`), edges with a confidence and their basis (kernel, fanotify writer, path match, time window only) and written-down gaps (sensor lost, no writer known, log line not yet there). Argument lines, paths without query strings and all text values are redacted. Sent as JSON in the new optional field `chain` of a detection (protocol stays 1; an older central server ignores it). Switch: the file `chain.conf` in the data folder with the words `send` (report to the central server) and/or `minimal` (without the kernel sensors: only access log and new web files); no file = nothing happens; `TYROSD_CHAIN=0` switches it off. Flood brake: a chain goes out after 4 s of quiet, again when it grew (at most every 60 s since 0.9.20 review M4), at most 30 new chains an hour, and at most 300 an hour even for a web program that connects out or writes a file (beyond that only a counter moves; chains already reported keep their updates). New optional fields: `session_pid` in the login event (sshd session process), `affects` in the action result (`new`, `existing`, `both`).
+- Attack chains, review fixes (M0): a port scan or file flood from a web shell no longer costs the sensor thread (distinct connections per chain are bounded to 64, the rest is counted in the `more` node, the chain is copied for the report only at powers of two); `TYROSD_CHAIN=0` also stops the in-memory correlation of the full mode; requests are placed at the time of the access-log line (not the time it was read; without a readable time the node says `inferred` and carries a `log_delay` gap); a new file of an unknown writer (inotify, scan) is attached only when a request or a program command line of the chain names it, weakly (0.4) and never makes the chain critical; the alert detail names the chain (`chain=<id>`) so that every chain keeps its own alert; the text redaction (`scrub`) was widened (quoted values, `user:pw@host`, URL passwords with `/` and `@`, `-p`/`-a`/`-w`/`-P`/`--user` forms, headers and cookies, hex/base64 by look, URL encodings, all kinds of white space, zero-width and full-width forms; request paths lose `;params`), file names keep their look; the shared test corpus grew from 38 to 165 cases.
+- eBPF sensors (stage E1/E2, observers only: they read and report, never block, change or kill anything). Four groups can be
+  switched on per server: `exec` (program starts with command line, parent name, user, cgroup id and program end - closes
+  the gap of short-lived programs that are gone before /proc can be read), `net` (TCP connect attempts and accepts with the
+  process, aggregated per process/target, a new target at once and then every 10 s), `udp` (UDP sends per process/target
+  without payload, DNS/NTP/mDNS are only counted), `integrity` (kernel module loads, `bpf(2)` program loads by other
+  programs, `memfd_create`). Needs the capability probe to say level A (kernel 5.8 or newer with BTF and ring buffer).
+  How: `sudo tyrosecd ebpf enable [--sensors exec,net,udp,integrity] [--mode auto|on] [--live]`; `auto` (default) also needs the
+  central policy for this server, `on` is a local decision. Undo: `tyrosecd ebpf disable`. `tyrosecd ebpf status` says what
+  would run and why not. Hard switches: environment `TYROSD_EBPF=0` and the file `ebpf.disable` in the data folder.
+  `enable` writes the systemd drop-in `tyrosecd.service.d/ebpf.conf` (allows the system calls `bpf` and `perf_event_open`,
+  nothing else of the unit hardening changes; `disable` removes it); it takes effect after `systemctl daemon-reload &&
+  systemctl restart tyrosecd`.
+- Safety: the programs are loaded by a helper process (`tyrosecd ebpf-worker`, child of the agent, low priority, not
+  dumpable, first target of the OOM killer, ends with its parent). The programs hang on descriptors of the helper only, so
+  when the helper or the agent dies - also with `kill -9` - the kernel removes every program at once. A kernel-side rate
+  limit per group and loss counters apply. The agent switches the sensors off by itself, for good on that kernel until
+  `tyrosecd ebpf reset`, when: the verifier or the kernel refuses a program, the self test (a marked program must be seen)
+  fails, or the kernel reports a machine check, a bad page or an oops/BUG a second time after the programs were loaded
+  (taint flags of `/proc/sys/kernel/tainted`; the kernel log is not used: the unit does not allow reading it and its text
+  contains process names that local users choose). LOAD and trouble that can come from outside are no reason for a permanent
+  switch-off: when more than 5 % of the events are lost over 5 minutes, the helper uses more than 2 % of a core or 64 MB, the
+  agent's own handling of the events costs more than 2 % of a core or grows by 64 MB, the helper dies more than 3 times an
+  hour or is silent for 20 s, or the kernel reports trouble for the first time (a soft lockup, which also happens on overbooked
+  VMs, only ever pauses), the sensors PAUSE (10 minutes, then 30 minutes, 90 minutes ... up to 6 hours) and start again. A
+  pause names the cause (the user and program that started the most programs) in the status and in the trial log. Process ends
+  are only counted in the kernel (no event per exit), the agent takes events through a bounded queue and counts what it had to
+  drop. The older
+  sources (proc connector, fanotify, /proc) are never switched off by any of this.
+- Comparison and live mode (`exec`): by default the kernel events are only compared with the proc connector (counters
+  `both`, `new_only`, `old_only`, `argv_gain` under `ebpf.run.exec_compare` in the inventory). With `--live` (local key AND
+  central mode `live`) a program that was already gone when the proc connector looked is taken from the kernel event
+  instead of an empty entry, so existing rules see it completely. Command lines are redacted like before.
+- Trial rules (local log `ebpf-shadow.jsonl`, 1 MiB per file with three rotations, owner only, nothing is sent; the same hit is
+  logged once per 10 s with a count of the identical ones, at most 60 lines a minute, the rest is counted): `exec_from_temp`, `exec_from_fd`
+  (container runtimes excluded), `web_spawns_tool` (shell/download tool below a web process), `kmod_load`,
+  `bpf_load_foreign`, `memfd_create`, `udp_web_egress`, and chains (`ebpf_chain`, not to be confused with the real attack-chain alarm `chain`: web request -> program -> connection -> new
+  file within seconds, with confidence and gaps) from the access-log reader and the kernel events. Exceptions (for
+  example `systemd` loading BPF, a container runtime starting programs through a descriptor) hold for the program FILE
+  (a system folder, matching name), not for the name a process calls itself.
+- A central policy with `"disable": true` for `ebpf` switches the sensors off even where the local key says `on`.
+- Limits: x86_64 and aarch64 only; needs a build with the BPF object (`agent/ebpf/build.sh`, clang); the sensors do not
+  see programs started before they were switched on; `exec` argument text is cut at 1 KiB (padding in front can hide later
+  arguments; the program file and name are always complete); system calls of 32-bit programs on a 64-bit kernel are not seen by
+  the system-call hooks (module load, `bpf`, `memfd_create`). A release build stops without the BPF object (see
+  `ebpf/README-release.txt`).
+- eBPF capability probe (`ebpf` in the inventory: `level` A-D, `reason`, `features`, `kernel`, `probed_at`, `check` = `passive` | `active`): the STANDARD
+  build reads files only (`passive_only`): kernel version, `/sys/kernel/btf`, the kernel configuration (`/proc/config.gz` or `/boot/config-*`), lockdown,
+  tracing file system, `perf_event_paranoid`, `unprivileged_bpf_disabled`, the rights of the agent, the virtualisation (OpenVZ, LXC, Docker, gVisor, WSL,
+  Firecracker) and the block list; no process is started and no `bpf(2)` call is made. The ACTIVE part (a child process with a 2 s limit, low priority and no core dump that creates
+  a map, loads a two-instruction program and a minimal BTF) runs only where somebody asked for the sensors: in the sensor build, with a local key (`tyrosecd ebpf enable`) or
+  once on request with `tyrosecd ebpf probe --active`; and then only on kernel 5.8 or newer WITH kernel BTF that is not on the block list. Never actively probed: every
+  kernel below 5.8, kernels without BTF, and - by the NAME of the kernel and by `/etc/os-release`, not by the version number alone, because back-port kernels hide their age - every
+  enterprise-Linux kernel (`.el7`/`.el8`/`.el9`/`.el10`, RHEL family 9.3 and older, `5.14.0-NNN`), Oracle UEK of every version, Amazon Linux 1 and 2 (also with the 5.10 kernel;
+  Amazon Linux 2023 is allowed), SLES/SUSE (`-default`, `-azure`, `-15NNNN` builds: no positive list yet), Debian 9/10 (also back-port kernels: `.deb10`, `~deb10`, `ID=debian` up to 10),
+  Ubuntu 20.04 and older (also HWE kernels 5.8-5.15), OpenVZ/gVisor, lockdown `confidentiality`. Unclear release strings are blocked; a prefix like `linux-5.10` is read as `5.10`. The lists
+  apply to every way of starting the probe (sensor build, local key, `--active`). `tyrosecd ebpf probe --active --force` lifts the lists (and the 5.8 limit) after a clear warning: only on a test machine you can reboot. It never attaches a program, never starts a sensor and uses no new
+  library. The result is cached per boot (`ebpf-probe.json`; a passive answer is not reused once the active probe is asked for); any failure is level D with the reason
+  `probe_failed`. `tyrosecd ebpf probe` runs the (passive) check again and prints the result; `TYROSD_EBPF_PROBE=0` switches off the probe thread and the TLS measurement (`tls_probe`, `ebpf` in the inventory stay empty);
+  it does NOT switch off the `updates` scan, the `chain-send` thread (1 s clock, reads `chain.conf` every 5 s) and the `tls-supervisor` thread (only `TYROSD_TLS=0` stops that one). The TLS measurement runs in
+  its own thread with a 5 s limit (`tls_probe` then says `timeout`), so a program file on a hanging network file system cannot block the inventory thread. The cache `ebpf-probe.json` is owner-only (0600).
+  Extra kernels can be excluded by a local file `ebpf-blocklist.txt` in the data folder (one part of a kernel release per line).
+- `tyrosecd ebpf enable` and `tyrosecd tls enable` in a build without sensors (the standard release) stop with "This build contains no sensors" and write nothing: no local
+  key and no systemd drop-in (`SystemCallFilter=bpf perf_event_open`). The lab switches `TYROSD_TLS_RATE`, `TYROSD_TLS_CONN_OFF`, `TYROSD_TLS_FORCE_SYSCALL`,
+  `TYROSD_TLS_POLL_SECS` and `TYROSD_TLS_LAB_POLICY_FILE` are read only by lab builds (feature `lab`); a release ignores them.
+- TLS readability measurement (`tls_probe` in the inventory), at most every 6 hours: running nginx/Apache/HAProxy/Caddy/
+  LiteSpeed/lighttpd/h2o processes, whether the program file is linked dynamically (ELF header and `DT_NEEDED` are read, the
+  file is never executed), the TLS library (`libssl`/GnuTLS/NSS/wolfSSL/mbedTLS from the program file or `/proc/<pid>/maps`),
+  UDP 443 (HTTP/3), kernel TLS (`/proc/modules`, `/proc/net/tls_stat`), and Go/Node.js/Java programs that listen on a TLS port.
+  `tyrosecd ebpf tls` shows it.
+- Limit: the kTLS flag is a host-wide hint, not per web server; the web server version comes from the package list.
+- TLS observer for web servers (stages T1-T3, **off by default, observer only**, not part of the normal build: needs the compiled BPF
+  object, build feature `tls-bpf`). Only a person switches it on, per server: `tyrosecd tls enable --yes` (shows the notice first;
+  needs eBPF level A; a soft hint, no block, if mail services run on the server), `tyrosecd tls disable`, `tyrosecd tls status|scan|shadow`;
+  `TYROSD_TLS=0` switches it off for good. When on, uprobes on `SSL_read`/`SSL_write` of the web server's own OpenSSL (nginx; Apache
+  mod_ssl; dynamically linked `libssl`, symbols visible) hand the decrypted request bytes to a helper process (child of the agent) that
+  reassembles them in memory, parses HTTP/1.1 and HTTP/2 strictly (every size limited, malformed input drops the connection), judges body
+  fields, JSON values, multipart fields and the headers the access log never carries with the same web rules as the log lines, and keeps
+  **only findings**, as counters and in a local probation file `tls-shadow.jsonl` (rule, place = target/offset/length, salted hash of the
+  match and a short excerpt of the match itself in which every word that is not part of an attack vocabulary is replaced by `*`; nothing
+  of what visitors wrote around a match is kept). Probation mode: nothing is reported as an alert, nothing of the findings is sent to the
+  central server. The clear text is never written to disk and never leaves the server (it is wiped after judging and not swapped out).
+  Nothing is blocked or changed in the web server; static and Go programs, other TLS libraries (GnuTLS, wolfSSL, ...) and stripped
+  libraries are reported as "not supported" and left alone. Who is observed: only web servers that run from root-owned files below
+  root-owned directories, as root or as a worker of a root master (at most 8 library files); the kernel part filters by name AND
+  identity, so a local user who calls a process "nginx" delivers nothing. The client address comes from the socket; `X-Forwarded-For`
+  and `CF-Connecting-IP` count only from proxies listed in `tls-proxies.txt`. The kernel part sheds a flood itself (counted) and the
+  helper answers load in steps (fewer calls, then drop state; it stops only for a runaway no traffic can explain - 30 % CPU for a minute -, never
+  by load from outside); a stop is never for good (pause 15 min, 1 h, then 6 h).
+  The kernel unloads every probe when the helper ends. New inventory key `tls_state` (only after the first switch-on).
+- TLS observer, what is judged (a lower bound, every gap is counted): a request head is judged at once, not after its body; an `Upgrade`
+  header alone does not end the reading of a connection (only the server's `101` does); heads that break the grammar (control
+  bytes, bare LF, HTTP/2 rule breaks) are judged leniently and counted (`tls_reqs_lenient`); long bodies are judged in windows (not
+  only head and tail), JSON with more leaves than followed is judged as raw text as well; all headers except credentials, user agent and
+  `sec-*` are judged. Memory is counted honestly (HPACK table, header blocks, buffers) with hard limits per connection and in all.
+- TLS observer, second review (what changed): HTTP/2 header decoding has a cost budget (decoded bytes, per connection and for the helper)
+  instead of a call counter: a header block over it ends that connection as a counted gap (`tls_h2_cost_gaps`), the helper keeps running;
+  decoy streams in front of a head cannot push it out; a bare LF ends a line as in nginx and Apache (body and next requests stay
+  visible, counted as lenient); a flood is answered fairly (small bucket per connection and a reserve for calls that start a request in the
+  kernel, a cheap pre-check judges requests with attack patterns even over the judging budget: `tls_reqs_priority_judged`) and every
+  window in which something was shed is announced (`blind` line in the shadow file, `blind_windows` in the state: findings of that
+  time are a lower bound); the excerpt of a finding masks numbers of two digits or more, runs of numbers, values behind fields with a
+  personal or secret name and opaque path segments; a reflected `HTTP/1.1 101` ends the reading only as the first write after an `Upgrade`
+  request; in a nested pid namespace (WSL2, container agent) a foreign process is accepted only as a web server user inside the cgroup of
+  a trusted server, finished processes leave the kernel lists at once, the parent of the master (init) is no longer trusted; behind a listed
+  proxy only `X-Forwarded-For` (from the right) counts unless the proxy is listed as `cf` / `real-ip` in `tls-proxies.txt`
+  (`10.0.0.0/8 real-ip`); the BPF object is built without a host `vmlinux.h` (`core.h`, pinned clang, both architectures on any host) and a
+  release accepts only the object whose SHA-256 is in the checked-in `bpf/SHA256SUMS`.
+- Limits: HTTP/2 connections that existed before the sensor attached stay unreadable until they end (counted as `preexisting`);
+  HTTP/3 (QUIC) is not readable; kTLS and statically linked OpenSSL are not readable; the probes sit on the library file, so another
+  container with the same library file triggers them too (filtered by program name in the kernel); of a body the first 64 KiB and the last 16 KiB are
+  judged (what lies in between is counted: `tls_payload_beyond_window`).
+- TLS observer, central policy: `tyrosecd tls enable --auto` starts the observer only together with the central policy (key `tls`:
+  `enabled` and the consent `ack`, `mail_ack` where mail services run); the local key (`tls-mode.json`) is always needed as well.
+  The central server can stop it at any time: `disable: true` or `enabled: false` ends the helper (probes unloaded) and prevents a start
+  also where the local key says `shadow`. An older central server without the key `tls` changes nothing (the local key alone decides).
+  The eBPF trial rule for chains is now called `ebpf_chain` (the name `chain` belongs to the attack-chain alarm).
+- Pending package updates (`updates` in the inventory, patch automation stage S0): read only from what the host already has (apt
+  package index compared with the dpkg status; dnf/yum cached `updateinfo.xml` advisories compared with one `rpm -qa` call); no
+  `apt update`, no package manager refresh, nothing is installed. Security suites and CVE ids are marked, `index_age_s` says how old the
+  host's own index is; unsupported systems say `unavailable` with a reason. Cached by file time stamps, bounded in time, bytes and
+  entries, fail open.
+- TLS observer, Apache: the peer of a connection comes from Apache's own connection record (one extra probe on `SSL_set_ex_data`,
+  once per connection, offsets of the public `conn_rec`/`apr_sockaddr_t`, every read checked twice) instead of a host-wide
+  system-call tracepoint; a mismatch is counted (`apr_bad`) and never gives a wrong address, and only after the kernel program
+  accepted program name AND identity of a trusted web server. If the layout does not fit at all (three refusals, none accepted),
+  the agent falls back once to the system-call way (`syscall_fallback` in the statistics). cPanel EasyApache (`libssl-ea.so`) is
+  recognised by name (not tested with a real EasyApache installation). Lab: Ubuntu 24.04 (event, worker, prefork), Debian 12, Alma 9.
+- Fewer false alarms on single-page applications that answer every address with HTTP 200 (catch-all): when several different probe
+  paths and/or the home page get the same size of answer (+-64 bytes, one hour, per website, 1 byte to 128 KiB), a request for a
+  debug/admin tool or a sensitive file that is not on disk is reported once per hour as a hint (info, hardening: answer unknown
+  addresses with 404) instead of an alarm; a real find of another size or a file that exists on disk stays an alarm.
+- Web request patterns derived from open rule sets (OWASP Core Rule Set v4.31.0, Apache-2.0; SigmaHQ web rules, Detection Rule
+  License 1.1): 112 patterns in nine groups (`sqli`, `xss`, `rce`, `php`, `traversal`, `rfi`, `scanner`, `exploit`, `protocol`),
+  converted into the tyrosec pattern format and selected against corpora of harmless requests (a pattern that matched one of the
+  training requests is not part of the pack; the stress corpus and the hold-out corpora are never part of the selection) and
+  shipped with the licence texts and a notice (`crates/source-weblog/data/`; `tyrosecd licenses` prints them, every release
+  carries them as `THIRD_PARTY_LICENSES.txt`). They look at path, query (first 200 characters), user agent, method and status of
+  the access log only - never at request bodies, cookies or other headers, which an access log does not contain: this is a
+  detector for attack attempts, not a web application firewall. Payload behind the 200th character of the query is not seen
+  (the older rules have the same limit).
+- Switched on only by `web_oss = true` in `agent.toml` (default off, read again every 30 s). A hit becomes a detection
+  `web_oss_<group>` that the central server keeps in its trial phase; nothing is blocked. A request the older rules already flag
+  (attack pattern, sensitive file, scanner path, login attempt, any detection of that request) is not reported a second time;
+  the older rules are unchanged. Severity is `medium` at most, `info` for refused or unknown addresses (4xx).
+- Groups: `web_oss_groups` in `agent.toml`. Default: `exploit`, `traversal`, `scanner`, `rfi`, `xss`. `sqli`, `rce` and `php`
+  (they match operator and shell words that harmless requests contain: GraphQL, OData, comments) and `protocol` run only when
+  named; `all` selects every group.
+- Load and memory: paths longer than 512 bytes are shortened (head and tail) before evaluation, the result caches are bounded by
+  bytes (about 2 MiB), a prefilter skips patterns that cannot match a value, and the patterns may use at most 3 % of one CPU core
+  per second (above that, and above 2000 requests per second, requests are sampled). Sustained overload (30 seconds in a row)
+  pauses the patterns for five minutes and frees the caches. Everything is counted and shown in the inventory (`web.oss`:
+  evaluated, sampled, paused, shortened, cache size). Nothing is queued; the older rules are not affected.
+- Development tools: `examples/oss_eval.rs`, `examples/oss_load.rs`, `examples/oss_stress.rs`; tests in `tests/oss_pack.rs`.
+- HTTP block and trusted client address (blocking plan S0-S2): optional and off by default; nothing changes for existing installations.
+- New action `block_http` (`tyrosecd actions enable block_http`): blocks an attacker address for web traffic only (TCP 80/443, UDP 443),
+  IPv6 as the whole /64, longest `max_block_days` (default 7), never permanent. Own sets `web4`/`web6` and chains in the agent's own
+  nftables table `inet tyrosec` (the existing `block_ip` is untouched; no ufw/firewalld/Docker rules are changed; the kernel timeout
+  ends every block). Without `http_block_enforce = true` in agent.toml the agent only answers "shadow: would block ..." and changes nothing.
+  `http_block_docker = true` adds a `prerouting` chain (priority -150) so ports published by Docker are covered too (lab proof first).
+  Without nftables nothing is blocked (report only). The inventory reports mode, capability and active blocks (`agent.http_block`).
+- Never blocked, checked in the agent as well: private/loopback/CGNAT, the central server, DNS resolvers, admin logins of the last
+  30 days (also an admin address inside the same IPv6 /64), the local allowlist `block_allow`, the exposure check (`outside_probe_ips`),
+  verified search-engine crawlers (reverse and forward lookup), proxy-like addresses, and every address whose origin the central server
+  marked `unknown_proxy`.
+- Trusted client address: the TCP peer of the access log is the truth. A forwarded address (extra quoted log field, e.g. `X-Forwarded-For`
+  or `CF-Connecting-IP`) is used only when the peer is listed in `trusted_proxies` in agent.toml; the chain is read from the right. A private
+  or CDN-range peer without such a list is reported as `unknown_proxy` (statistics field `trust`) and is never a basis for a block.
+- Review fixes (independent review of 2026-12-19): the action may carry `addr` (the real IPv6 attacker address; `ip` is the base of the
+  /64) and every protection runs against both, an allowlist entry anywhere in the /64 protects the whole /64; the search-engine check has
+  three results and a DNS failure never blocks (unclear is not cached, more crawler domains, at most 4 lookups at a time); more CDN/WAF
+  ranges (Fastly, CloudFront, Sucuri, Imperva, Google load balancers) and an edge heuristic (a peer whose lines mostly carry a different
+  forwarded address is `unknown_proxy`); `xmlrpc.php` counts as a failed login only for 401/403 or the big answer of a multicall (not every
+  POST); a POST to PHP in the upload folder is `high` only for a file the agent saw created (`file_new` in the detail), else `medium`;
+  switching `http_block_enforce` back lifts the blocks in operation; the inventory reports `can_enforce` (true only with nftables);
+  statistics carry `req`/`good` (all and ordinary requests of the address in the last hour).
+- Second review fixes: a newly created PHP file is found by its exact path (web root + URL path) only, standard names (`index.php`, `wp-login.php`,
+  `wp-admin/*.php` ...) written together with many other files (core update, deploy) are no web shell, files in upload/cache/tmp folders stay sharp;
+  POST, login addresses and PHP in upload folders no longer count as ordinary requests (`good`); the forwarded-address edge heuristic needs 10 lines with
+  5 different forwarded values (an attacker's own `X-Forwarded-For` stays blockable); one wrong login through `xmlrpc.php` (HTTP 200, small fault answer)
+  counts again as a failed login unless the address got other kinds of answers; the CDN/WAF ranges are generated from the vendors' own files by
+  `ci/local/cdn-ranges.py` (Fastly, CloudFront, Imperva, Cloudflare, Sucuri documentation, Google load balancers).
+- Fixes after the lab end-to-end test (2026-12-21): (A1) a PHP command line program (`php`, `php8.x`: `artisan schedule:run`, composer, wp-cli, cron jobs) no longer counts as a web
+  worker: the shell or tool it starts is no start of an attack chain and no `web_spawns_tool` hit; `php-fpm*`, `php-cgi`, `lsphp`, Apache, nginx ... count by name as before, `php` only below such a
+  web server (the sensor decides at the start of every PHP program whether it is web code and hands that down to the PHP programs it starts, so nesting `php` in `php` does not get out of sight; a PHP program nobody saw start stays web code as before). Also web code: `php -S`, `artisan serve`, `server:run` and PHP below `frankenphp` or `fcgiwrap`. Not recognised as web servers (known limit): Octane/Swoole/RoadRunner/Workerman/ReactPHP and `caddy php-server`. (A2) The patch inventory reads apt indexes in the LZ4 frame
+  format (`*_Packages.lz4`, kept by apt on Ubuntu and in Docker images) with a small decoder of its own (pure Rust, no new dependency, memory bounded): before it said
+  "unavailable / compressed_index" there. (F1, sensor build) `tyrosecd tls enable` writes the same systemd drop-in as `tyrosecd ebpf enable` (otherwise the service unit filters `bpf` and the helper
+  cannot start); every stop of the TLS helper is one line in the journal with its cause; a new `tls enable` ends the pause after an earlier stop (at most once an hour), the notice before `--yes` names the widened rights of the unit (`SystemCallFilter=bpf perf_event_open`, `LimitMEMLOCK=64M`), `tls disable` removes the drop-in again unless the eBPF sensors are enabled, a unit that is a link or comes from /usr/lib/systemd/system is found too, and the observer waits for a restart only when it runs as the systemd service.
+  (B1) The patch inventory chooses the update candidate by apt's pin priorities: of all versions the one from the source with the highest priority (500; `NotAutomatic: yes` = 1, with `ButAutomaticUpgrades: yes` = 100; the installed version counts with 100 or the priority of its own source). `bookworm-backports`/`jammy-backports` no longer inflate the count (Debian 12: 36 instead of 1, Debian 13: 15 instead of 0, Ubuntu 22.04: 25 instead of 23). Simple pins in `/etc/apt/preferences(.d)` (release a/n/o/l/v, version, package names with `*`) and `APT::Default-Release` are evaluated, read from files only; anything else (regex names, origin pins, priorities above 1000) sets the new inventory field `pins_ignored` and the numbers follow the default priorities.
+
+## 0.9.19
+Fewer false alarms and a few gaps closed. Rule of this release: a rule that decides on a name, a folder or a time window never
+lowers a web shell pattern, a malware signature or a malware hash in code files; where a page cannot be judged (see
+`known_shell`) it is checked in full. Limit: a plain `.html` page is judged by its content and the `.htaccess` files above it;
+handler settings in the web server or PHP-FPM configuration are not evaluated.
+- Reliability: the update manifest download is repeated on temporary failures (timeout, connection error, HTTP 408/425/429/5xx;
+  3 tries, 5 s / 20 s pause plus up to 50 % jitter, nothing else is repeated - a bad signature never is). After a failed
+  check the agent waits 10-15 minutes (before: always one hour) when the cause was temporary, one hour otherwise; consecutive
+  failures double the pause (at most one hour), so a slow line does not download the binary again every quarter of an hour.
+- The stop report ("last words") names a maintenance program that ran at that moment (logrotate, needrestart, apt/dpkg, dnf/yum,
+  zypper, unattended-upgrades) - program name only, taken from the process table and therefore forgeable: informational, never a
+  reason to lower a rating.
+- Process starts without a command line: the heartbeat carries `exec_gone` (new, optional field), the part of
+  `exec_no_cmdline` whose process was already gone when the agent read it (race with short-lived processes on small or busy
+  hosts). The control center does not show this counter yet.
+- `backup_deleted`: build output and dependency folders (`.next`, `.nuxt`, `.svelte-kit`, `.angular`, `.turbo`, `.output`,
+  `node_modules`, `__pycache__`) are no backup folders; a rotation is not reported only if the deleted list is complete and
+  every path carries one or two dates older than 7 days (the files of one or two old backup runs; counted over the whole life
+  of the process, not per minute) and fewer than 50 files were deleted in total - three or more different old dates, 50 files,
+  a recent date or an undated file are reported as before. Remaining gap: a process that deletes only the files of a single old
+  day (fewer than 50) stays quiet. Deletions are rated one level lower only while ALL deleted paths lie in a container's file
+  system (systemd-nspawn, LXC, Docker layers); the first path outside produces a second report, rated normally.
+- `known_shell` (compromise check): a plain `.html`/`.htm` page that only names a web shell (a guide, documentation) is no
+  finding. Still checked in full: pages with any `<?` (except `<?xml version`), names with another executable extension
+  (`x.php.html`), folders whose `.htaccess` mentions php together with htm/html (whole file, also multi-line blocks), and every
+  case that cannot be judged (`.htaccess` over 64 KB, a link, unreadable). Handler settings of the web server or PHP-FPM
+  configuration are not evaluated. The title of the finding now follows the pattern (web shell, not "skimmer").
+- Debug/administration pages: Laravel Horizon and Telescope are recognised at the start of the path or under a short prefix with
+  a known dashboard path (`/admin/horizon`), no longer in any content page that happens to contain the word.
+- `history_tampered`: only a command made entirely of `echo`/`printf`/`grep`/`egrep`/`fgrep` that names the history patterns inside
+  quotes (a check that searches the history) is no tampering. Any redirect, pipe, chaining with `&`/`&&`/`||`, command or
+  process substitution, backtick, `$'..'` quoting, `eval`, `source`, `. file`, or another program among the commands keeps the
+  full detection (when in doubt it is reported); quoted `history -c` / `HISTFILE=/dev/null` text handed on to a shell is
+  recognised as well, and so are `\history -c`, `h""istory -c`. The patterns now also match right after a quote character, so
+  rare commands that carry the words inside quotes (`git commit -m "history -c ..."`, `psql -c "... unset HISTFILE"`) are
+  reported (medium, once per kind).
+- Kernel modules: live patch modules of an installed client (Canonical Livepatch `lkp_*` for the running kernel, kpatch with its
+  client) that are registered under `/sys/kernel/livepatch/` are not "unknown modules" any more but listed for confirmation; a
+  module that only looks like one stays unknown.
+- `web_user_recon`: a discovery command run after an SSH login and `su`/`sudo` to the web account is rated medium (before:
+  high) only when `sshd` and `su`/`sudo` stand in the `trusted_chain` as system programs (a forged ancestor is `?name` and does not
+  count; the interactive shells between them are `?bash` in every real chain and do not matter); with a web server or PHP in
+  the chain it stays high.
+- Mounted AppImages: files inside a really mounted AppImage (FUSE mount under `/tmp/.mount_*`) are not "executable in a
+  temporary folder" findings, if a process runs from that mount, started by the user the mount belongs to, and the file is not
+  setuid/setgid.
+- `system_user_shell`: a system account with locked password and no home folder is low (the detail names the password state).
+- Exposure check: for a file found in the web root the answer size is compared with the file size. Under 1 % of a file over
+  64 KB and under 32 KB served is a stand-in page (no finding) only when the website has answered other addresses with a page of
+  the same size before (its fallback page); otherwise, and for 1-50 %, it is reported one level lower with a note. The
+  severity is part of the de-duplication, so a complete download after a partial one is reported again. New optional
+  `outside_probe_ips` in agent.toml (IPv4-mapped IPv6 forms are the same address): requests from these addresses to the check's
+  own paths count as the operator's check even when the access log has no User-Agent.
+- Gaps (hints, category hardening, never alerts): `web_dir_world_writable` (web root or the folder above it writable for
+  everyone: web root high, folder above medium; a web root with the sticky bit set is a separate low hint), `hint_container_image_old` (image of a running container
+  older than a year).
+- The compromise check report carries the planted and current SHA-256 of every decoy file (`stats.decoys`); a changed decoy
+  is medium, a missing one low. The agent's own read is not reported as a decoy read.
+- A deploy window no longer lowers web shell, YARA and malware-hash findings (they were rated one level lower). The text names
+  who opened the window (account, SSH address if any).
+- Detections of process starts carry the container they ran in as one extra detail line `Container: docker:<12 hex>` (also
+  `k8s:`, `podman:`, `containerd-<namespace>:`), read from the command line of a `containerd-shim*`/`runc`/`crun`/`conmon` already
+  in the process chain (`-id`/`--cid`, exactly 64 lower-case hex digits; only 12 are shown). Only when such a runtime is in the
+  chain, only at detection time, no new field; the container name is not known to the agent and is not shown. Without a
+  runtime link (container already gone) nothing is added. Title, rating and the rest of the text are unchanged. The runtime
+  program must lie in a system path (`/usr/...`, `/opt`, `/snap`, k3s data folder) and carry its name; `conmon` is named `podman:`
+  or `crio:` only when its arguments say so, otherwise `container:`. A `Container:` line inside a command line is changed to
+  `Container (text):` and control characters in the text become spaces. This is a hint, not proof: someone who controls a
+  system-path runtime program can still influence it.
+
 ## 0.9.18
 - Fewer false alarms, detection not weaker:
   - `backup_deleted` / `mass_delete`: framework build output (`.next`, `.nuxt`, `.svelte-kit`, `.angular`, `.turbo`, `.output`,

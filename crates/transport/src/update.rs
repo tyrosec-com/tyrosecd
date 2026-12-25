@@ -54,6 +54,12 @@ pub const AGENT_VERSION: &str = match option_env!("TYROSD_VERSION") {
 pub struct FileInfo {
     pub sha256: String,
     pub size: u64,
+    /// Only for compressed entries (`<file>.zst`, since 0.9.20): SHA-256 and size of the **unpacked** file. They must equal the
+    /// entry of the plain file (which is what is installed); older agents never look at these entries or fields.
+    #[serde(default)]
+    pub raw_sha256: Option<String>,
+    #[serde(default)]
+    pub raw_size: Option<u64>,
 }
 
 /// Release manifest. Unknown fields are ignored (no `deny_unknown_fields`) – so new fields like `key_epoch`
@@ -199,13 +205,96 @@ pub fn fetch_limited(url: &str, limit: u64) -> Result<Vec<u8>> {
     fetch(url, limit)
 }
 
+/// Marker for temporary download failures (timeout, connection error, HTTP 408/429/5xx). Only these are repeated;
+/// a signature or policy error never is.
+#[derive(Debug)]
+pub struct TransientFetch(pub String);
+impl std::fmt::Display for TransientFetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for TransientFetch {}
+
+/// Is this (already reported) error a temporary one that deserves a repeat?
+pub fn is_transient(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<TransientFetch>().is_some()) || crate::dl::is_transient_dl(e)
+}
+
+/// Waiting time before attempt `n` (1 = after the first failure): 5 s, 20 s, 60 s, ... capped at 5 minutes, plus up to
+/// 50 % jitter (`seed` = any varying number, e.g. the clock) so that many agents never retry in lockstep.
+pub fn retry_delay(n: u32, seed: u64) -> Duration {
+    let base = match n {
+        0 | 1 => 5,
+        2 => 20,
+        3 => 60,
+        _ => 300,
+    };
+    // simple mix (splitmix64) - no random number crate needed
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z ^= z >> 31;
+    Duration::from_millis(base * 1000 + (z % (base * 500 + 1)))
+}
+
+/// Pause after a failed update check before the next try (for the caller): temporary network trouble -> 10 to 15
+/// minutes (so a single timeout does not cost a whole hour), everything else (signature, policy, disk) -> 1 hour.
+pub fn pause_after_failure(e: &anyhow::Error, seed: u64) -> Duration {
+    // 0.9.20: a failed round that still brought new bytes (resumable download) tries again after 5 minutes; the caller doubles
+    // the pause with every further failure up to one hour
+    if crate::dl::made_progress(e) {
+        return Duration::from_secs(300 + (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % 61);
+    }
+    if is_transient(e) {
+        Duration::from_secs(600 + (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % 301)
+    } else {
+        Duration::from_secs(3600)
+    }
+}
+
+/// Download with at most `attempts` tries; only temporary failures are repeated, with `retry_delay` and the given
+/// sleep function (replaceable in tests).
+fn fetch_retry_with(
+    url: &str,
+    limit: u64,
+    attempts: u32,
+    seed: u64,
+    mut get: impl FnMut(&str, u64) -> Result<Vec<u8>>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<Vec<u8>> {
+    let mut n = 1;
+    loop {
+        match get(url, limit) {
+            Ok(v) => return Ok(v),
+            Err(e) if n < attempts && is_transient(&e) => {
+                sleep(retry_delay(n, seed.wrapping_add(n as u64)));
+                n += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn clock_seed() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ ((std::process::id() as u64) << 20)
+}
+
+fn fetch_retry(url: &str, limit: u64) -> Result<Vec<u8>> {
+    fetch_retry_with(url, limit, 3, clock_seed(), fetch, std::thread::sleep)
+}
+
 fn fetch(url: &str, limit: u64) -> Result<Vec<u8>> {
     if let Some(path) = url.strip_prefix("file://") {
         return Ok(std::fs::read(path).with_context(|| path.to_string())?);
     }
     // integrity comes from the signature; transport via HTTPS with Web PKI (or local)
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).try_proxy_from_env(true).build();
-    let resp = agent.get(url).call().map_err(|e| anyhow!("{url}: {e}"))?;
+    let resp = agent.get(url).call().map_err(|e| match &e {
+        ureq::Error::Transport(_) => anyhow::Error::new(TransientFetch(format!("{url}: {e}"))),
+        ureq::Error::Status(c, _) if matches!(*c, 408 | 425 | 429 | 500..=599) => {
+            anyhow::Error::new(TransientFetch(format!("{url}: {e}")))
+        }
+        _ => anyhow!("{url}: {e}"),
+    })?;
     let mut v = Vec::new();
     resp.into_reader().take(limit).read_to_end(&mut v)?;
     Ok(v)
@@ -218,6 +307,60 @@ pub fn arch_file() -> &'static str {
     }
 }
 
+/// 0.9.21: the running program is the sensor build (eBPF sensors compiled in). Set once at the start by the agent.
+static SENSOR_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_sensor_build(on: bool) {
+    SENSOR_BUILD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sensor_build() -> bool {
+    SENSOR_BUILD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The sensor variant of the program file (`tyrosecd-sensors-<arch>`): a separate artifact of the same release, listed in the same signed
+/// manifest (the release tool takes it with `--files`), never offered to a standard build.
+pub fn sensors_file() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "tyrosecd-sensors-aarch64",
+        _ => "tyrosecd-sensors-x86_64",
+    }
+}
+
+/// An update that is not installed on purpose (not an error of the download): the running program is a sensor build and the release has
+/// no sensors artifact. A standard program would take the kernel sensors away without anyone deciding it.
+#[derive(Debug)]
+pub struct Held(pub String);
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Held {}
+
+pub fn is_held(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Held>().is_some()
+}
+
+/// Which file of the release replaces the running program: a standard build takes `tyrosecd-<arch>` (as always); a sensor build takes
+/// `tyrosecd-sensors-<arch>` when the release has it and otherwise HOLDS the update (it never turns into a standard build by itself).
+pub fn artifact_name(m: &Manifest, sensor_build: bool) -> std::result::Result<&'static str, Held> {
+    if !sensor_build {
+        return Ok(arch_file());
+    }
+    if m.files.contains_key(sensors_file()) {
+        Ok(sensors_file())
+    } else {
+        Err(Held(format!(
+            "update {} held: this is the sensor build and the release has no {} - it would replace the sensors with the standard program (install the sensor build by hand: see the manual)",
+            m.version,
+            sensors_file()
+        )))
+    }
+}
+
 /// built-in keys with their epochs
 pub fn release_keys() -> Vec<(&'static [u8; 32], u32)> {
     RELEASE_PUBKEYS.iter().copied().zip(RELEASE_KEY_EPOCHS).collect()
@@ -227,8 +370,8 @@ pub fn release_keys() -> Vec<(&'static [u8; 32], u32)> {
 /// manifest is recorded in `data_dir` (only upwards).
 pub fn check(base: &str, data_dir: &str) -> Result<Option<Manifest>> {
     let base = base.trim_end_matches('/');
-    let raw = fetch(&format!("{base}/manifest.json"), 1 << 20)?;
-    let sig = fetch(&format!("{base}/manifest.json.sig"), 1024)?;
+    let raw = fetch_retry(&format!("{base}/manifest.json"), 1 << 20)?;
+    let sig = fetch_retry(&format!("{base}/manifest.json.sig"), 1024)?;
     let (m, epoch) = verify_manifest_any(&raw, &sig, &release_keys(), known_epoch(data_dir), AGENT_VERSION)?;
     if let Err(e) = store_epoch(data_dir, epoch) {
         tyrosd_core::elog!("key epoch {epoch} not saved: {e:#}");
@@ -315,18 +458,170 @@ pub fn binary_version_matches(path: &std::path::Path, version: &str) -> Result<(
     Ok(())
 }
 
-/// Download the new binary, verify it and atomically put it in place of the running one.
+/// Download the new binary (resumable, see `dl`), verify it and atomically put it in place of the running one.
 /// Afterwards the process must restart (systemd: exit code ≠ 0).
 pub fn apply(base: &str, m: &Manifest, data_dir: &str) -> Result<()> {
-    let base = base.trim_end_matches('/');
-    let name = arch_file();
-    let info = m.files.get(name).ok_or_else(|| anyhow!("release does not contain {name}"))?;
-    let bin = fetch(&format!("{base}/{name}"), info.size + 1)?;
-    if bin.len() as u64 != info.size || hex::encode(sha2::Sha256::digest(&bin)) != info.sha256 {
-        bail!("checksum of {name} does not match – update rejected");
-    }
+    let sensors = sensor_build();
+    let build = if sensors { "sensors" } else { "standard" };
+    let name = match artifact_name(m, sensors) {
+        Ok(n) => n,
+        Err(h) => {
+            state_write_n(data_dir, &m.version, "", 0, 0, "held", &h.0, 0);
+            history_push(data_dir, &m.version, "", build, 0, "held");
+            return Err(h.into());
+        }
+    };
+    let bin = match fetch_release(base, m, name, data_dir, &crate::dl::DlCfg::default()) {
+        Ok(b) => b,
+        Err(e) => {
+            let st = state_json(data_dir);
+            let get = |k: &str| st.as_ref().map(|v| v[k].clone()).unwrap_or_default();
+            history_push(data_dir, &m.version, get("variant").as_str().unwrap_or(""), build, get("bytes").as_u64().unwrap_or(0), "download failed");
+            return Err(e);
+        }
+    };
+    // the variant (zst|plain) the download used was written to the state file by `fetch_release`
+    let variant = state_json(data_dir).and_then(|v| v["variant"].as_str().map(String::from)).unwrap_or_default();
     let exe = std::env::current_exe()?.canonicalize()?;
-    install(&exe, &bin, &m.version, data_dir)
+    let r = install(&exe, &bin, &m.version, data_dir);
+    match &r {
+        Ok(()) => {
+            // 0.9.21 (O1): the size of what was installed, no longer 0
+            state_write_n(data_dir, &m.version, &variant, bin.len() as u64, bin.len() as u64, "installed", "", 0);
+            history_push(data_dir, &m.version, &variant, build, bin.len() as u64, "installed");
+            crate::dl::remove_all(data_dir);
+        }
+        Err(e) => {
+            let t = state_tries(data_dir) + 1;
+            state_write_n(data_dir, &m.version, &variant, bin.len() as u64, bin.len() as u64, "install failed", &format!("{e:#}"), t);
+            history_push(data_dir, &m.version, &variant, build, bin.len() as u64, "install failed");
+        }
+    }
+    r
+}
+
+const HISTORY_FILE: &str = "update-history.json";
+const HISTORY_MAX: usize = 10;
+
+/// 0.9.21 (inventory `agent.update_history`): the last 10 update attempts `{ts, from, to, variant (zst|plain), build (standard|sensors),
+/// bytes, result (installed | install failed | download failed | held)}`. Only the end of an attempt is written (not every retry step).
+pub fn history_json(data_dir: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(format!("{data_dir}/{HISTORY_FILE}")).ok()?).ok()?;
+    v.is_array().then_some(v)
+}
+
+fn history_push(data_dir: &str, to: &str, variant: &str, build: &str, bytes: u64, result: &str) {
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut v: Vec<serde_json::Value> = history_json(data_dir).and_then(|j| j.as_array().cloned()).unwrap_or_default();
+    // a held update is not entered again and again: one entry per version and result
+    if v.last().is_some_and(|l| l["to"] == to && l["result"] == result && l["build"] == build) {
+        v.pop();
+    }
+    v.push(serde_json::json!({ "ts": ts, "from": AGENT_VERSION, "to": to, "variant": variant, "build": build, "bytes": bytes, "result": result }));
+    while v.len() > HISTORY_MAX {
+        v.remove(0);
+    }
+    if let Ok(b) = serde_json::to_vec(&v) {
+        let _ = tyrosd_core::heal::write_atomic(std::path::Path::new(&format!("{data_dir}/{HISTORY_FILE}")), &b); // best effort
+    }
+}
+
+/// The compressed entry belonging to `name` (`<name>.zst`), only if it is complete and consistent with the plain entry.
+fn compressed_entry<'a>(m: &'a Manifest, name: &str, plain: &FileInfo) -> Option<&'a FileInfo> {
+    let z = m.files.get(&format!("{name}.zst"))?;
+    let ok = z.raw_sha256.as_deref() == Some(plain.sha256.as_str()) && z.raw_size == Some(plain.size) && z.size > 0 && z.size < plain.size;
+    ok.then_some(z)
+}
+
+fn key16(sha: &str) -> String {
+    sha.chars().filter(|c| c.is_ascii_hexdigit()).take(16).collect()
+}
+
+/// Fetch `name` of the release, verified against the signed manifest (size and SHA-256 of the unpacked file).
+///
+/// 1. If the manifest has a consistent compressed entry (`<name>.zst`) and it did not fail before: download it (resumable),
+///    unpack it inside the agent (never with an external program), verify the unpacked file.
+/// 2. ANY failure of the compressed way falls back to the plain file in the same call, except for a temporary network failure
+///    that brought new bytes (then the next round simply continues the compressed download). A compressed file that turned out to
+///    be bad (404, cannot be unpacked, wrong hash, too large) is remembered, so later rounds go straight to the plain file.
+/// 3. The plain file is downloaded resumable; its failure is returned (caller pauses and repeats).
+pub fn fetch_release(base: &str, m: &Manifest, name: &str, data_dir: &str, cfg: &crate::dl::DlCfg) -> Result<Vec<u8>> {
+    use crate::dl::{self, Kind, Target};
+    let base = base.trim_end_matches('/');
+    let info = m.files.get(name).ok_or_else(|| anyhow!("release does not contain {name}"))?;
+    let plain = Target { url: format!("{base}/{name}"), size: info.size, sha256: info.sha256.clone() };
+    let zt = compressed_entry(m, name, info).map(|z| Target { url: format!("{base}/{name}.zst"), size: z.size, sha256: z.sha256.clone() });
+    let mut keep = vec![key16(&plain.sha256)];
+    if let Some(zt) = &zt {
+        keep.push(key16(&zt.sha256));
+    }
+    dl::cleanup_stale(data_dir, &keep);
+    let tries = state_tries(data_dir) + 1;
+    if let Some(zt) = &zt {
+        let k = key16(&zt.sha256);
+        let bad = dl::dl_dir(data_dir).join(format!("{k}.bad"));
+        if !bad.exists() {
+            state_write_n(data_dir, &m.version, "zst", 0, zt.size, "downloading", "", tries);
+            let r = dl::download(zt, data_dir, cfg).and_then(|path| {
+                let bin = dl::unzstd_verified(&path, info.size, &info.sha256)?;
+                let _ = std::fs::remove_file(&path);
+                Ok(bin)
+            });
+            match r {
+                Ok(bin) => return Ok(bin),
+                Err(e) => {
+                    state_write_n(data_dir, &m.version, "zst", e.new_bytes, zt.size, "failed", &e.msg, tries);
+                    if e.kind == Kind::Transient && e.new_bytes > 0 && tries <= 8 {
+                        return Err(anyhow::Error::new(e)); // progress: the next round continues the compressed download
+                    }
+                    tyrosd_core::elog!("compressed update download failed ({}) – using the plain file", e.msg);
+                    if matches!(e.kind, Kind::NotFound | Kind::Integrity | Kind::Limit) {
+                        let _ = std::fs::create_dir_all(dl::dl_dir(data_dir));
+                        let _ = std::fs::write(&bad, b"bad");
+                        let _ = std::fs::remove_file(dl::dl_dir(data_dir).join(format!("{k}.part")));
+                    }
+                }
+            }
+        }
+    }
+    state_write_n(data_dir, &m.version, "plain", 0, plain.size, "downloading", "", tries);
+    match dl::download(&plain, data_dir, cfg) {
+        Ok(path) => {
+            let bin = std::fs::read(&path).with_context(|| path.display().to_string())?;
+            if bin.len() as u64 != info.size || hex::encode(sha2::Sha256::digest(&bin)) != info.sha256 {
+                let _ = std::fs::remove_file(&path);
+                bail!("checksum of {name} does not match – update rejected");
+            }
+            // the verified file stays until the program is installed (`apply`), so a failed exchange does not cost a download
+            Ok(bin)
+        }
+        Err(e) => {
+            state_write_n(data_dir, &m.version, "plain", e.new_bytes, plain.size, "failed", &e.msg, tries);
+            Err(anyhow::Error::new(e))
+        }
+    }
+}
+
+const STATE_FILE: &str = "update-state.json";
+
+/// State of the last update attempt for the inventory (`agent.update`) and `tyrosecd update`:
+/// `{last_try, version, variant (zst|plain), bytes, total, result, error, tries}`.
+pub fn state_json(data_dir: &str) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(format!("{data_dir}/{STATE_FILE}")).ok()?).ok()
+}
+
+fn state_tries(data_dir: &str) -> u64 {
+    state_json(data_dir).and_then(|v| v["tries"].as_u64()).unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn state_write_n(data_dir: &str, version: &str, variant: &str, bytes: u64, total: u64, result: &str, error: &str, tries: u64) {
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let v = serde_json::json!({ "last_try": ts, "version": version, "variant": variant, "bytes": bytes, "total": total, "result": result,
+        "error": error.chars().take(300).collect::<String>(), "tries": tries });
+    if let Ok(b) = serde_json::to_vec(&v) {
+        let _ = tyrosd_core::heal::write_atomic(std::path::Path::new(&format!("{data_dir}/{STATE_FILE}")), &b); // best effort
+    }
 }
 
 /// Free space (bytes) available to non-root users on the file system of `dir`; `None` if unknown
@@ -497,6 +792,21 @@ pub fn failed_version(data_dir: &str) -> Option<String> {
     Some(mk.to)
 }
 
+/// 0.9.21 RC3 (M40): the systemd guard put the old program back after a new one failed to start (`update.failed`): one entry `rolled back` in the
+/// history for that version (the program that failed cannot write it itself). Once: an entry for that version and result is not repeated.
+/// Returns whether an entry was made.
+pub fn note_rollback(data_dir: &str) -> bool {
+    let Some(to) = failed_version(data_dir) else { return false };
+    let seen = history_json(data_dir).and_then(|j| j.as_array().cloned()).unwrap_or_default().iter().any(|e| e["to"] == to.as_str() && e["result"] == "rolled back");
+    if seen {
+        return false;
+    }
+    let build = if sensor_build() { "sensors" } else { "standard" };
+    let (variant, bytes) = state_json(data_dir).filter(|v| v["version"] == to.as_str()).map(|v| (v["variant"].as_str().unwrap_or("").to_string(), v["bytes"].as_u64().unwrap_or(0))).unwrap_or_default();
+    history_push(data_dir, &to, &variant, build, bytes, "rolled back");
+    true
+}
+
 /// Call after a stable run time: update confirmed. Returns (from, to).
 pub fn confirm(data_dir: &str) -> Option<(String, String)> {
     let path = format!("{data_dir}/update.json");
@@ -504,6 +814,7 @@ pub fn confirm(data_dir: &str) -> Option<(String, String)> {
     // also an empty or cut-short marker is removed (review N-N1), otherwise the update would never be confirmed
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{data_dir}/update.attempts")); // counter of the systemd guard
+    crate::dl::remove_all(data_dir); // leftovers of the download (0.9.20)
     let mk = mk.ok()?;
     Some((mk.from, mk.to))
 }
@@ -511,6 +822,60 @@ pub fn confirm(data_dir: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_only_for_temporary_errors_and_with_limit() {
+        let tr = || anyhow::Error::new(TransientFetch("timed out".into()));
+        // temporary error twice, then success: 3 calls, 2 pauses
+        let mut calls = 0;
+        let mut pauses = vec![];
+        let r = fetch_retry_with(
+            "u",
+            10,
+            3,
+            7,
+            |_, _| {
+                calls += 1;
+                if calls < 3 {
+                    Err(tr())
+                } else {
+                    Ok(vec![1])
+                }
+            },
+            |d| pauses.push(d),
+        );
+        assert_eq!(r.unwrap(), vec![1]);
+        assert_eq!((calls, pauses.len()), (3, 2));
+        assert!(pauses[0] >= Duration::from_secs(5) && pauses[0] <= Duration::from_millis(7500));
+        assert!(pauses[1] >= Duration::from_secs(20) && pauses[1] <= Duration::from_secs(30));
+        // always temporary: stops after `attempts`
+        let mut calls = 0;
+        let r = fetch_retry_with("u", 10, 3, 7, |_, _| { calls += 1; Err(tr()) }, |_| {});
+        assert!(r.is_err() && is_transient(&r.unwrap_err()));
+        assert_eq!(calls, 3);
+        // permanent error (404, signature, ...): no repeat
+        let mut calls = 0;
+        let r = fetch_retry_with("u", 10, 3, 7, |_, _| { calls += 1; Err(anyhow!("404")) }, |_| panic!("no pause"));
+        assert!(r.is_err() && !is_transient(&r.unwrap_err()));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn retry_delay_is_capped_and_jittered() {
+        for n in 0..10u32 {
+            for seed in 0..50u64 {
+                let d = retry_delay(n, seed);
+                assert!(d <= Duration::from_millis(450_000), "{d:?}");
+                assert!(d >= Duration::from_secs(5));
+            }
+        }
+        assert_ne!(retry_delay(2, 1), retry_delay(2, 2));
+        // pause after a failure: temporary 10-15 min, otherwise one hour
+        let t = anyhow::Error::new(TransientFetch("x".into())).context("update");
+        let p = pause_after_failure(&t, 99);
+        assert!(p >= Duration::from_secs(600) && p <= Duration::from_secs(900));
+        assert_eq!(pause_after_failure(&anyhow!("signature invalid"), 99), Duration::from_secs(3600));
+    }
 
     #[test]
     fn waiting_for_the_data_directory_is_no_failed_update_start() {
@@ -971,5 +1336,91 @@ mod hardening_tests {
         assert!(!source_allowed("https://user@get.tyrosec.com/x", &allowed));
         assert!(!source_allowed("https://get.tyrosec.com/../../etc", &allowed));
         assert!(!source_allowed("http://169.254.169.254/latest", &allowed));
+    }
+}
+
+#[cfg(test)]
+mod sensors_variant_tests {
+    use super::*;
+
+    /// `set_sensor_build` is a process-wide switch: the tests that look at `apply` take turns
+    static BUILD_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn manifest(files: &[&str]) -> Manifest {
+        let fi = || FileInfo { sha256: "0".repeat(64), size: 1, raw_sha256: None, raw_size: None };
+        Manifest { product: "tyrosecd-agent".into(), version: "9.9.9".into(), files: files.iter().map(|f| (f.to_string(), fi())).collect(), expires: 0, key_epoch: None }
+    }
+
+    #[test]
+    fn a_standard_build_takes_the_standard_file_and_never_the_sensors_file() {
+        let m = manifest(&["tyrosecd-x86_64", "tyrosecd-aarch64", "tyrosecd-sensors-x86_64", "tyrosecd-sensors-aarch64"]);
+        assert_eq!(artifact_name(&m, false).unwrap(), arch_file());
+    }
+
+    #[test]
+    fn a_sensor_build_takes_the_sensors_file_or_holds_the_update() {
+        let both = manifest(&["tyrosecd-x86_64", "tyrosecd-aarch64", "tyrosecd-sensors-x86_64", "tyrosecd-sensors-aarch64"]);
+        assert_eq!(artifact_name(&both, true).unwrap(), sensors_file());
+        // the release has no sensors artifact: the update is held, the standard program is NOT installed over the sensor build
+        let only = manifest(&["tyrosecd-x86_64", "tyrosecd-aarch64"]);
+        let h = artifact_name(&only, true).unwrap_err();
+        assert!(h.0.contains("held") && h.0.contains("sensor build") && h.0.contains(sensors_file()), "{}", h.0);
+        assert!(is_held(&anyhow::Error::new(h)));
+        assert!(!is_held(&anyhow!("network")));
+    }
+
+    #[test]
+    fn apply_holds_without_touching_anything() {
+        let _b = BUILD_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tempfile::tempdir().unwrap();
+        let dd = d.path().to_str().unwrap();
+        set_sensor_build(true);
+        let r = apply("https://example.invalid/", &manifest(&["tyrosecd-x86_64", "tyrosecd-aarch64"]), dd);
+        set_sensor_build(false);
+        assert!(is_held(&r.unwrap_err()));
+        let st = state_json(dd).unwrap();
+        assert_eq!((st["result"].as_str(), st["version"].as_str()), (Some("held"), Some("9.9.9")));
+        let h = history_json(dd).unwrap();
+        assert_eq!((h[0]["result"].as_str(), h[0]["build"].as_str(), h[0]["to"].as_str()), (Some("held"), Some("sensors"), Some("9.9.9")));
+        // no download folder, no program files
+        assert!(!std::path::Path::new(&format!("{dd}/update.json")).exists());
+    }
+
+    /// RC3 (M40): a rollback by the guard is one line `rolled back` of the history, once; a failed download and an installed update are lines too
+    #[test]
+    fn a_rollback_by_the_guard_is_a_line_of_the_history_once() {
+        let d = tempfile::tempdir().unwrap();
+        let dd = d.path().to_str().unwrap();
+        assert!(!note_rollback(dd), "no update.failed: nothing to note");
+        std::fs::write(format!("{dd}/update.failed"), r#"{"from":"0.9.20","to":"0.9.21","ts":1,"attempts":3}"#).unwrap();
+        assert!(note_rollback(dd));
+        assert!(!note_rollback(dd), "once");
+        history_push(dd, "0.9.22", "zst", "standard", 8_000_000, "installed");
+        history_push(dd, "0.9.23", "plain", "sensors", 1234, "download failed");
+        let h = history_json(dd).unwrap();
+        let rows: Vec<(String, String, u64)> = h.as_array().unwrap().iter().map(|e| (e["to"].as_str().unwrap().into(), e["result"].as_str().unwrap().into(), e["bytes"].as_u64().unwrap())).collect();
+        assert_eq!(rows[0].0, "0.9.21");
+        assert_eq!(rows[0].1, "rolled back");
+        assert_eq!(rows[1], ("0.9.22".into(), "installed".into(), 8_000_000));
+        assert_eq!(rows[2], ("0.9.23".into(), "download failed".into(), 1234));
+        assert!(h[0]["variant"].is_string() && h[0]["build"].is_string() && h[0]["bytes"].is_number() && h[0]["result"].is_string());
+    }
+
+    #[test]
+    fn the_history_keeps_the_last_ten_and_one_entry_per_held_version() {
+        let d = tempfile::tempdir().unwrap();
+        let dd = d.path().to_str().unwrap();
+        for i in 0..14 {
+            history_push(dd, &format!("1.0.{i}"), "zst", "standard", 1000 + i, "installed");
+        }
+        let h = history_json(dd).unwrap();
+        assert_eq!(h.as_array().unwrap().len(), 10);
+        assert_eq!(h[0]["to"], "1.0.4");
+        assert_eq!(h[9]["bytes"], 1013, "the byte count is kept (O1: not 0)");
+        for _ in 0..5 {
+            history_push(dd, "2.0.0", "", "sensors", 0, "held");
+        }
+        let h = history_json(dd).unwrap();
+        assert_eq!(h.as_array().unwrap().iter().filter(|e| e["to"] == "2.0.0").count(), 1);
     }
 }

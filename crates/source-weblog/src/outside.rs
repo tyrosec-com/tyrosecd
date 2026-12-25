@@ -90,9 +90,26 @@ pub fn is_checker_ua(ua: &str) -> bool {
     !ver.is_empty() && ver.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+static PROBE_IPS: std::sync::Mutex<Vec<std::net::IpAddr>> = std::sync::Mutex::new(Vec::new());
+
+/// 0.9.19 (real case: access log in Common Log Format, no User-Agent): addresses the exposure check comes from, from the agent
+/// configuration (`outside_probe_ips` in agent.toml, set by the operator - never from a request header). A request from one of
+/// them counts as the operator's check just like one with the check's User-Agent, under the same strict conditions (GET/HEAD,
+/// no attack pattern, exact catalog path). At most 16 entries, invalid entries are ignored.
+pub fn set_probe_ips(ips: &[String]) {
+    // IPv4-mapped IPv6 (`::ffff:203.0.113.5`, as dual-stack servers log it) is the same address as the IPv4 form
+    let v: Vec<std::net::IpAddr> = ips.iter().filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok()).map(|a| a.to_canonical()).take(16).collect();
+    *PROBE_IPS.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
+
+pub fn probe_ip(ip: &str) -> bool {
+    let Ok(a) = ip.parse::<std::net::IpAddr>() else { return false };
+    PROBE_IPS.lock().unwrap_or_else(|e| e.into_inner()).contains(&a.to_canonical())
+}
+
 /// Request of the operator's exposure check (see module description). `attack` = result of `attack_pattern(r)`.
 pub fn outside_check(r: &Req, attack: Option<&str>) -> bool {
-    if attack.is_some() || !matches!(r.method.as_str(), "GET" | "HEAD") || !is_checker_ua(&r.ua) {
+    if attack.is_some() || !matches!(r.method.as_str(), "GET" | "HEAD") || !(is_checker_ua(&r.ua) || probe_ip(&r.ip)) {
         return false;
     }
     if r.query.is_empty() {
@@ -182,6 +199,92 @@ mod tests {
         let v = stats(&mut a).expect("probing statistics of the other client");
         assert_eq!(v["ips"][0]["ip"], "203.0.113.78");
         assert_eq!(v["ips"].as_array().unwrap().len(), 1);
+    }
+
+    /// 0.9.19 (real case 15.12.): a catch-all answer of 124 bytes for a 29 MB dump is no download; a really served or
+    /// large partly served dump is still reported; the probe address comes from the configuration only
+    #[test]
+    fn stand_in_answer_is_no_download_but_real_dumps_stay() {
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(format!("oc-size-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let f = std::fs::File::create(root.join("dump.sql")).unwrap();
+        f.set_len(29 * 1024 * 1024).unwrap();
+        drop(f);
+        // global state of the probe addresses: reset even when an assertion fails
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_probe_ips(&[]);
+            }
+        }
+        let _reset = Reset;
+        let probe = "203.0.113.201";
+        set_probe_ips(&[probe.to_string(), "not an ip".to_string()]);
+        // `fb`: the website answered another (not existing) address with a page of this size before = its fallback page
+        let judge_fb = |ip: &str, m: &str, st: u16, size: u64, fb: Option<u64>| -> Option<(String, String)> {
+            let mut a = crate::Analyzer::new(Arc::new(crate::RecentPhp::default()));
+            a.set_sites(vec![(root.to_string_lossy().into_owned(), String::new())]);
+            if let Some(n) = fb {
+                a.feed(&line("198.51.100.77", "GET", "/backup.sql", 200, n, "-"), "l");
+            }
+            let out = a.feed(&line(ip, m, "/dump.sql", st, size, "-"), "l");
+            out.into_iter().find_map(|o| match o {
+                crate::Out::Detect(d) if d.rule == "web_sensitive_file_served" => Some((d.severity, d.detail)),
+                _ => None,
+            })
+        };
+        let judge = |ip: &str, m: &str, st: u16, size: u64| judge_fb(ip, m, st, size, None);
+        // 124 bytes with status 200 and the site's confirmed fallback page of that size: nothing, from the check and from anyone
+        assert!(judge_fb("198.51.100.9", "GET", 200, 124, Some(150)).is_none());
+        // merged with 0.9.18: the exposure check (probe address on a catalog path) is never a placeholder - it reads only the first bytes
+        let (sev, d) = judge_fb(probe, "GET", 200, 124, Some(124)).expect("the check's own request is a real hit");
+        assert_eq!(sev, "high");
+        assert!(d.contains("exposure check"), "{d}");
+        assert_eq!(judge_fb("198.51.100.9", "GET", 200, 31_000, Some(31_000)).unwrap().0, "high", "a taught 31 KB size explains nothing");
+        // without that confirmation the first bytes of a dump are a possible partial download: reported (0.9.18 rating, high)
+        let (sev, d) = judge("198.51.100.9", "GET", 200, 31_000).expect("unconfirmed small answer is reported");
+        assert_eq!(sev, "high");
+        assert!(d.contains("Only 31000 of"), "{d}");
+        assert_eq!(judge_fb("198.51.100.9", "GET", 200, 31_000, Some(500)).unwrap().0, "high", "fallback of another size confirms nothing");
+        // 1-4 KB without a confirmed fallback is a hit, with one it is the stand-in page
+        assert!(judge("198.51.100.9", "GET", 200, 2_000).is_some());
+        assert!(judge_fb("198.51.100.9", "GET", 200, 2_000, Some(2_000)).is_none());
+        // a stand-in answer must not teach the fallback size: a later small answer of the same size is still reported
+        {
+            let mut a = crate::Analyzer::new(Arc::new(crate::RecentPhp::default()));
+            a.set_sites(vec![(root.to_string_lossy().into_owned(), String::new())]);
+            let first = a.feed(&line("198.51.100.9", "GET", "/dump.sql", 200, 31_000, "-"), "l");
+            assert_eq!(first.len(), 1);
+            assert!(!a.is_fallback_for_test(31_000));
+            // partial first, whole later: both are reported (the dedup key carries the severity)
+            let whole = a.feed(&line("198.51.100.9", "GET", "/dump.sql", 200, 29 * 1024 * 1024, "-"), "l");
+            assert!(whole.iter().any(|o| matches!(o, crate::Out::Detect(d) if d.severity == "high")), "complete download after a partial one");
+        }
+        // IPv4-mapped IPv6 as logged by dual-stack servers is the configured IPv4 address
+        assert!(probe_ip("::ffff:203.0.113.201") && !probe_ip("::ffff:203.0.113.202"));
+        set_probe_ips(&["::ffff:203.0.113.5".to_string()]);
+        assert!(probe_ip("203.0.113.5"));
+        set_probe_ips(&[probe.to_string(), "not an ip".to_string()]);
+        // the whole file, or most of it: high; compressed (30 %) or cut after 2 MB: reported, one level lower with a note
+        assert_eq!(judge("198.51.100.9", "GET", 200, 29 * 1024 * 1024).unwrap().0, "high");
+        assert_eq!(judge("198.51.100.9", "GET", 200, 20 * 1024 * 1024).unwrap().0, "high");
+        // merged with 0.9.18: a compressed or cut transfer is never lowered
+        assert_eq!(judge("198.51.100.9", "GET", 200, 9 * 1024 * 1024).unwrap().0, "high");
+        assert_eq!(judge("198.51.100.9", "GET", 200, 2 * 1024 * 1024).unwrap().0, "high", "cut transfer: data has left");
+        // a 206 answer (range) is a download, not judged by size
+        assert_eq!(judge("198.51.100.9", "GET", 206, 5000).map(|x| x.0).unwrap_or_default(), "");
+        // the probe address is named in the report of a real download
+        let (_, d) = judge(probe, "GET", 200, 29 * 1024 * 1024).unwrap();
+        assert!(d.contains("exposure check"), "{d}");
+        // the probe address alone proves nothing for other paths or attack patterns (only for catalog paths, like the User-Agent)
+        let r = line(probe, "GET", "/admin", 404, 100, "-");
+        assert!(!outside_check(&r, None) && probe_ip(probe) && !probe_ip("203.0.113.202") && !probe_ip("not an ip"));
+        assert!(outside_check(&line(probe, "GET", "/swagger.json", 404, 100, "-"), None), "catalog path from the configured address");
+        assert!(!outside_check(&line(probe, "POST", "/swagger.json", 404, 100, "-"), None));
+        assert!(!outside_check(&line("203.0.113.202", "GET", "/swagger.json", 404, 100, "-"), None), "another address, no User-Agent");
+        assert_eq!(crate::answer_share(&line(probe, "HEAD", "/x", 200, 0, "-"), 1 << 30), crate::AnswerShare::Whole);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// a file that is really served stays a finding, with a note that the check requested it

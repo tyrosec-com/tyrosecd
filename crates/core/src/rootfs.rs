@@ -8,14 +8,15 @@
 //! - open with `O_PATH` first, check via `fstat` (only regular files or directories), then read via the descriptor
 //!   – no opening of devices/FIFOs, no race between check and read
 //! - fixed size limits per file
-//! - without `openat2` (kernel < 5.6, `ENOSYS`) there is **no** fallback to unsafe opening: the root is then
-//!   not read at all (`FsRoot::contained` fails)
+//! - without `openat2` (kernel < 5.6, or `ENOSYS` from the seccomp filter of `RestrictSUIDSGID=yes`, 0.9.21 RC3) there is **no** fallback to
+//!   unsafe opening: the same containment is done in user space step by step (`resolve_in_root`, `O_NOFOLLOW` per component)
 //!
 //! `FsRoot::Host` reads path-based under a prefix as before (own system, test roots), with the same
 //! checks on file type and size.
 
 use std::ffi::CString;
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -62,14 +63,115 @@ fn openat2(dir: &OwnedFd, rel: &str, flags: i32) -> io::Result<OwnedFd> {
     let p = rel_cstr(rel)?;
     // openat2 is strict: with O_PATH only O_DIRECTORY/O_NOFOLLOW/O_CLOEXEC are allowed (otherwise EINVAL)
     let extra = if flags & libc::O_PATH != 0 { libc::O_CLOEXEC } else { libc::O_CLOEXEC | libc::O_NOCTTY };
+    if NO_OPENAT2.load(Ordering::Relaxed) {
+        return resolve_in_root(dir, rel, flags);
+    }
     let how = OpenHow { flags: (flags | extra) as u64, mode: 0, resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS };
     // SAFETY: valid pointers to p/how for the duration of the call; result is a new descriptor or -1
     let r = unsafe { libc::syscall(SYS_OPENAT2, dir.as_raw_fd(), p.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
     if r < 0 {
-        return Err(io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        // 0.9.21 RC3 (M39): `openat2` is not there: kernel < 5.6, or a sandbox that refuses it. The unit of the agent has `RestrictSUIDSGID=yes`,
+        // whose seccomp filter answers `openat2` with ENOSYS (the mode sits in a structure the filter cannot read). The same containment is then
+        // done in user space (`resolve_in_root`): step by step relative to the descriptors of the root, no symlink is followed by the kernel.
+        if e.raw_os_error() == Some(libc::ENOSYS) {
+            NO_OPENAT2.store(true, Ordering::Relaxed);
+            return resolve_in_root(dir, rel, flags);
+        }
+        return Err(e);
     }
     // SAFETY: r is a just-opened descriptor that we own
     Ok(unsafe { OwnedFd::from_raw_fd(r as i32) })
+}
+
+/// `openat2` answered ENOSYS: remembered (the fallback is used from then on)
+static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
+
+const MAX_LINKS: u32 = 40;
+const MAX_STEPS: usize = 4_096;
+
+fn dir_fd_step(cur: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    let c = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: valid C string and descriptor; O_NOFOLLOW: a symlink (also a magic link of /proc) is NOT followed, only opened itself
+    let r = unsafe { libc::openat(cur.as_raw_fd(), c.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just-opened descriptor
+    Ok(unsafe { OwnedFd::from_raw_fd(r) })
+}
+
+fn readlink_fd(fd: &OwnedFd) -> io::Result<String> {
+    let mut buf = vec![0u8; 4096];
+    let empty = CString::new("").unwrap();
+    // SAFETY: valid buffer and C string; an empty path names the (O_PATH) descriptor itself
+    let n = unsafe { libc::readlinkat(fd.as_raw_fd(), empty.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(n as usize);
+    String::from_utf8(buf).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+}
+
+/// The containment of `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` in user space: every component is opened relative to the descriptor of its
+/// parent with `O_NOFOLLOW`; a symlink is read (`readlinkat`) and resolved again from the root (absolute) or from its directory (relative), `..` goes up
+/// on our own stack and never above the root, so nothing leaves the root and the kernel never follows a link. Magic links of `/proc` are only read as
+/// text, never followed. The result is checked (`O_DIRECTORY`) and reopened with `flags` through `/proc/self/fd` (as `reopen`).
+fn resolve_in_root(root: &OwnedFd, rel: &str, flags: i32) -> io::Result<OwnedFd> {
+    use std::collections::VecDeque;
+    // SAFETY: duplicate of a valid descriptor
+    let d = unsafe { libc::fcntl(root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if d < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just-duplicated descriptor
+    let mut stack: Vec<OwnedFd> = vec![unsafe { OwnedFd::from_raw_fd(d) }];
+    let split = |s: &str| s.split('/').filter(|c| !c.is_empty() && *c != ".").map(str::to_string).collect::<VecDeque<String>>();
+    let mut todo = split(rel);
+    let (mut links, mut steps) = (0u32, 0usize);
+    while let Some(c) = todo.pop_front() {
+        steps += 1;
+        if steps > MAX_STEPS {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        if c == ".." {
+            if stack.len() > 1 {
+                stack.pop();
+            }
+            continue;
+        }
+        let cur = stack.last().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let fd = dir_fd_step(cur, &c)?;
+        let st = fstat(&fd)?;
+        if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            if todo.is_empty() && flags & libc::O_NOFOLLOW != 0 {
+                stack.push(fd);
+                break;
+            }
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let t = readlink_fd(&fd)?;
+            if t.starts_with('/') {
+                stack.truncate(1);
+            }
+            let mut front = split(&t);
+            front.append(&mut todo);
+            todo = front;
+            continue;
+        }
+        stack.push(fd);
+    }
+    let last = stack.pop().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    if flags & libc::O_DIRECTORY != 0 && kind_of(fstat(&last)?.st_mode) != Kind::Dir {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    if flags & libc::O_PATH != 0 {
+        return Ok(last);
+    }
+    let f = reopen(&last, flags)?;
+    Ok(OwnedFd::from(f))
 }
 
 fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
@@ -280,8 +382,18 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    /// with `openat2` and with it refused (ENOSYS: kernel < 5.6 or `RestrictSUIDSGID=yes`, M39): the user-space containment gives the same answers
     #[test]
     fn contained_reads_stay_inside_root() {
+        NO_OPENAT2.store(false, Ordering::Relaxed);
+        contained_case();
+        NO_OPENAT2.store(true, Ordering::Relaxed);
+        contained_case();
+        NO_OPENAT2.store(false, Ordering::Relaxed);
+    }
+
+
+    fn contained_case() {
         if !FsRoot::openat2_supported() {
             eprintln!("openat2 not available – test skipped");
             return;

@@ -10,8 +10,16 @@ name = "tyrosecd"
 path = "src/main.rs"
 
 [features]
+# The standard build (and release) has NO eBPF sensors: they are a separate artifact (`--features ebpf`, needs the BPF object from
+# agent/ebpf/build.sh, see ebpf/README-release.txt; crates/ebpf/build.rs refuses a release with a missing or stale object)
+default = []
+ebpf = ["tyrosd-ebpf/bpf"]
+# lab builds only (see tyrosd-ebpf)
+lab = ["ebpf", "tyrosd-ebpf/lab", "tyrosd-tls/lab"]
 # test builds only (container tests of the waiting mode): see tyrosd-core
 test-hooks = ["tyrosd-core/test-hooks"]
+# TLS observer with the kernel side (needs the compiled BPF object, see crates/tls/bpf/build.sh); not in the normal build
+tls-bpf = ["tyrosd-tls/bpf"]
 
 [dependencies]
 anyhow.workspace = true
@@ -27,6 +35,8 @@ tyrosd-check.workspace = true
 tyrosd-yara.workspace = true
 walkdir.workspace = true
 tyrosd-detect.workspace = true
+tyrosd-ebpf.workspace = true
+tyrosd-tls.workspace = true
 tyrosd-proto.workspace = true
 tyrosd-transport.workspace = true
 tyrosd-metrics.workspace = true

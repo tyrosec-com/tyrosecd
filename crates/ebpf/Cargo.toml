@@ -1,0 +1,30 @@
+[package]
+name = "tyrosd-ebpf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read-only capability probe for eBPF (stage E0) and measurement of TLS readability without BPF (stage T0)"
+
+[features]
+# the loader (aya) and the embedded BPF object; without it the crate only has the probe, the parser and the policy
+default = ["bpf"]
+bpf = ["dep:aya"]
+# lab builds only: load a given object (verifier rejection tests) and tune the helper; never in a release
+lab = ["bpf"]
+# development / tests in the release profile: build without the BPF object instead of stopping (build.rs). Never for a release.
+allow-no-object = []
+# test helper (small ELF files) for the tests of other crates (tyrosd-tls)
+testelf = []
+
+[dependencies]
+aya = { version = "=0.16.0", default-features = false, optional = true }
+tyrosd-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+# already in the dependency tree (ureq); only used to read /proc/config.gz
+flate2 = { workspace = true }
+
+[dev-dependencies]
+tempfile.workspace = true

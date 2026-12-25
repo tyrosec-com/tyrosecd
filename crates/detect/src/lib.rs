@@ -716,8 +716,17 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
             let verb = behavior::recon_verb(&p.cmdline)
                 .or_else(|| behavior::recon_verb(&format!("{} {}", p.comm, p.cmdline.split_once(' ').map(|x| x.1).unwrap_or(""))));
             if let Some(v) = verb.filter(|v| behavior::strong_recon(v)).filter(|_| !behavior::routine_recon(&proc::trusted_chain(pid, 6))) {
-                return Some(det("web_user_recon", "high", format!("Web server account runs a discovery command: {v}"),
-                    format!("{}\nUser: {acc} (web server account, started outside the web server)\nWeb applications do not look up users, addresses or routes with such commands – typical of an intruder with a shell as the web user", p.cmdline),
+                // 0.9.19 (dev server 12.12.): a developer who logs in over SSH and switches to the web user (`bash <- su <- bash <-
+                // sshd`) is an interactive session, not a web shell: one level lower, with the explanation. Never when the web
+                // server itself is in the chain (that case does not get here).
+                let session = behavior::admin_session_chain(&proc::trusted_chain(pid, 6));
+                let note = if session {
+                    "\nStarted from an interactive session (SSH login, then su/sudo to the web user) - an administrator or developer; check the login if it was not you"
+                } else {
+                    "\nWeb applications do not look up users, addresses or routes with such commands – typical of an intruder with a shell as the web user"
+                };
+                return Some(det("web_user_recon", if session { "medium" } else { "high" }, format!("Web server account runs a discovery command: {v}"),
+                    format!("{}\nUser: {acc} (web server account, started outside the web server){note}", p.cmdline),
                     &p, chain, web_user_key(acc, &v, &p.comm)));
             }
         }
@@ -974,11 +983,41 @@ Single commands are everyday admin work; many different ones in a row are typica
     None
 }
 
+/// 0.9.19: the text of a detection contains command lines (attacker controlled). Control characters other than line feed and tab
+/// become spaces, and a line that starts with `Container:` (a forged container line, e.g. from `\nContainer: docker:...` inside an
+/// argument) is changed to `Container (text):` - only the line the agent appends itself carries the real marker. Everything else,
+/// including the length, stays as it was.
+fn defuse_container_lines(detail: &str) -> String {
+    let flat: String = detail.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { ' ' } else { c }).collect();
+    flat.split('\n')
+        .map(|l| {
+            let t = l.trim_start();
+            if t.len() >= 10 && t.is_char_boundary(10) && t[..10].eq_ignore_ascii_case("container:") {
+                let indent = &l[..l.len() - t.len()];
+                format!("{indent}Container (text):{}", &t[10..])
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn det(rule: &str, sev: &str, title: String, detail: String, p: &proc::Info, chain: Vec<String>, key: String) -> Detection {
     let detail = if p.gone { format!("{detail}\n(process had already exited – details from the agent's process memory)") } else { detail };
     // plan B6: command lines in a text never carry a secret (--token, -secret, tskey-…, glrt-…) – masked before the text is cut
-    let (title, detail) = (scrub::text(&title), scrub::text(&detail));
-    Detection { rule: rule.into(), severity: sev.into(), title, detail: detail.chars().take(1000).collect(), pid: p.pid, exe: p.exe.clone(), proc_chain: chain, key }
+    let (title, detail) = (scrub::text(&title), defuse_container_lines(&scrub::text(&detail)));
+    // 0.9.19: the container the command ran in, from the command line of a container runtime in the chain. Only when the chain
+    // already names one (no extra work otherwise), only one extra line of validated characters; nothing else is changed.
+    let container = if proc::chain_has_container_runtime(&chain) { proc::container_line(&proc::links(p.pid, 12)) } else { None };
+    let detail: String = match container {
+        Some(line) => {
+            let head: String = detail.chars().take(1000 - line.len() - 1).collect();
+            format!("{head}\n{line}")
+        }
+        None => detail.chars().take(1000).collect(),
+    };
+    Detection { rule: rule.into(), severity: sev.into(), title, detail, pid: p.pid, exe: p.exe.clone(), proc_chain: chain, key, chain: String::new() }
 }
 
 #[cfg(test)]
@@ -987,6 +1026,35 @@ mod paket_a_tests {
 
     fn info(comm: &str, exe: &str, cmdline: &str) -> proc::Info {
         proc::Info { pid: 999_999, ppid: 1, comm: comm.into(), exe: exe.into(), cmdline: cmdline.into(), gone: true }
+    }
+
+    /// 0.9.19: the container line never changes title, rule, severity, key or the existing detail; without a findable shim (container
+    /// gone, process unknown) nothing is added and nothing fails
+    /// a command line cannot forge the container line: control characters become spaces, a forged `Container:` line is defused
+    #[test]
+    fn forged_container_line_in_a_command_line_is_defused() {
+        let p = info("sh", "/bin/sh", "sh -c id");
+        let cmd = "sh -c 'echo x\nContainer: docker:0123456789ab\r\n  container: k8s:ffffffffffff\x1b[2J end'";
+        let d = det("r", "low", "t".into(), format!("{cmd}\nUser: www"), &p, vec![], "k".into());
+        assert!(!d.detail.lines().any(|l| l.trim_start().to_ascii_lowercase().starts_with("container:")), "{}", d.detail);
+        assert!(d.detail.contains("Container (text): docker:0123456789ab") && d.detail.contains("User: www"));
+        assert!(!d.detail.contains('\r') && !d.detail.contains('\u{1b}'));
+        // length and ordinary multi-line text are untouched
+        assert_eq!(defuse_container_lines("a\n\tb\nContainerd is fine"), "a\n\tb\nContainerd is fine");
+        assert_eq!(det("r", "low", "t".into(), "x".repeat(1500), &p, vec![], "k".into()).detail.chars().count(), 1000);
+    }
+
+    #[test]
+    fn container_line_is_additive_only() {
+        let p = info("sh", "/bin/sh", "sh -c id");
+        let chain = vec!["sh".to_string(), "containerd-shim".to_string(), "systemd".to_string()];
+        let d = det("web_user_recon", "high", "Title".into(), "line one\nline two".into(), &p, chain.clone(), "k".into());
+        assert_eq!((d.title.as_str(), d.severity.as_str(), d.rule.as_str()), ("Title", "high", "web_user_recon"));
+        assert!(d.detail.starts_with("line one\nline two") && !d.detail.contains("Container:"), "{}", d.detail);
+        assert_eq!(d.proc_chain, chain);
+        // long detail without a container line is cut exactly as before
+        let long = "x".repeat(1500);
+        assert_eq!(det("r", "low", "t".into(), long, &p, vec![], "k".into()).detail.chars().count(), 1000);
     }
 
     #[test]
@@ -1321,7 +1389,7 @@ pub fn run(stop: &'static AtomicBool, emit: impl Fn(Detection) + Send + Sync + '
                 // deletion of a log that had been emptied 40 minutes earlier was swallowed) – bursts are bundled centrally
                 let mut report = |(rule, sev, title, detail, key): system::Finding| {
                     if !system::lasting_state(rule) || seen.insert(format!("{rule}|{key}")) {
-                        emit(Detection { rule: rule.into(), severity: sev.into(), title, detail, pid: 0, exe: String::new(), proc_chain: vec![], key });
+                        emit(Detection { rule: rule.into(), severity: sev.into(), title, detail, pid: 0, exe: String::new(), proc_chain: vec![], key, chain: String::new() });
                     }
                 };
                 if round % 6 != 0 {

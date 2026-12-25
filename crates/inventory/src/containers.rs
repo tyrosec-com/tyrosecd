@@ -27,17 +27,62 @@ pub struct Container {
     pub packages: usize,
     /// Docker: ID of the writable layer (overlay2/<upper>/diff), so the server can map file events to the name
     pub upper: String,
+    /// 0.9.21: the image the container was started from (Docker): name, tag, creation time of the image. Absent: not Docker, unreadable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<ImageRef>,
+}
+
+/// Image of a container: `ref` without tag and without credentials (at most 200 characters), `tag` (or `sha256:` + 12 characters when the
+/// container was started by digest), `created` = creation time of the image (RFC 3339 as Docker writes it; empty when unknown)
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ImageRef {
+    #[serde(rename = "ref")]
+    pub name: String,
+    pub tag: String,
+    pub created: String,
+}
+
+/// `Config.Image` of a container (`registry:5000/team/app:1.2`, `nginx`, `app@sha256:...`) -> (ref, tag). A `user:password@` in front of
+/// the host (never normal, but seen) is cut off.
+pub fn split_image(img: &str) -> Option<(String, String)> {
+    let img = img.trim();
+    if img.is_empty() || img.len() > 400 || img.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    // credentials: `user:pw@host/...` (an `@` before the first `/`, not a digest `name@sha256:`)
+    let img = match (img.find('@'), img.find('/')) {
+        (Some(a), Some(s)) if a < s => &img[a + 1..],
+        _ => img,
+    };
+    if let Some((n, d)) = img.split_once('@') {
+        return Some((n.chars().take(200).collect(), d.chars().take(19).collect()));
+    }
+    // the tag is after the last `:` that comes after the last `/` (a port is before it)
+    let slash = img.rfind('/').map(|i| i + 1).unwrap_or(0);
+    match img[slash..].rfind(':') {
+        Some(i) => Some((img[..slash + i].chars().take(200).collect(), img[slash + i + 1..].chars().take(128).collect())),
+        None => Some((img.chars().take(200).collect(), "latest".into())),
+    }
 }
 
 /// Docker: (name, ID of the writable layer) for the full container ID
-fn docker_meta(full_id: &str) -> (String, String) {
-    let name = std::fs::read_to_string(format!("/var/lib/docker/containers/{full_id}/config.v2.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["Name"].as_str().map(|n| n.trim_start_matches('/').to_string()))
-        .unwrap_or_default();
+fn docker_meta(full_id: &str) -> (String, String, Option<ImageRef>) {
+    let cfg = std::fs::read_to_string(format!("/var/lib/docker/containers/{full_id}/config.v2.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let name = cfg.as_ref().and_then(|v| v["Name"].as_str().map(|n| n.trim_start_matches('/').to_string())).unwrap_or_default();
+    // 0.9.21: image name and tag from the container configuration, the image's creation time from the image store (both only read)
+    let image_ref = cfg.as_ref().and_then(|v| {
+        let (n, t) = split_image(v["Config"]["Image"].as_str()?)?;
+        let id = v["Image"].as_str().unwrap_or("").trim_start_matches("sha256:").to_string();
+        let created = (id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| std::fs::read_to_string(format!("/var/lib/docker/image/overlay2/imagedb/content/sha256/{id}")).ok())
+            .flatten()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|j| j["created"].as_str().map(|c| c.chars().take(40).collect::<String>()))
+            .unwrap_or_default();
+        Some(ImageRef { name: n, tag: t, created })
+    });
     let upper = std::fs::read_to_string(format!("/var/lib/docker/image/overlay2/layerdb/mounts/{full_id}/mount-id")).map(|s| s.trim().chars().take(12).collect()).unwrap_or_default();
-    (name, upper)
+    (name, upper, image_ref)
 }
 
 fn full_docker_id(cgroup: &str) -> Option<String> {
@@ -98,6 +143,18 @@ pub fn detect() -> (Vec<Container>, Vec<Package>) {
     detect_at("/proc", "/var/lib/machines")
 }
 
+/// 0.9.21 RC3 (M39): outcome of the last `detect`: every container root found was refused by the kernel or the sandbox (an empty list would otherwise
+/// look like "no containers"): `sandbox_denied`; else empty
+static DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn state() -> &'static str {
+    if DENIED.load(std::sync::atomic::Ordering::Relaxed) {
+        "sandbox_denied"
+    } else {
+        ""
+    }
+}
+
 pub fn detect_at(proc_dir: &str, machines: &str) -> (Vec<Container>, Vec<Package>) {
     let host = std::fs::metadata("/").map(|m| (m.dev(), m.ino())).unwrap_or((0, 0));
     // one process per root (the one with the lowest PID)
@@ -116,21 +173,28 @@ pub fn detect_at(proc_dir: &str, machines: &str) -> (Vec<Container>, Vec<Package
     let mut out = Vec::new();
     let mut pkgs = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
+    let (mut tried, mut refused) = (0u32, 0u32);
     for (_, pid) in roots.into_iter().take(MAX) {
         let root = format!("{proc_dir}/{pid}/root");
         // Container files only via openat2 relative to the root; without openat2
         // (kernel < 5.6) the container is not inventoried rather than read unsafely
-        let Ok(fs) = FsRoot::contained(&root) else { continue };
+        tried += 1;
+        let Ok(fs) = FsRoot::contained(&root) else {
+            refused += 1;
+            continue;
+        };
         let cg = std::fs::read_to_string(format!("{proc_dir}/{pid}/cgroup")).unwrap_or_default();
         let (kind, mut name) = classify(&cg);
         let mut upper = String::new();
+        let mut image_ref = None;
         if kind == "docker" {
             if let Some(full) = full_docker_id(&cg) {
-                let (n, u) = docker_meta(&full);
+                let (n, u, im) = docker_meta(&full);
                 if !n.is_empty() {
                     name = n;
                 }
                 upper = u;
+                image_ref = im;
             }
         }
         if name.is_empty() {
@@ -146,9 +210,10 @@ pub fn detect_at(proc_dir: &str, machines: &str) -> (Vec<Container>, Vec<Package
         }
         seen_names.insert(name.clone());
         let (os_id, os_version) = software::os_release_in(&fs);
-        out.push(Container { id: name.clone(), name: name.clone(), kind, state: "running".into(), os, ecosystem: eco, os_id, os_version, packages: pk.len(), upper });
+        out.push(Container { id: name.clone(), name: name.clone(), kind, state: "running".into(), os, ecosystem: eco, os_id, os_version, packages: pk.len(), upper, image_ref });
         pkgs.extend(pk);
     }
+    DENIED.store(tried > 0 && refused == tried, std::sync::atomic::Ordering::Relaxed);
     // stopped nspawn machines
     if let Ok(rd) = std::fs::read_dir(machines) {
         for e in rd.flatten().take(MAX) {
@@ -163,7 +228,7 @@ pub fn detect_at(proc_dir: &str, machines: &str) -> (Vec<Container>, Vec<Package
             }
             let (os, eco, pk) = inspect(&fs, &name);
             let (os_id, os_version) = software::os_release_in(&fs);
-            out.push(Container { id: name.clone(), name, kind: "nspawn".into(), state: "stopped".into(), os, ecosystem: eco, os_id, os_version, packages: pk.len(), upper: String::new() });
+            out.push(Container { id: name.clone(), name, kind: "nspawn".into(), state: "stopped".into(), os, ecosystem: eco, os_id, os_version, packages: pk.len(), upper: String::new(), image_ref: None });
             pkgs.extend(pk);
         }
     }
@@ -228,5 +293,25 @@ mod tests {
         std::fs::write(m.join("etc/hostname"), format!("{}\n\u{1b}x", "h".repeat(100))).unwrap();
         let fs = FsRoot::contained(&m.to_string_lossy()).unwrap();
         assert_eq!(hostname_in(&fs), "h".repeat(NAME_MAX));
+    }
+}
+
+#[cfg(test)]
+mod image_ref_tests {
+    use super::*;
+
+    #[test]
+    fn image_names_split_into_ref_and_tag() {
+        assert_eq!(split_image("nginx:1.18"), Some(("nginx".into(), "1.18".into())));
+        assert_eq!(split_image("nginx"), Some(("nginx".into(), "latest".into())));
+        assert_eq!(split_image("registry.example:5000/team/app:2.4.1"), Some(("registry.example:5000/team/app".into(), "2.4.1".into())));
+        assert_eq!(split_image("registry.example:5000/team/app"), Some(("registry.example:5000/team/app".into(), "latest".into())));
+        assert_eq!(split_image("app@sha256:0123456789abcdef0123456789abcdef"), Some(("app".into(), "sha256:0123456789ab".into())));
+        // credentials in front of the host are cut off
+        assert_eq!(split_image("user:secret@registry.example/team/app:1"), Some(("registry.example/team/app".into(), "1".into())));
+        assert_eq!(split_image(""), None);
+        assert_eq!(split_image("a b"), None);
+        assert_eq!(split_image(&"a".repeat(500)), None);
+        assert!(!format!("{:?}", split_image("user:secret@h/x:1")).contains("secret"));
     }
 }

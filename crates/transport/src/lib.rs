@@ -9,6 +9,7 @@
 
 pub mod client;
 pub mod config;
+pub mod dl;
 pub mod enroll;
 pub mod approval;
 pub mod renew;

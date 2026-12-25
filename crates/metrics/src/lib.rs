@@ -3,6 +3,7 @@
 //! n seconds from /proc and statvfs, transmitted as 1-minute aggregates.
 //! Costs practically nothing (reads a few files).
 
+pub mod netcnt;
 pub mod ports;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -110,6 +111,8 @@ pub struct Collector {
     proc_at: Option<Instant>,
     /// Traffic per port (TCP connections)
     ports: ports::PortMeter,
+    /// 0.9.21: packet counters (own drop rules, kernel, foreign firewalls)
+    net: netcnt::Reader,
 }
 
 impl Default for Collector {
@@ -119,6 +122,7 @@ impl Default for Collector {
             proc_ticks: HashMap::new(),
             proc_at: None,
             ports: ports::PortMeter::default(),
+            net: netcnt::Reader::default(),
             last_net: Some((net_bytes(), Instant::now())),
             samples: vec![],
             steal: vec![],
@@ -175,6 +179,7 @@ impl Collector {
             psi_io: psi("io"),
             top: self.top_procs(now),
             ports: self.ports.take(),
+            net: self.net.sample(),
         };
         self.samples.clear();
         self.steal.clear();

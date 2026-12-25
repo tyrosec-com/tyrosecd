@@ -23,7 +23,7 @@ const MIN_CPU_PCT: u32 = 50;
 const MIN_TASKS: u64 = 64;
 
 /// Drop-ins the agent writes itself (`tyrosecd actions …`, unitlimits via `systemctl set-property`)
-const OWN_DROPINS: &[&str] = &["actions.conf", "50-MemoryHigh.conf", "50-MemoryMax.conf", "50-CPUQuota.conf", "50-TasksMax.conf"];
+const OWN_DROPINS: &[&str] = &["actions.conf", "ebpf.conf", "50-MemoryHigh.conf", "50-MemoryMax.conf", "50-CPUQuota.conf", "50-TasksMax.conf"];
 /// Resource settings in a global drop-in (`service.d`) that could throttle every service including the agent
 const LIMIT_KEYS: &[&str] = &["CPUQuota", "MemoryMax", "MemoryHigh", "MemoryLimit", "TasksMax", "IOReadBandwidthMax", "IOWriteBandwidthMax",
     "IOReadIOPSMax", "IOWriteIOPSMax", "AllowedCPUs", "CPUWeight", "IOWeight", "BlockIOWeight", "LimitNOFILE", "LimitNPROC"];

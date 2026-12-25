@@ -1,0 +1,49 @@
+tyrosec web request patterns (trial) - third-party notice
+==========================================================
+
+The file oss_web_patterns.json contains request patterns that tyrosec derived from the open rule sets named below.
+The patterns were converted into the tyrosec pattern format (selection, transformation of the rule logic, regrouping and
+labelling); they are changed from the originals and are not the original rule files. Names, groups, severities and
+confidence values are tyrosec's own. No request body, cookie or header other than the user agent is evaluated by these patterns
+(an access log does not contain them).
+
+== SigmaHQ/sigma
+   version: snapshot of 2026-12-17 (commit 9860d0e7c7dff5cb1bc465b3fb4f0c9a781a1072)
+   licence: DRL-1.1
+   copyright: the rule authors named in each rule (field author)
+   licence text: LICENSES/SigmaHQ__Detection-Rule-License-LICENSE.txt
+
+== coreruleset/coreruleset
+   version: v4.31.0 (commit af4996c059bb1bdfc269f685b5c816d33027f242)
+   licence: Apache-2.0
+   copyright: Copyright (c) 2006-2020 Trustwave and contributors; Copyright (c) 2021-2026 CRS project (Regelkopf); LICENSE-Anhang: Copyright 2026 OWASP CRS project
+   licence text: LICENSES/coreruleset__coreruleset-LICENSE.txt
+
+Lists of third-party content (for example unix-shell.data, lfi-os-files.data, ssrf.data) and the CRS rules that use them
+are NOT part of this pack. The rules 930120, 930121, 930130, 932160, 932161, 932170, 932171, 934110, 934190, 941160, 941170, 944200 are not part of it either (third-party content of unclear or incompatible licence).
+
+This product is not endorsed or certified by the OWASP Foundation or by SigmaHQ. The names are used only to describe the origin.
+
+Notes on material inside the sources:
+- CRS rules 941180/941181 use the deny-list keywords of validator.js (https://github.com/validatorjs/validator.js, MIT License,
+   Copyright (c) 2018 Chris O'Hara). The keywords are facts (JavaScript/DOM names); no code is taken over.
+   MIT License text of validator.js:
+   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
+   files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
+   modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software
+   is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+   KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+   WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+   OTHER DEALINGS IN THE SOFTWARE.
+- CRS rules 941190-941350 (IE XSS filter group) are described by the CRS as 'XSS Filters from IE' (the filter expressions of the
+   Internet Explorer XSS filter). They are taken over only as part of the CRS (Apache-2.0); the CRS names no separate licence for the
+   original expressions.
+- Sigma rule 19aa4f58 (user agents of recon tools) refers to the commix project (GPL-3.0) as a source of tool names. Only the tool
+   names (facts) are used, no code or text of commix.
+- Sigma rule 7745c2ea (path traversal) refers to the nuclei-templates project (MIT License) as a source of example paths. Only
+   request strings are used, no templates.
+
+The full licence texts are in the folder LICENSES next to this file. Each pattern carries its source, rule id, licence (and for
+Sigma rules the author) in the pack file; alerts built from a Sigma rule name the author.

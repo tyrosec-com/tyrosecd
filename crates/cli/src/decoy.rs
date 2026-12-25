@@ -394,6 +394,72 @@ pub fn remove(a: &pb::Action, data_dir: &str) -> Result<String, String> {
     Ok(msg)
 }
 
+/// State of one decoy file compared with the content the agent wrote (0.9.19)
+#[derive(Debug, PartialEq, Clone)]
+pub enum Integrity {
+    Intact,
+    /// content differs from what was written (someone edited it, or a tool "cleaned" it)
+    Changed,
+    /// file is gone or no longer a plain file
+    Missing,
+}
+
+pub fn integrity(planted: &str, now: Option<&str>) -> Integrity {
+    match now {
+        None => Integrity::Missing,
+        Some(h) if h.eq_ignore_ascii_case(planted) => Integrity::Intact,
+        Some(_) => Integrity::Changed,
+    }
+}
+
+/// SHA-256 of a decoy file as it is now (plain file, no link, at most 64 KB – decoys are at most 4 KB); `None` if missing
+fn current_hash(path: &str) -> Option<String> {
+    let data = tyrosd_core::content::read_limited(path, 64 * 1024).ok().flatten()?;
+    Some(Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Put the decoys into the compromise check report: their planted and current hashes as statistics (`decoys`), a finding for
+/// every changed (medium) or missing (low) one. Only the agent's own reads - they are not reported as `decoy_read`
+/// (`own_read`). At most 50 entries. Never changes a decoy.
+pub fn annotate(report: &mut tyrosd_check::Report, data_dir: &str) {
+    use tyrosd_check::{Category, Finding, Severity};
+    let list = load(data_dir);
+    if list.is_empty() {
+        return;
+    }
+    let mut rows = Vec::new();
+    for e in list.iter().take(50) {
+        let now = current_hash(&e.path);
+        let state = integrity(&e.sha256, now.as_deref());
+        let (label, sev) = match state {
+            Integrity::Intact => ("intact", None),
+            Integrity::Changed => ("changed", Some(Severity::Medium)),
+            Integrity::Missing => ("missing", Some(Severity::Low)),
+        };
+        rows.push(serde_json::json!({"id": e.id, "path": e.path, "sha256_planted": e.sha256, "sha256_now": now, "state": label}));
+        if let Some(severity) = sev {
+            let detail = match state {
+                Integrity::Changed => "The content of the decoy file is not what the agent wrote. Someone edited it (an intruder who looked at it, a clean-up tool, a restore from an old backup).".to_string(),
+                _ => "The decoy file is gone. A clean-up, a deploy that replaced the folder, or an intruder removing traces. The control center can place it again.".to_string(),
+            };
+            report.findings.push(Finding {
+                severity,
+                category: Category::Runtime,
+                check: if state == Integrity::Changed { "decoy_changed" } else { "decoy_missing" },
+                title: format!("Decoy file {label}: {}", e.path),
+                path: Some(e.path.clone()),
+                detail: Some(format!("{detail}\nPlanted SHA-256: {}\nNow: {}", e.sha256, now.as_deref().unwrap_or("-"))),
+            });
+        }
+    }
+    report.stats.insert("decoys".into(), serde_json::Value::Array(rows));
+}
+
+/// The agent's own read of a decoy (the check above) is no event
+pub fn own_read(pid: i32) -> bool {
+    pid == std::process::id() as i32
+}
+
 /// Programs that routinely read files (backup, virus scanners) – opening only as a notice
 pub fn routine_reader(comm: &str) -> bool {
     const R: &[&str] = &[
@@ -410,6 +476,59 @@ mod tests {
 
     fn web(url: &str) -> Service {
         Service { kind: "web".into(), flavor: "wordpress".into(), host: String::new(), url: url.into(), user: "wpadmin_x7f3".into(), password: "Kq7vX2mP9sLr4tWz".into(), port: 0, db: String::new() } // guard:ok test data
+    }
+
+    /// 0.9.19: hash of the decoy in the report; changed and missing decoys are findings, intact ones only statistics
+    #[test]
+    fn decoys_in_the_check_report() {
+        struct Dir(std::path::PathBuf);
+        impl Dir {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let d = Dir(std::env::temp_dir().join(format!("decoy-int-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(d.path());
+        std::fs::create_dir_all(d.path()).unwrap();
+        let dd = d.path().to_str().unwrap().to_string();
+        let mk = |name: &str, body: &str| -> Entry {
+            let p = d.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            Entry { id: 1, path: p.to_string_lossy().into_owned(), sha256: Sha256::digest(body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect(), url_paths: vec![] }
+        };
+        let intact = mk(".env.backup", "DB_USER=x\n");
+        let mut changed = mk("credentials.txt", "user: a\n");
+        std::fs::write(&changed.path, "user: a\nnote\n").unwrap();
+        changed.id = 2;
+        let mut missing = mk("wp-config.bak", "x");
+        std::fs::remove_file(&missing.path).unwrap();
+        missing.id = 3;
+        std::fs::write(registry_path(&dd), serde_json::to_vec(&vec![intact.clone(), changed.clone(), missing.clone()]).unwrap()).unwrap();
+        let mut rep = tyrosd_check::Report::default();
+        annotate(&mut rep, &dd);
+        let rows = rep.stats["decoys"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["state"], "intact");
+        assert_eq!(rows[0]["sha256_planted"], rows[0]["sha256_now"]);
+        assert_eq!((rows[1]["state"].as_str(), rows[2]["state"].as_str()), (Some("changed"), Some("missing")));
+        let found: Vec<_> = rep.findings.iter().map(|f| (f.check, f.severity)).collect();
+        assert_eq!(found, vec![("decoy_changed", tyrosd_check::Severity::Medium), ("decoy_missing", tyrosd_check::Severity::Low)]);
+        // a link in place of the file is not followed: it counts as missing
+        std::os::unix::fs::symlink("/etc/passwd", d.path().join("link.txt")).unwrap();
+        assert_eq!(integrity("abc", None), Integrity::Missing);
+        assert_eq!(integrity("ABC", Some("abc")), Integrity::Intact);
+        assert_eq!(integrity("abc", Some("abd")), Integrity::Changed);
+        assert!(current_hash(d.path().join("link.txt").to_str().unwrap()).is_none());
+        // no decoys: report untouched
+        let mut empty = tyrosd_check::Report::default();
+        annotate(&mut empty, d.path().join("nonexistent").to_str().unwrap());
+        assert!(empty.stats.is_empty() && empty.findings.is_empty());
+        assert!(own_read(std::process::id() as i32) && !own_read(1));
     }
 
     #[test]

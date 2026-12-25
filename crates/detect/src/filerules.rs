@@ -294,6 +294,7 @@ impl FileRules {
             exe: e.exe.clone().unwrap_or_default(),
             proc_chain: e.proc_chain.clone(),
             key: format!("{rule}|{}", e.path),
+            chain: String::new(),
         }
     }
 }

@@ -1,0 +1,139 @@
+Package: libwebp7
+Source: libwebp
+Version: 1.2.4-0.2+deb12u1
+Architecture: amd64
+
+Package: libzstd1
+Source: libzstd
+Version: 1.5.4+dfsg2-5+deb12u1
+Architecture: amd64
+
+Package: linux-libc-dev
+Source: linux
+Version: 6.1.195-1
+Architecture: amd64
+
+Package: openssh-client
+Source: openssh
+Version: 1:9.2p1-2+deb12u9
+Architecture: amd64
+
+Package: openssh-server
+Source: openssh
+Version: 1:9.2p1-2+deb12u9
+Architecture: amd64
+
+Package: openssh-sftp-server
+Source: openssh
+Version: 1:9.2p1-2+deb12u9
+Architecture: amd64
+
+Package: libpam-modules
+Source: pam
+Version: 1.5.2-6+deb12u3
+Architecture: amd64
+
+Package: libpam-modules-bin
+Source: pam
+Version: 1.5.2-6+deb12u3
+Architecture: amd64
+
+Package: libpam-runtime
+Source: pam
+Version: 1.5.2-6+deb12u3
+Architecture: all
+
+Package: libpam0g
+Source: pam
+Version: 1.5.2-6+deb12u3
+Architecture: amd64
+
+Package: libldb-dev
+Source: samba (2:4.17.12+dfsg-0+deb12u4)
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: libldb2
+Source: samba (2:4.17.12+dfsg-0+deb12u4)
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: libsmbclient
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: libwbclient-dev
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: libwbclient0
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: python3-ldb
+Source: samba (2:4.17.12+dfsg-0+deb12u4)
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: python3-samba
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: samba-ad-dc
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: all
+
+Package: samba-common
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: all
+
+Package: samba-common-bin
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: login
+Source: shadow
+Version: 1:4.13.1+dfsg1-0+deb12u1
+Architecture: amd64
+
+Package: passwd
+Source: shadow
+Version: 1:4.13.1+dfsg1-0+deb12u1
+Architecture: amd64
+
+Package: libpam-systemd
+Source: systemd
+Version: 252.38-1~deb12u1
+Architecture: amd64
+
+Package: libsystemd-shared
+Source: systemd
+Version: 252.38-1~deb12u1
+Architecture: amd64
+
+Package: libsystemd0
+Source: systemd
+Version: 252.38-1~deb12u1
+Architecture: amd64
+
+Package: libudev1
+Source: systemd
+Version: 252.38-1~deb12u1
+Architecture: amd64
+
+Package: zlib1g
+Source: zlib
+Version: 1:1.2.13.dfsg-1+deb12u1
+Architecture: amd64
+

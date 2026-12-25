@@ -23,6 +23,8 @@ regex.workspace = true
 globset.workspace = true
 libc.workspace = true
 redb.workspace = true
+tyrosd-proto.workspace = true
+prost.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

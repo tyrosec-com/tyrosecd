@@ -802,7 +802,7 @@ fn run(dd: &str, spool: &Arc<Spool>, roots: Vec<String>, mut st: State) {
     for (rule, sev, title, detail, key) in reports {
         let _ = spool.push(
             tyrosd_core::now_ns(),
-            pb::envelope::Body::Detection(pb::Detection { rule, severity: sev, title, detail, pid: 0, exe: String::new(), proc_chain: Vec::new(), key }),
+            pb::envelope::Body::Detection(pb::Detection { rule, severity: sev, title, detail, pid: 0, exe: String::new(), proc_chain: Vec::new(), key, chain: String::new() }),
         );
     }
     if extra > 0 {
@@ -817,6 +817,7 @@ fn run(dd: &str, spool: &Arc<Spool>, roots: Vec<String>, mut st: State) {
                 exe: String::new(),
                 proc_chain: Vec::new(),
                 key: format!("atrest|summary|{}", now_s() / 86400),
+                chain: String::new(),
             }),
         );
     }

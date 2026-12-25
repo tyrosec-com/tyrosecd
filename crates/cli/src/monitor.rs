@@ -92,6 +92,12 @@ pub fn stopped_by() -> String {
         if let Some(why) = shutdown_reason(&recent, own) {
             s.push_str(&format!("\nSystem: shutting down ({why})"));
         }
+        // 0.9.19: a stop by systemd while package/log maintenance runs (nightly logrotate, needrestart after an update,
+        // unattended-upgrades) is named, so the central server can say "scheduled restart" instead of a bare stop
+        if let Some(m) = maintenance_command(&recent, own) {
+            // the name comes from the process table and can be forged: informational only, never a reason to lower a rating
+            s.push_str(&format!("\nMaintenance (informational, from the process name, can be forged): {m}"));
+        }
         return s;
     }
     String::new()
@@ -138,6 +144,24 @@ pub fn shutdown_command(recent: &[tyrosd_core::proctable::Entry], own: i32) -> O
         };
         hit.then(|| e.cmdline.chars().take(120).collect())
     })
+}
+
+/// Programs whose run explains a restart of a service by systemd (nightly timers, updates)
+const MAINTENANCE_COMMS: &[&str] = &["logrotate", "needrestart", "unattended-upgr", "apt", "apt-get", "dpkg", "dnf", "yum", "zypper",
+    "packagekitd", "anacron", "apt.systemd.dai"];
+
+/// Maintenance process among the recent processes (never the agent itself) -> short description. Informational only:
+/// it does not change who/what stopped the agent, the central server decides what to make of it.
+pub fn maintenance_command(recent: &[tyrosd_core::proctable::Entry], own: i32) -> Option<String> {
+    recent
+        .iter()
+        .filter(|e| e.ppid != own && e.pid != own)
+        .find(|e| MAINTENANCE_COMMS.contains(&e.comm.as_str()))
+        .map(|e| {
+            // only the program (no arguments: they can carry secrets such as proxy passwords), printable characters only
+            let prog: String = e.cmdline.split_whitespace().next().unwrap_or("").chars().filter(|c| c.is_ascii_graphic()).take(80).collect();
+            format!("{} ({prog})", e.comm.chars().filter(|c| c.is_ascii_graphic()).take(40).collect::<String>())
+        })
 }
 
 /// Is the system shutting down or rebooting? Shutdown command seen, scheduled shutdown, or systemd runs a shutdown
@@ -884,6 +908,18 @@ mod stop_tests {
         assert!(stop_command(&e(5007, 77, "service", "service tyrosecd stop"), own));
         assert!(stop_command(&e(5008, 77, "pkill", "pkill -f tyro"), own));
         assert!(!stop_command(&e(5009, own, "kill", "kill -0 1"), own), "own child");
+    }
+
+    #[test]
+    fn maintenance_is_named_but_not_for_own_children() {
+        let own = 4242;
+        assert_eq!(maintenance_command(&[e(1, 0, "bash", "-bash")], own), None);
+        assert_eq!(
+            maintenance_command(&[e(2, 1, "logrotate", "/usr/sbin/logrotate /etc/logrotate.conf")], own).as_deref(),
+            Some("logrotate (/usr/sbin/logrotate)")
+        );
+        assert!(maintenance_command(&[e(3, 1, "needrestart", "needrestart -r a")], own).is_some());
+        assert_eq!(maintenance_command(&[e(4, own, "apt", "apt update")], own), None, "never the agent itself");
     }
 
     #[test]

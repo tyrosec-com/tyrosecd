@@ -35,6 +35,10 @@ pub struct Entry {
     pub exited: Option<Instant>,
     /// `LD_PRELOAD`/`LD_AUDIT` from the environment at the start, as `NAME='value'` (0.9.8) – no other variable is kept
     pub preload: String,
+    /// 0.9.21: kernel audit session id (`/proc/<pid>/sessionid`; 0 = none or not read: only read while the session model is on)
+    pub ses: u32,
+    /// 0.9.21: audit login uid (`loginuid`), valid only with `ses != 0`
+    pub auid: u32,
 }
 
 #[derive(Default)]
@@ -128,18 +132,58 @@ pub static EXEC_NO_CMDLINE: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// heartbeat can send it
 pub static EXEC_QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Of those without command line: the process was already gone when the agent read it (race with a short-lived
+/// process, typical on small or busy hosts because the agent runs at the lowest priority). The rest of
+/// `EXEC_NO_CMDLINE` is alive without command line (kernel threads, zombies, programs that clear their argv).
+pub static EXEC_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn on_exec(pid: i32) -> Entry {
     EXEC_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let e = read(pid).unwrap_or_else(|| {
+    let read_ok = read(pid);
+    let gone = read_ok.is_none();
+    let mut e = read_ok.unwrap_or_else(|| {
+        EXEC_GONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // already exited: keep what fork told us (parent), mark the program as unknown
         with(|t| t.map.get(&pid).map(|(e, _)| Entry { exe: String::new(), cmdline: String::new(), ..e.clone() }))
             .unwrap_or(Entry { pid, ..Default::default() })
     });
+    // 0.9.20: optional kernel sensor (eBPF, only when switched on): compares with this source and, in live mode, fills
+    // in a process that was already gone when it was read (no effect while the sensor is off)
+    if let Some(k) = crate::kernelsrc::old_exec(pid, gone, !e.cmdline.is_empty()) {
+        e = Entry { ppid: if e.ppid > 0 { e.ppid } else { k.ppid }, ses: e.ses, auid: e.auid, ..k };
+    }
     if e.cmdline.is_empty() {
         EXEC_NO_CMDLINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     insert(e.clone());
+    // 0.9.21: SSH session model (one atomic load while it is off)
+    crate::session::on_exec(&e);
     e
+}
+
+/// Live mode of the kernel sensor (0.9.20): the proc connector found the process already gone and left the table entry
+/// empty (no program, no command line); the kernel's event, which arrives a moment later, fills it in. Only an empty
+/// entry of the same parent is touched - never one that was read from /proc, and not one of another process that got the
+/// PID since. Returns whether the entry was filled.
+pub fn fill_gone(k: Entry) -> bool {
+    with(|t| {
+        let Some((cur, at)) = t.map.get_mut(&k.pid) else { return false };
+        if !(cur.exe.is_empty() && cur.cmdline.is_empty()) || cur.start.is_some() || (cur.ppid > 0 && k.ppid > 0 && cur.ppid != k.ppid) || at.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        cur.comm = k.comm;
+        cur.exe = k.exe;
+        cur.cmdline = k.cmdline;
+        cur.uid = k.uid;
+        cur.euid = k.euid;
+        if cur.ppid <= 0 {
+            cur.ppid = k.ppid;
+        }
+        if cur.exited.is_none() {
+            cur.exited = k.exited;
+        }
+        true
+    })
 }
 
 pub fn on_exit(pid: i32) {
@@ -148,6 +192,7 @@ pub fn on_exit(pid: i32) {
             e.exited = Some(Instant::now());
         }
     });
+    crate::session::on_exit(pid);
 }
 
 /// Without exit messages (agent in its own PID namespace, `execns`): mark entries whose process no longer runs (gone
@@ -256,7 +301,9 @@ pub fn read(pid: i32) -> Option<Entry> {
         .ok()
         .and_then(|s| s.lines().find(|l| l.starts_with("Uid:")).map(|l| l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect()))
         .unwrap_or_default();
-    Some(Entry { pid, ppid, start, comm, exe, cmdline: cmdline.chars().take(MAX_CMDLINE).collect(), uid: ids.first().copied(), euid: ids.get(1).copied(), exited: None, preload })
+    // 0.9.21: audit session of the process (two small reads), only while the SSH session model is on
+    let (ses, auid) = if crate::session::active() { crate::session::audit_ids(pid) } else { (0, 0) };
+    Some(Entry { pid, ppid, start, comm, exe, cmdline: cmdline.chars().take(MAX_CMDLINE).collect(), uid: ids.first().copied(), euid: ids.get(1).copied(), exited: None, preload, ses, auid })
 }
 
 /// First `max` bytes of a file
@@ -312,7 +359,7 @@ mod tests {
 
     // tests share the global table: unique PID ranges per test
     fn e(pid: i32, ppid: i32, comm: &str, start: Option<u64>) -> Entry {
-        Entry { pid, ppid, start, comm: comm.into(), exe: format!("/usr/bin/{comm}"), cmdline: comm.into(), uid: Some(33), euid: Some(33), exited: None, preload: String::new() }
+        Entry { pid, ppid, start, comm: comm.into(), exe: format!("/usr/bin/{comm}"), cmdline: comm.into(), uid: Some(33), euid: Some(33), exited: None, preload: String::new(), ..Default::default() }
     }
 
     #[test]

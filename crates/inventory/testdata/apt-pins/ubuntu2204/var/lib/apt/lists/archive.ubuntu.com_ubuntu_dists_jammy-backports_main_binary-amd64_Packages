@@ -1,0 +1,10 @@
+Package: libdw1
+Source: elfutils
+Version: 0.188-1~bpo22.04.1
+Architecture: amd64
+
+Package: libelf1
+Source: elfutils
+Version: 0.188-1~bpo22.04.1
+Architecture: amd64
+

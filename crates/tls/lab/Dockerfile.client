@@ -1,0 +1,2 @@
+FROM ubuntu:24.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl hey wrk nghttp2-client ca-certificates python3 >/dev/null && rm -rf /var/lib/apt/lists/*

@@ -1,0 +1,204 @@
+Package: adduser
+Version: 3.118ubuntu5
+Architecture: all
+
+Package: apt
+Version: 2.4.5
+Architecture: amd64
+
+Package: base-files
+Version: 12ubuntu4
+Architecture: amd64
+
+Package: base-passwd
+Version: 3.5.52build1
+Architecture: amd64
+
+Package: bash
+Version: 5.1-6ubuntu1
+Architecture: amd64
+
+Package: bsdutils
+Source: util-linux (2.37.2-4ubuntu3)
+Version: 1:2.37.2-4ubuntu3
+Architecture: amd64
+
+Package: ca-certificates-java
+Version: 20190909
+Architecture: all
+
+Package: coreutils
+Version: 8.32-4.1ubuntu1
+Architecture: amd64
+
+Package: dash
+Version: 0.5.11+git20210903+057cd650a4ed-3build1
+Architecture: amd64
+
+Package: debconf
+Version: 1.5.79ubuntu1
+Architecture: all
+
+Package: debianutils
+Version: 5.5-1ubuntu2
+Architecture: amd64
+
+Package: default-jre
+Source: java-common (0.72build2)
+Version: 2:1.11-72build2
+Architecture: amd64
+
+Package: default-jre-headless
+Source: java-common (0.72build2)
+Version: 2:1.11-72build2
+Architecture: amd64
+
+Package: diffutils
+Version: 1:3.8-0ubuntu2
+Architecture: amd64
+
+Package: dirmngr
+Source: gnupg2
+Version: 2.2.27-3ubuntu2
+Architecture: amd64
+
+Package: dpkg
+Version: 1.21.1ubuntu2
+Architecture: amd64
+
+Package: e2fsprogs
+Version: 1.46.5-2ubuntu1
+Architecture: amd64
+
+Package: findutils
+Version: 4.8.0-1ubuntu3
+Architecture: amd64
+
+Package: fontconfig
+Version: 2.13.1-4.2ubuntu5
+Architecture: amd64
+
+Package: fontconfig-config
+Source: fontconfig
+Version: 2.13.1-4.2ubuntu5
+Architecture: all
+
+Package: gcc-12-base
+Source: gcc-12
+Version: 12-20220319-1ubuntu1
+Architecture: amd64
+
+Package: gnupg
+Source: gnupg2
+Version: 2.2.27-3ubuntu2
+Architecture: all
+
+Package: gnupg-l10n
+Source: gnupg2
+Version: 2.2.27-3ubuntu2
+Architecture: all
+
+Package: gnupg-utils
+Source: gnupg2
+Version: 2.2.27-3ubuntu2
+Architecture: amd64
+
+Package: libc-bin
+Source: glibc
+Version: 2.35-0ubuntu3
+Architecture: amd64
+
+Package: libc6
+Source: glibc
+Version: 2.35-0ubuntu3
+Architecture: amd64
+
+Package: libdw1
+Source: elfutils
+Version: 0.186-1build1
+Architecture: amd64
+
+Package: libelf1
+Source: elfutils
+Version: 0.186-1build1
+Architecture: amd64
+
+Package: libgcc-s1
+Source: gcc-12
+Version: 12-20220319-1ubuntu1
+Architecture: amd64
+
+Package: libgssapi-krb5-2
+Source: krb5
+Version: 1.19.2-2
+Architecture: amd64
+
+Package: libk5crypto3
+Source: krb5
+Version: 1.19.2-2
+Architecture: amd64
+
+Package: libkrb5-3
+Source: krb5
+Version: 1.19.2-2
+Architecture: amd64
+
+Package: libkrb5support0
+Source: krb5
+Version: 1.19.2-2
+Architecture: amd64
+
+Package: libncurses6
+Source: ncurses
+Version: 6.3-2
+Architecture: amd64
+
+Package: libncursesw6
+Source: ncurses
+Version: 6.3-2
+Architecture: amd64
+
+Package: libssl3
+Source: openssl
+Version: 3.0.2-0ubuntu1
+Architecture: amd64
+
+Package: libstdc++6
+Source: gcc-12
+Version: 12-20220319-1ubuntu1
+Architecture: amd64
+
+Package: libtinfo6
+Source: ncurses
+Version: 6.3-2
+Architecture: amd64
+
+Package: login
+Source: shadow
+Version: 1:4.8.1-2ubuntu2
+Architecture: amd64
+
+Package: ncurses-base
+Source: ncurses
+Version: 6.3-2
+Architecture: all
+
+Package: ncurses-bin
+Source: ncurses
+Version: 6.3-2
+Architecture: amd64
+
+Package: passwd
+Source: shadow
+Version: 1:4.8.1-2ubuntu2
+Architecture: amd64
+
+Package: perl-base
+Source: perl
+Version: 5.34.0-3ubuntu1
+Architecture: amd64
+
+Package: tar
+Version: 1.34+dfsg-1build3
+Architecture: amd64
+

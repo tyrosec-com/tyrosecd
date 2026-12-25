@@ -1,0 +1,6 @@
+Origin: Debian
+Label: Debian
+Suite: oldstable
+Version: 12.15
+Codename: bookworm
+No-Support-for-Architecture-all: Packages

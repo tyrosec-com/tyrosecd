@@ -17,6 +17,8 @@ DIAGNOSTICS (read only)
   tyrosecd devices list                      phones confirmed here / registered in the app
   tyrosecd safe-mode status                  is safe mode on?
   tyrosecd weblog list                       access logs read for web attack detection, web servers seen
+  tyrosecd ebpf probe|tls                  eBPF capability of this kernel (level A-D, reason) | TLS readability of the web servers (read only, nothing is attached)
+  tyrosecd tls status|enable|disable|scan|shadow  TLS observer for web servers (OFF by default, observer only, shadow mode): switch, state, findings
 
 ACCESS LOGS – only needed when the agent does not find a web server's log by itself
   tyrosecd weblog add PATH…                  also read this access log (combined/common format)
@@ -32,6 +34,9 @@ ACTIONS FROM THE CONTROL CENTER – every one is off until allowed here
   tyrosecd actions enable exec_guard         execution guard for /tmp, /dev/shm, upload folders
   tyrosecd actions enable procs              freeze / continue / kill processes
   tyrosecd actions enable isolate            network isolation of the server
+  tyrosecd actions enable block_http         block attacker addresses for web traffic only (ports 80/443), IPv6 as /64.
+                                             Starts in SHADOW mode: checks every request and only reports "would block";
+                                             real blocks need http_block_enforce = true in agent.toml (lab/own servers first)
   tyrosecd actions enable restore --path DIR allow restoring in an extra folder
     undo: tyrosecd actions disable KIND      (without KIND: all actions off)
           active blocks/isolation/holds end with it; files stay as they are

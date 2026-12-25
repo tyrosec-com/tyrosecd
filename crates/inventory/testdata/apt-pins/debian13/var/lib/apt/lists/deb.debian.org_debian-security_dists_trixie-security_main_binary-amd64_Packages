@@ -1,0 +1,33 @@
+Package: apt
+Version: 3.0.4
+Architecture: amd64
+
+Package: curl
+Version: 8.14.1-2+deb13u7
+Architecture: amd64
+
+Package: libcurl3t64-gnutls
+Source: curl
+Version: 8.14.1-2+deb13u7
+Architecture: amd64
+
+Package: libcurl4t64
+Source: curl
+Version: 8.14.1-2+deb13u7
+Architecture: amd64
+
+Package: liblemonldap-ng-ssoaas-apache-client-perl
+Source: lemonldap-ng
+Version: 2.21.2+ds-1+deb13u4
+Architecture: all
+
+Package: login.defs
+Source: shadow
+Version: 1:4.17.5-0+deb13u1
+Architecture: all
+
+Package: passwd
+Source: shadow
+Version: 1:4.17.5-0+deb13u1
+Architecture: amd64
+

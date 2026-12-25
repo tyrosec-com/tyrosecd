@@ -36,6 +36,8 @@ struct Slot {
     bucket: i64,
     n: u32,
     bad: u32,
+    /// ordinary answers that are no visitor proof: POST, login addresses, PHP in upload folders (review N2)
+    weak: u32,
 }
 
 #[derive(Default)]
@@ -70,13 +72,14 @@ fn estimate(set: u32, bits: u32) -> u32 {
     (-m * (1.0 - k / m).ln()).round() as u32
 }
 
-fn add(slots: &mut [Slot; BUCKETS], b: i64, bad: bool) {
+fn add(slots: &mut [Slot; BUCKETS], b: i64, bad: bool, weak: bool) {
     let s = &mut slots[(b.rem_euclid(BUCKETS as i64)) as usize];
     if s.bucket != b {
-        *s = Slot { bucket: b, n: 0, bad: 0 };
+        *s = Slot { bucket: b, n: 0, bad: 0, weak: 0 };
     }
     s.n = s.n.saturating_add(1);
     s.bad = s.bad.saturating_add(bad as u32);
+    s.weak = s.weak.saturating_add((weak && !bad) as u32);
 }
 
 fn sum(slots: &[Slot; BUCKETS], b: i64) -> (u64, u64) {
@@ -94,10 +97,15 @@ fn canonical(ip: IpAddr) -> IpAddr {
 impl Share {
     /// Count one request at Unix time `now`; `bad`: error answer or attack pattern
     pub fn note(&mut self, ip: &str, path: &str, ua: &str, bad: bool, now: i64) {
+        self.note_w(ip, path, ua, bad, false, now)
+    }
+
+    /// `weak`: the request is no proof of a visitor (POST, login address, PHP in an upload folder)
+    pub fn note_w(&mut self, ip: &str, path: &str, ua: &str, bad: bool, weak: bool, now: i64) {
         let Ok(ip) = ip.parse::<IpAddr>() else { return };
         let ip = canonical(ip);
         let b = now.div_euclid(BUCKET_S);
-        add(&mut self.total, b, bad);
+        add(&mut self.total, b, bad, weak);
         if !self.clients.contains_key(&ip) {
             if self.clients.len() >= MAX_IPS {
                 // at most once a minute: forget addresses that are out of the hour or sent only a request or two
@@ -118,7 +126,7 @@ impl Share {
             c.agents = 0;
         }
         c.last = b;
-        add(&mut c.slots, b, bad);
+        add(&mut c.slots, b, bad, weak);
         c.paths |= 1u64 << (h(path) % 64);
         c.agents |= 1u32 << (h(ua) % 32);
     }
@@ -153,7 +161,33 @@ static SHARE: Mutex<Option<Share>> = Mutex::new(None);
 pub fn note(r: &crate::Req, bad: bool) {
     let now = crate::now_s();
     let mut g = SHARE.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(Share::default).note(&r.ip, &r.path, &r.ua, bad, now);
+    g.get_or_insert_with(Share::default).note_w(&r.ip, &r.path, &r.ua, bad, !visitor_like(r), now);
+}
+
+/// Does the request look like a visitor reading the website? No: POST (forms, logins, API), login addresses (`wp-login.php`, `xmlrpc.php`,
+/// `/login`, `/admin` …) and PHP files in upload/cache/tmp folders - an attacker can make these look ordinary (30 wrong passwords answer 200).
+pub fn visitor_like(r: &crate::Req) -> bool {
+    if !matches!(r.method.as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    let l = r.path.to_ascii_lowercase();
+    let p = l.split('?').next().unwrap_or("");
+    if ["wp-login", "xmlrpc", "/login", "/signin", "/sign-in", "/user/login", "/admin", "/wp-admin", "/administrator", "/auth", "/session", "/account/login", "/customer/account/login"].iter().any(|k| p.contains(k)) {
+        return false;
+    }
+    !(crate::is_php(p) && crate::in_upload_dir(p))
+}
+
+/// Requests of this address in the last hour: `(all, ordinary)`; ordinary = no error answer, no attack pattern and a visitor-like request (`visitor_like`). Lets the central server tell a
+/// visitor (many ordinary page and asset requests, then one forged request = drive-by) from a purpose-built attacker.
+pub fn requests(ip: &IpAddr) -> Option<(u64, u64)> {
+    let g = SHARE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = g.as_ref()?;
+    let c = s.clients.get(&canonical(*ip))?;
+    let b = crate::now_s().div_euclid(BUCKET_S);
+    let (n, bad) = sum(&c.slots, b);
+    let weak: u64 = c.slots.iter().filter(|s| s.bucket > b - BUCKETS as i64 && s.bucket <= b).map(|s| s.weak as u64).sum();
+    Some((n, n.saturating_sub(bad).saturating_sub(weak)))
 }
 
 /// Before an IP block: reason to refuse it, if the address looks like a proxy (see module documentation)
@@ -188,6 +222,45 @@ mod tests {
         assert!(s.proxy_like(&"::ffff:203.0.113.10".parse().unwrap(), T + 700).is_some());
         // an hour later it is forgotten
         assert!(s.proxy_like(&ip, T + 600 + 3700).is_none());
+    }
+
+    #[test]
+    fn logins_posts_and_upload_php_are_no_visitor_proof() {
+        // review N2: 30 wrong passwords on wp-login.php answer 200 and must not make the address a "visitor"
+        let req = |m: &str, p: &str| crate::parse_line(&format!(r#"203.0.113.40 - - [16/Nov/2026:14:52:38 +0100] "{m} {p} HTTP/1.1" 200 5000 "-" "Mozilla/5.0""#)).unwrap();
+        assert!(visitor_like(&req("GET", "/blog/page-1/")));
+        assert!(visitor_like(&req("GET", "/assets/app.css?v=3")));
+        assert!(!visitor_like(&req("POST", "/wp-login.php")));
+        assert!(!visitor_like(&req("GET", "/wp-login.php")));
+        assert!(!visitor_like(&req("POST", "/contact")));
+        assert!(!visitor_like(&req("GET", "/xmlrpc.php")));
+        assert!(!visitor_like(&req("GET", "/wp-content/uploads/2026/12/x.php")));
+        let mut s = Share::default();
+        let now = crate::now_s();
+        for _ in 0..30 {
+            s.note_w("203.0.113.40", "/wp-login.php", "Mozilla/5.0", false, !visitor_like(&req("POST", "/wp-login.php")), now);
+        }
+        let c = s.clients.get(&"203.0.113.40".parse::<IpAddr>().unwrap()).unwrap();
+        let weak: u64 = c.slots.iter().map(|x| x.weak as u64).sum();
+        assert_eq!(weak, 30);
+        for i in 0..6 {
+            s.note_w("203.0.113.41", &format!("/p/{i}"), "Mozilla/5.0", false, !visitor_like(&req("GET", &format!("/p/{i}"))), now);
+        }
+        let c = s.clients.get(&"203.0.113.41".parse::<IpAddr>().unwrap()).unwrap();
+        assert_eq!(c.slots.iter().map(|x| x.weak as u64).sum::<u64>(), 0);
+    }
+
+    #[test]
+    fn requests_of_an_address_split_into_all_and_ordinary() {
+        let mut s = Share::default();
+        let now = crate::now_s();
+        for i in 0..30 {
+            s.note("203.0.113.30", &format!("/asset/{i}.css"), "Mozilla/5.0", false, now);
+        }
+        s.note("203.0.113.30", "/?id=1' union select", "Mozilla/5.0", true, now);
+        let c = s.clients.get(&"203.0.113.30".parse::<IpAddr>().unwrap()).unwrap();
+        let (n, bad) = sum(&c.slots, now.div_euclid(BUCKET_S));
+        assert_eq!((n, n - bad), (31, 30));
     }
 
     #[test]

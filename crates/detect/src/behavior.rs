@@ -501,21 +501,164 @@ pub fn trap_payload(cmd: &str) -> bool {
     })
 }
 
+/// 0.9.19: process chain of an interactive administrator session that switched user: an SSH daemon AND `su`/`sudo`/`doas`/`login`
+/// in the chain, and no web server, PHP or CGI process in it (those make it a web request). Pass the `trusted_chain` (forgeable plain comm names must not lower a rating).
+pub fn admin_session_chain(chain: &[String]) -> bool {
+    let has = |names: &[&str]| chain.iter().any(|c| names.contains(&c.as_str()));
+    // pass `proc::trusted_chain`: a link that is not tied to a system program is `?name` and vouches for nothing, so `sshd` and
+    // `su`/`sudo` must stand there WITHOUT the `?` (a forged ancestor never counts). Plain interactive shells between them are
+    // `?bash` in every real chain (an interpreter without a script has no program identity) and do no harm: the web server
+    // check below also looks at `?name`.
+    has(&["sshd", "sshd-session"])
+        && has(&["su", "sudo", "doas", "runuser"])
+        && !chain.iter().any(|c| {
+            let l = c.to_ascii_lowercase();
+            ["apache", "httpd", "nginx", "php", "lighttpd", "caddy", "gunicorn", "uwsgi", "node", "tomcat", "java", "cgi", "fcgi"].iter().any(|w| l.contains(w))
+        })
+}
+
+/// Programs whose quoted arguments are only data (self-hit protection of history_tamper). Deliberately short: no `rg`
+/// (`--pre` runs a command), no `awk`/`sed` (their program can run commands), no `logger`.
+const TEXT_PROGRAMS: &[&str] = &["echo", "printf", "grep", "egrep", "fgrep"];
+
+/// 0.9.19: the command line without the quoted arguments of text programs, so a check that only searches or prints the
+/// patterns (`grep "history -c" f`) does not hit itself. Attackers write to history and shell startup files through exactly
+/// such commands, so this is "self hit only" and in doubt nothing is cut out (the command is returned unchanged):
+/// - every simple command (separated by `;` or a line break) must start with echo/printf/grep/egrep/fgrep,
+/// - outside quotes no redirect (`<` `>`), pipe, `&`, parenthesis, backtick or `$(`; `$'..'` quoting, `eval`, `source` and
+///   `. file` anywhere keep the command as it is,
+/// - a double-quoted string with `$(`, a backtick or `${` is kept, a quote that is never closed too.
+pub fn without_quoted_text(cmd: &str) -> String {
+    static SHELL_C: OnceLock<Regex> = OnceLock::new();
+    static NO_STRIP: OnceLock<Regex> = OnceLock::new();
+    let whole = cmd.trim().to_string();
+    if re(&NO_STRIP, r"\$'|\beval\b|\bsource\b|(^|[;&|(\s])\.\s").is_match(&whole) {
+        return whole;
+    }
+    let (prefix, script) = match re(&SHELL_C, r"^((?:\S*/)?(?:ba|da|z|k|a)?sh(?:\s+-\S+)*?\s+-\S*c\s+)(.*)$").captures(&whole) {
+        Some(c) => (c.get(1).map_or("", |m| m.as_str()).to_string(), c.get(2).map_or("", |m| m.as_str()).to_string()),
+        None => (String::new(), whole.clone()),
+    };
+    // split into simple commands; anything that could redirect, chain or run code outside quotes: unchanged
+    let mut segs: Vec<String> = vec![String::new()];
+    let mut quote: Option<char> = None;
+    let mut chars = script.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let cur = segs.last_mut().unwrap();
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == '\\' && q == '"' {
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                    }
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                '\\' => {
+                    cur.push(ch);
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                    }
+                }
+                ';' | '\n' => segs.push(String::new()),
+                '<' | '>' | '|' | '&' | '(' | ')' | '`' => return whole,
+                '$' if matches!(chars.peek(), Some('(' | '{' | '\'')) => return whole,
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if quote.is_some() {
+        return whole;
+    }
+    let mut out = prefix;
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.trim().is_empty() {
+            continue;
+        }
+        let first = seg.split_whitespace().next().unwrap_or("");
+        if !TEXT_PROGRAMS.contains(&first) {
+            return whole;
+        }
+        if i > 0 {
+            out.push(';');
+        }
+        out.push_str(&strip_quoted(seg));
+    }
+    out
+}
+
+/// Quoted strings of one text command replaced by `""`; a double-quoted string with code inside stays
+fn strip_quoted(seg: &str) -> String {
+    let mut out = String::new();
+    let mut chars = seg.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\'' && ch != '"' {
+            out.push(ch);
+            continue;
+        }
+        let mut body = String::new();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '\\' && ch == '"' {
+                body.push(c);
+                if let Some(n) = chars.next() {
+                    body.push(n);
+                }
+            } else if c == ch {
+                closed = true;
+                break;
+            } else {
+                body.push(c);
+            }
+        }
+        let runs_code = ch == '"' && (body.contains("$(") || body.contains('`') || body.contains("${"));
+        if closed && !runs_code {
+            out.push_str(" \"\" ");
+        } else {
+            out.push(ch);
+            out.push_str(&body);
+            if closed {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
 /// 0.9.8: shell history switched off or wiped by command (`history -c`, `unset HISTFILE`, `HISTFILE=/dev/null`,
 /// `HISTSIZE=0`, `set +o history`, truncating `> ~/.bash_history`, a link to /dev/null, shred/truncate of the file).
 /// These are shell builtins – visible when they are part of a command line (`sh -c '…'`, scripts passed inline).
 /// Appending (`>>`) and reading the history are not tampering.
 pub fn history_tamper(cmd: &str) -> Option<&'static str> {
+    history_tamper_plain(cmd).or_else(|| {
+        // second look without shell quoting tricks that do not change the command: `\history -c`, `h""istory -c`, `h''istory -c`
+        let plain = cmd.replace('\\', "").replace("\"\"", "").replace("''", "");
+        if plain != cmd { history_tamper_plain(&plain) } else { None }
+    })
+}
+
+fn history_tamper_plain(cmd: &str) -> Option<&'static str> {
     static OFF: OnceLock<Regex> = OnceLock::new();
     static WIPE: OnceLock<Regex> = OnceLock::new();
     static TRUNC: OnceLock<Regex> = OnceLock::new();
-    let c = cmd.trim();
-    if re(&OFF, r#"(^|[\s;&|(`])(unset\s+(-v\s+)?HISTFILE\b|(export\s+)?HISTFILE=['"]?/dev/null|(export\s+)?HIST(FILE)?SIZE=['"]?0['"]?(\s|;|$)|set\s+\+o\s+history\b|(export\s+)?HISTIGNORE=['"]?\*['"]?(\s|;|$))"#)
+    // 0.9.19 (real case 16.12.): a check that only searches the history for these words (`grep -E "history -c|..."`,
+    // `echo "... history -c ..."`) is no tampering - the pattern is text there, not a command
+    let text_free = without_quoted_text(cmd);
+    let c = text_free.trim();
+    if re(&OFF, r#"(^|[\s;&|(`'"])(unset\s+(-v\s+)?HISTFILE\b|(export\s+)?HISTFILE=['"]?/dev/null|(export\s+)?HIST(FILE)?SIZE=['"]?0['"]?(\s|;|$)|set\s+\+o\s+history\b|(export\s+)?HISTIGNORE=['"]?\*['"]?(\s|;|$))"#)
         .is_match(c)
     {
         return Some("command history switched off");
     }
-    if re(&WIPE, r"(^|[\s;&|(`])history\s+-[a-z]*c").is_match(c) {
+    // 0.9.19: a quote also starts a word (`echo "history -c" | sh`): text that is handed to a shell is recognised
+    if re(&WIPE, r#"(^|[\s;&|(`'"])history\s+-[a-z]*c"#).is_match(c) {
         return Some("command history cleared");
     }
     // `> file` (not `>>`) into a history file, a link to /dev/null, shred/truncate/wipe of it
@@ -1182,6 +1325,103 @@ mod tests {
             "bash -c ls 2> /tmp/.bash_history.err"] {
             assert!(history_tamper(c).is_none(), "{c}");
         }
+    }
+
+    /// 0.9.19 (real case 16.12.2026): a check that searches the history for `history -c` is no tampering; every way to make the
+    /// same text run as a command stays recognised
+    #[test]
+    fn history_search_pattern_is_no_tampering_but_real_commands_stay() {
+        let live = r#"bash -c echo "--- unusual commands in root history..."; grep -nE "curl.*\|wget|history -c|HISTFILE=/dev/null|unset HISTFILE" /root/.bash_history"#;
+        assert_eq!(history_tamper(live), None, "the live false positive");
+        for c in [r#"grep -E "history -c" /root/.bash_history"#, r#"bash -c grep -n 'unset HISTFILE' /root/.bash_history"#,
+            r#"echo "run history -c to clear it""#, r#"fgrep "history -c" /var/log/x"#] {
+            assert_eq!(history_tamper(c), None, "{c}");
+        }
+        // real tampering next to or hidden behind text commands
+        for c in [
+            r#"bash -c echo "cleaning"; history -c"#,
+            r#"bash -c grep -q x /etc/passwd && unset HISTFILE"#,
+            r#"echo "x" > "$HISTFILE""#,
+            r#"bash -c echo "" > ~/.bash_history"#,
+            r#"echo "$(history -c)""#,
+            r#"echo `history -c`"#,
+            r#"echo $(history -c)"#,
+            r#"echo "x"; echo history -c | sh"#,
+            r#"echo "x"; echo unset HISTFILE | bash"#,
+            r#"bash <(echo history -c)"#,
+            r#"eval history -c"#,
+            r#"echo history -c | xargs sh -c"#,
+            r#"grep x f; HISTSIZE=0"#,
+            r#"bash -c history -c"#,
+            r#"echo "unterminated; history -c"#,
+            // review PoCs: text written into startup files, hidden behind wrappers, other quoting
+            r#"bash -c printf "%s\n" "export HISTFILE=/dev/null" >> /root/.bashrc"#,
+            r#"bash -c echo "export HISTSIZE=0" >> ~/.bashrc"#,
+            r#"printf '%s\n' "export HISTFILE=/dev/null" >> /tmp/notes"#,
+            r#"bash -c echo "history -c" | env bash"#,
+            r#"echo "history -c" | nohup sh"#,
+            r#"echo "history -c" | busybox sh"#,
+            r#"echo "history -c" | timeout 5 bash"#,
+            r#"bash -c echo "history -c" > /tmp/x; . /tmp/x"#,
+            r#"echo "history -c" > /tmp/x; sh /tmp/x"#,
+            r#"bash -c echo $'\'' ; history -c ; echo $'\''"#,
+            r#"bash -c rg --pre "history -c" x /root"#,
+            r#"zgrep "history -c" /var/log/x.gz | sh"#,
+            r#"grep "x" f && history -c"#,
+            r#"grep "x" f & history -c"#,
+            r#"grep -q "x" f || unset HISTFILE"#,
+            // review 2: quoting tricks
+            r#"bash -c \history -c"#,
+            r#"bash -c h""istory -c"#,
+            r#"bash -c h''istory -c"#,
+            r#"bash -c un""set HISTFILE"#,
+        ] {
+            assert!(history_tamper(c).is_some(), "{c}");
+        }
+        assert!(without_quoted_text(r#"grep "a b" f"#).contains("\"\""));
+        assert_eq!(without_quoted_text("ls -la"), "ls -la");
+    }
+
+    #[test]
+    fn admin_session_chain_needs_ssh_and_su_without_web_server() {
+        let ch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(admin_session_chain(&ch(&["find", "bash", "su", "bash", "sshd", "systemd"])), "the live case");
+        assert!(admin_session_chain(&ch(&["groups", "bash", "sudo", "bash", "sshd"])));
+        // no SSH login in the chain, or no user switch: unchanged (high)
+        assert!(!admin_session_chain(&ch(&["id", "bash", "su", "cron", "systemd"])));
+        assert!(!admin_session_chain(&ch(&["id", "bash", "sshd"])));
+        assert!(!admin_session_chain(&ch(&["id", "sh", "su"])));
+        // a web server or PHP in the chain: a web request that opened a shell (real web shell) stays high
+        assert!(!admin_session_chain(&ch(&["id", "sh", "su", "php-fpm8.2", "sshd"])));
+        assert!(!admin_session_chain(&ch(&["id", "sh", "su", "apache2", "sshd"])));
+        assert!(!admin_session_chain(&ch(&["id", "bash", "sudo", "nginx", "sshd"])));
+        // names that `proc::trusted_chain` could not tie to a system program (`?name`) never count (forged ancestors)
+        assert!(!admin_session_chain(&ch(&["id", "bash", "?su", "?sshd"])));
+        assert!(!admin_session_chain(&ch(&["id", "bash", "su", "?sshd"])));
+        assert!(!admin_session_chain(&ch(&["id", "bash", "?su", "sshd"])));
+        // the real chain: interactive shells are `?bash` (no program identity), su and sshd are system programs
+        let link = |comm: &str, exe: &str, cmd: &str| crate::proc::Link { comm: comm.into(), exe: exe.into(), cmdline: cmd.into() };
+        let sys = |p: &str| p.starts_with("/usr/");
+        let real = crate::proc::trusted_names(
+            &[link("id", "/usr/bin/id", "id"), link("bash", "/usr/bin/bash", "-bash"), link("su", "/usr/bin/su", "su - www-data"),
+              link("bash", "/usr/bin/bash", "-bash"), link("sshd", "/usr/sbin/sshd", "sshd: dev@pts/0")],
+            &sys,
+        );
+        assert_eq!(real, ["id", "?bash", "su", "?bash", "sshd"]);
+        assert!(admin_session_chain(&real), "developer session is recognised");
+        // forged ancestors named sshd/su in /tmp or a web server in the chain: no
+        let fake = crate::proc::trusted_names(
+            &[link("id", "/usr/bin/id", "id"), link("sh", "/usr/bin/sh", "sh"), link("su", "/dev/shm/su", "su"), link("sshd", "/dev/shm/sshd", "sshd")],
+            &sys,
+        );
+        assert!(!admin_session_chain(&fake), "{fake:?}");
+        let web = crate::proc::trusted_names(
+            &[link("id", "/usr/bin/id", "id"), link("sh", "/usr/bin/sh", "sh"), link("su", "/usr/bin/su", "su"), link("php-fpm8.2", "/tmp/x", "php-fpm"),
+              link("sshd", "/usr/sbin/sshd", "sshd")],
+            &sys,
+        );
+        assert!(!admin_session_chain(&web), "{web:?}");
+        assert!(!admin_session_chain(&ch(&["id", "bash", "su", "sshd", "?apache2"])));
     }
 
     #[test]

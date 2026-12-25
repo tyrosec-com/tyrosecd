@@ -97,6 +97,11 @@ const L_MYSQL: &[&[u8]] = &[b"mysql", b"mariadb"];
 const L_SSHPASS: &[&[u8]] = &[b"sshpass"];
 const L_REQUIREPASS: &[&[u8]] = &[b"--requirepass"];
 const L_CURL: &[&[u8]] = &[b"curl"];
+const L_LONGOPT: &[&[u8]] = &[b"--pass", b"--token", b"--secret", b"--api-key", b"--apikey", b"--access-token", b"--auth-token", b"--client-secret"];
+const L_OPENSSL: &[&[u8]] = &[b"openssl"];
+const L_USERADD: &[&[u8]] = &[b"useradd", b"usermod"];
+const L_PIPEPW: &[&[u8]] = &[b"sudo", b"kinit", b"passwd", b"su "];
+const L_HTPASSWD: &[&[u8]] = &[b"htpasswd"];
 const L_AUTHORIZATION: &[&[u8]] = &[b"authorization"];
 const L_BEARER: &[&[u8]] = &[b"bearer"];
 const L_IPSEC: &[&[u8]] = &[b"PSK", b"RSA", b"ECDSA", b"BLISS", b"EAP", b"XAUTH", b"NTLM", b"P12", b"PKCS", b"PIN", b"PPK"];
@@ -199,6 +204,16 @@ fn rules() -> &'static [Rule] {
             g(r#"(?-u)(\bsshpass\s+(?:-\S+\s+)*?-p\s*)([^\s"'$`]\S*)"#, Some(3), Need::Any(L_SSHPASS)),
             g(r#"(?-u)(--requirepass\s+)([^\s"'$`]\S*)"#, Some(3), Need::Any(L_REQUIREPASS)),
             g(r#"(?-u)(\bcurl\s(?:[^\n|;&]*?\s)?(?:-u|--user)\s+[^\s:]+:)([^\s"'$`]\S*)"#, Some(3), Need::Any(L_CURL)),
+            // 0.9.20 (eBPF command lines): long options with the value as the next word, `openssl ... -k SECRET` /
+            // `-pass pass:SECRET`, `htpasswd -b file user SECRET` (`env:`/`file:` references and `$VAR` stay readable)
+            g(r#"(?-u)(--(?:pass(?:word|wd)?|token|secret|api-?key|access-token|auth-token|client-secret)\s+)([^\s"'$`\-]\S*)"#, Some(3), Need::Any(L_LONGOPT)),
+            g(r#"(?-u)(\bopenssl\s(?:[^\n|;&]*?\s)?-k\s+)([^\s"'$`\-]\S*)"#, Some(3), Need::Any(L_OPENSSL)),
+            // `echo SECRET | sudo -S cmd`, `echo SECRET | su`, `echo SECRET | kinit user`, `... | passwd`: the password is typed through a pipe
+            g(r#"(?-u)(\b(?:echo|printf)\s+(?:-[A-Za-z]+\s+)*)('[^']+'|"[^"]+"|[^\s|;&'"]+)(\s*\|\s*(?:sudo\s+(?:-\S+\s+)*?-[A-Za-z]*S\b|su(?:\s|$)|kinit\b|smbpasswd\b|passwd\b))"#, Some(3), Need::Any(L_PIPEPW)),
+            // `useradd -p HASH`, `usermod --password HASH`: the value is the encrypted (or even the plain) password of an account
+            g(r#"(?-u)(\b(?:useradd|usermod)\s(?:[^\n|;&]*?\s)?(?:-p|--password)\s+)([^\s"'$`\-]\S*)"#, None, Need::Any(L_USERADD)),
+            g(r#"(?-u)(\bopenssl\s(?:[^\n|;&]*?\s)?-(?:pass|passin|passout)\s+pass:)([^\s"'$`]\S*)"#, Some(3), Need::Any(L_OPENSSL)),
+            g(r#"(?-u)(\bhtpasswd\s+(?:-\S+\s+)*?-[A-Za-z]*b[A-Za-z]*\s+(?:-\S+\s+)*?[^\s\-]\S*\s+\S+\s+)([^\s"'$`]\S*)"#, Some(3), Need::Any(L_HTPASSWD)),
             // Authorization header: scheme stays, token goes (variable references `$TOKEN`, `${TOKEN}` stay: not in the alphabet)
             g(r#"(?i-u)(\b(?:proxy-)?authorization\b["']?\s*[:=\s]\s*["']?(?:bearer|basic|token|digest|negotiate|apikey)\s+)([A-Za-z0-9._~+/=\-]{6,})"#, None, Need::AnyCi(L_AUTHORIZATION)),
             g(r#"(?i-u)(\bbearer\s+)([A-Za-z0-9._~+/=\-]{16,})"#, None, Need::AnyCi(L_BEARER)),
@@ -848,6 +863,19 @@ mod tests {
             assert!(!r.contains(k), "{k} in {r}");
         }
         assert!(r.contains("-p\"$PW\"") && r.contains("ssh -p 2222 h") && r.contains("ExecStart=/usr/bin/redis-server --requirepass"), "{r}");
+    }
+
+    #[test]
+    fn command_line_secrets_as_next_word_0920() {
+        let r = s(redact(
+            b"app --password kanarie-g --token kanarie-h --api-key kanarie-i\nopenssl enc -aes-256-cbc -k kanarie-j -in a\n\
+              openssl pkcs12 -passin pass:kanarie-k -in x\nhtpasswd -b /etc/h.pw bob kanarie-l\nhtpasswd -cb /etc/h.pw bob kanarie-m\n\
+              app --password-file /x --token $TOK --passin env:PW --secret --other\n",
+        ));
+        for k in ["kanarie-g", "kanarie-h", "kanarie-i", "kanarie-j", "kanarie-k", "kanarie-l", "kanarie-m"] {
+            assert!(!r.contains(k), "{k} in {r}");
+        }
+        assert!(r.contains("--password-file /x") && r.contains("--token $TOK") && r.contains("env:PW") && r.contains("--secret --other"), "{r}");
     }
 
     #[test]

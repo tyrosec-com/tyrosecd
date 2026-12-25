@@ -1,0 +1,99 @@
+Package: apt
+Version: 2.8.4ubuntu0.1
+Architecture: amd64
+
+Package: base-files
+Version: 13ubuntu10.5
+Architecture: amd64
+
+Package: bsdutils
+Source: util-linux (2.39.3-9ubuntu6.7)
+Version: 1:2.39.3-9ubuntu6.7
+Architecture: amd64
+
+Package: coreutils
+Version: 9.4-3ubuntu6.3
+Architecture: amd64
+
+Package: dbus
+Version: 1.14.10-4ubuntu4.2
+Architecture: amd64
+
+Package: dbus-bin
+Source: dbus
+Version: 1.14.10-4ubuntu4.2
+Architecture: amd64
+
+Package: dbus-daemon
+Source: dbus
+Version: 1.14.10-4ubuntu4.2
+Architecture: amd64
+
+Package: dbus-session-bus-common
+Source: dbus
+Version: 1.14.10-4ubuntu4.2
+Architecture: all
+
+Package: dbus-system-bus-common
+Source: dbus
+Version: 1.14.10-4ubuntu4.2
+Architecture: all
+
+Package: dbus-user-session
+Source: dbus
+Version: 1.14.10-4ubuntu4.2
+Architecture: amd64
+
+Package: dconf-gsettings-backend
+Source: dconf
+Version: 0.40.0-4ubuntu0.1
+Architecture: amd64
+
+Package: dpkg
+Version: 1.22.6ubuntu6.7
+Architecture: amd64
+
+Package: gcc-14-base
+Source: gcc-14
+Version: 14.2.0-4ubuntu2~24.04.2
+Architecture: amd64
+
+Package: libgcc-s1
+Source: gcc-14
+Version: 14.2.0-4ubuntu2~24.04.2
+Architecture: amd64
+
+Package: libssl3t64
+Source: openssl
+Version: 3.0.13-0ubuntu3.18
+Architecture: amd64
+
+Package: libstdc++6
+Source: gcc-14
+Version: 14.2.0-4ubuntu2~24.04.2
+Architecture: amd64
+
+Package: libzstd1
+Source: libzstd
+Version: 1.5.5+dfsg2-2ubuntu0.1
+Architecture: amd64
+
+Package: login
+Source: shadow
+Version: 1:4.13+dfsg1-4ubuntu3.4
+Architecture: amd64
+
+Package: passwd
+Source: shadow
+Version: 1:4.13+dfsg1-4ubuntu3.4
+Architecture: amd64
+
+Package: perl-base
+Source: perl
+Version: 5.38.2-3.2ubuntu0.9
+Architecture: amd64
+
+Package: tar
+Version: 1.35+dfsg-3ubuntu0.5
+Architecture: amd64
+

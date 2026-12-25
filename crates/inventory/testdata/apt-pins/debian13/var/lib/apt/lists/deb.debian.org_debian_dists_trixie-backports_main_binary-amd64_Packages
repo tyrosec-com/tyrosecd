@@ -1,0 +1,184 @@
+Package: libbrlapi-jni
+Source: brltty
+Version: 6.9.1+repack-4~bpo13+1
+Architecture: amd64
+
+Package: libbrlapi0.8
+Source: brltty
+Version: 6.9.1+repack-4~bpo13+1
+Architecture: amd64
+
+Package: libbtrfs-dev
+Source: btrfs-progs
+Version: 7.3-1~bpo13+1
+Architecture: amd64
+
+Package: libbtrfs0t64
+Source: btrfs-progs
+Version: 7.3-1~bpo13+1
+Architecture: amd64
+
+Package: curl
+Version: 8.23.0-2~bpo13+1
+Architecture: amd64
+
+Package: libcurl3t64-gnutls
+Source: curl
+Version: 8.23.0-2~bpo13+1
+Architecture: amd64
+
+Package: libcurl4t64
+Source: curl
+Version: 8.23.0-2~bpo13+1
+Architecture: amd64
+
+Package: libasm-dev
+Source: elfutils
+Version: 0.196-1~bpo13+2
+Architecture: amd64
+
+Package: libasm1t64
+Source: elfutils
+Version: 0.196-1~bpo13+2
+Architecture: amd64
+
+Package: libdw1t64
+Source: elfutils
+Version: 0.196-1~bpo13+2
+Architecture: amd64
+
+Package: libelf-dev
+Source: elfutils
+Version: 0.196-1~bpo13+2
+Architecture: amd64
+
+Package: libelf1t64
+Source: elfutils
+Version: 0.196-1~bpo13+2
+Architecture: amd64
+
+Package: libhwloc-dev
+Source: hwloc
+Version: 2.16.0-1~bpo13+1
+Architecture: amd64
+
+Package: libhwloc-plugins
+Source: hwloc
+Version: 2.16.0-1~bpo13+1
+Architecture: amd64
+
+Package: libhwloc15
+Source: hwloc
+Version: 2.16.0-1~bpo13+1
+Architecture: amd64
+
+Package: libigraph-doc
+Source: igraph
+Version: 1.0.1+ds-3~bpo13+1
+Architecture: all
+
+Package: libatk-wrapper-java
+Source: java-atk-wrapper
+Version: 0.44.0-1~bpo13+1
+Architecture: all
+
+Package: libjmol-java
+Source: jmol
+Version: 16.3.55+dfsg-1~bpo13+1
+Architecture: all
+
+Package: liblemonldap-ng-ssoaas-apache-client-perl
+Source: lemonldap-ng
+Version: 2.23.2+ds-1~bpo13+1
+Architecture: all
+
+Package: libaqbanking-data
+Source: libaqbanking
+Version: 6.9.1-1~bpo13+1
+Architecture: all
+
+Package: libaqbanking-dev
+Source: libaqbanking
+Version: 6.9.1-1~bpo13+1
+Architecture: amd64
+
+Package: libaqbanking44
+Source: libaqbanking
+Version: 6.9.1-1~bpo13+1
+Architecture: amd64
+
+Package: libcerf-dev
+Source: libcerf
+Version: 3.1-3~bpo13+1
+Architecture: amd64
+
+Package: libgwenhywfar-core-dev
+Source: libgwenhywfar
+Version: 5.14.1-1~bpo13+2
+Architecture: amd64
+
+Package: libgwenhywfar-data
+Source: libgwenhywfar
+Version: 5.14.1-1~bpo13+2
+Architecture: all
+
+Package: libgwenhywfar79t64
+Source: libgwenhywfar
+Version: 5.14.1-1~bpo13+2
+Architecture: amd64
+
+Package: libixion-doc
+Source: libixion
+Version: 0.20.0-5~bpo13+1
+Architecture: all
+
+Package: liblomiri-api0
+Source: lomiri-api
+Version: 0.3.1-1~bpo13+1
+Architecture: amd64
+
+Package: liblomiri-content-hub-dev
+Source: lomiri-content-hub
+Version: 2.2.3-2~bpo13+1
+Architecture: amd64
+
+Package: liblomiri-content-hub1
+Source: lomiri-content-hub
+Version: 2.2.3-2~bpo13+1
+Architecture: amd64
+
+Package: libldm-common0t64
+Source: lomiri-download-manager
+Version: 0.3.1-1~bpo13+1
+Architecture: amd64
+
+Package: liblomiri-download-manager-client0t64
+Source: lomiri-download-manager
+Version: 0.3.1-1~bpo13+1
+Architecture: amd64
+
+Package: liblomiri-download-manager-common0t64
+Source: lomiri-download-manager
+Version: 0.3.1-1~bpo13+1
+Architecture: amd64
+
+Package: libegl-mesa0
+Source: mesa
+Version: 26.1.6-1~bpo13+1
+Architecture: amd64
+
+Package: libgbm1
+Source: mesa
+Version: 26.1.6-1~bpo13+1
+Architecture: amd64
+
+Package: libgl1-mesa-dri
+Source: mesa
+Version: 26.1.6-1~bpo13+1
+Architecture: amd64
+
+Package: libglx-mesa0
+Source: mesa
+Version: 26.1.6-1~bpo13+1
+Architecture: amd64
+

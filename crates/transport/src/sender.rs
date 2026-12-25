@@ -202,6 +202,7 @@ pub fn heartbeat_loop(
                 proc_recalled: tyrosd_core::proctable::RECALLED.load(Ordering::Relaxed),
                 exec_total: tyrosd_core::proctable::EXEC_TOTAL.load(Ordering::Relaxed),
                 exec_no_cmdline: tyrosd_core::proctable::EXEC_NO_CMDLINE.load(Ordering::Relaxed),
+                exec_gone: tyrosd_core::proctable::EXEC_GONE.load(Ordering::Relaxed),
                 exec_queue_full: tyrosd_core::proctable::EXEC_QUEUE_FULL.load(Ordering::Relaxed),
                 rss_peak_kb: rss_peak_kb(),
                 panics: tyrosd_core::guard::PANICS.load(Ordering::Relaxed),

@@ -1,0 +1,340 @@
+Package: adduser
+Status: install ok installed
+Architecture: all
+Version: 3.134
+
+Package: adwaita-icon-theme
+Status: install ok installed
+Architecture: all
+Version: 43-1
+
+Package: at-spi2-common
+Status: install ok installed
+Architecture: all
+Version: 2.46.0-5
+Source: at-spi2-core
+
+Package: base-files
+Status: install ok installed
+Architecture: amd64
+Version: 12.4+deb12u15
+
+Package: base-passwd
+Status: install ok installed
+Architecture: amd64
+Version: 3.6.1
+
+Package: bash
+Status: install ok installed
+Architecture: amd64
+Version: 5.2.15-2+b13
+Source: bash (5.2.15-2)
+
+Package: coreutils
+Status: install ok installed
+Architecture: amd64
+Version: 9.1-1
+
+Package: dash
+Status: install ok installed
+Architecture: amd64
+Version: 0.5.12-2
+
+Package: dconf-gsettings-backend
+Status: install ok installed
+Architecture: amd64
+Version: 0.40.0-4
+Source: dconf
+
+Package: dconf-service
+Status: install ok installed
+Architecture: amd64
+Version: 0.40.0-4
+Source: dconf
+
+Package: debconf
+Status: install ok installed
+Architecture: all
+Version: 1.5.82
+
+Package: e2fsprogs
+Status: install ok installed
+Architecture: amd64
+Version: 1.47.0-2+b2
+Source: e2fsprogs (1.47.0-2)
+
+Package: libatk-bridge2.0-0
+Status: install ok installed
+Architecture: amd64
+Version: 2.46.0-5
+Source: at-spi2-core
+
+Package: libatk1.0-0
+Status: install ok installed
+Architecture: amd64
+Version: 2.46.0-5
+Source: at-spi2-core
+
+Package: libatspi2.0-0
+Status: install ok installed
+Architecture: amd64
+Version: 2.46.0-5
+Source: at-spi2-core
+
+Package: libcom-err2
+Status: install ok installed
+Architecture: amd64
+Version: 1.47.0-2+b2
+Source: e2fsprogs (1.47.0-2)
+
+Package: libext2fs2
+Status: install ok installed
+Architecture: amd64
+Version: 1.47.0-2+b2
+Source: e2fsprogs (1.47.0-2)
+
+Package: libldb-dev
+Status: install ok installed
+Architecture: amd64
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u4
+Source: samba (2:4.17.12+dfsg-0+deb12u4)
+
+Package: libldb2
+Status: install ok installed
+Architecture: amd64
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u4
+Source: samba (2:4.17.12+dfsg-0+deb12u4)
+
+Package: libpam-modules
+Status: install ok installed
+Architecture: amd64
+Version: 1.5.2-6+deb12u2
+Source: pam
+
+Package: libpam-modules-bin
+Status: install ok installed
+Architecture: amd64
+Version: 1.5.2-6+deb12u2
+Source: pam
+
+Package: libpam-runtime
+Status: install ok installed
+Architecture: all
+Version: 1.5.2-6+deb12u2
+Source: pam
+
+Package: libpam-systemd
+Status: install ok installed
+Architecture: amd64
+Version: 252.39-1~deb12u2
+Source: systemd
+
+Package: libpam0g
+Status: install ok installed
+Architecture: amd64
+Version: 1.5.2-6+deb12u2
+Source: pam
+
+Package: libsmbclient
+Status: install ok installed
+Architecture: amd64
+Version: 2:4.17.12+dfsg-0+deb12u4
+Source: samba
+
+Package: libss2
+Status: install ok installed
+Architecture: amd64
+Version: 1.47.0-2+b2
+Source: e2fsprogs (1.47.0-2)
+
+Package: libsystemd-shared
+Status: install ok installed
+Architecture: amd64
+Version: 252.39-1~deb12u2
+Source: systemd
+
+Package: libsystemd0
+Status: install ok installed
+Architecture: amd64
+Version: 252.39-1~deb12u2
+Source: systemd
+
+Package: libtalloc-dev
+Status: install ok installed
+Architecture: amd64
+Version: 2.4.0-f2
+Source: talloc
+
+Package: libtalloc2
+Status: install ok installed
+Architecture: amd64
+Version: 2.4.0-f2
+Source: talloc
+
+Package: libtdb-dev
+Status: install ok installed
+Architecture: amd64
+Version: 1.4.8-2
+Source: tdb
+
+Package: libtdb1
+Status: install ok installed
+Architecture: amd64
+Version: 1.4.8-2
+Source: tdb
+
+Package: libtevent-dev
+Status: install ok installed
+Architecture: amd64
+Version: 0.14.1-1
+Source: tevent
+
+Package: libtevent0
+Status: install ok installed
+Architecture: amd64
+Version: 0.14.1-1
+Source: tevent
+
+Package: libudev1
+Status: install ok installed
+Architecture: amd64
+Version: 252.39-1~deb12u2
+Source: systemd
+
+Package: libwayland-client0
+Status: install ok installed
+Architecture: amd64
+Version: 1.21.0-1
+Source: wayland
+
+Package: libwayland-cursor0
+Status: install ok installed
+Architecture: amd64
+Version: 1.21.0-1
+Source: wayland
+
+Package: libwayland-egl1
+Status: install ok installed
+Architecture: amd64
+Version: 1.21.0-1
+Source: wayland
+
+Package: libwbclient-dev
+Status: install ok installed
+Architecture: amd64
+Version: 2:4.17.12+dfsg-0+deb12u4
+Source: samba
+
+Package: libwbclient0
+Status: install ok installed
+Architecture: amd64
+Version: 2:4.17.12+dfsg-0+deb12u4
+Source: samba
+
+Package: libwebp7
+Status: install ok installed
+Architecture: amd64
+Version: 1.2.4-0.2+deb12u1
+Source: libwebp
+
+Package: libzstd1
+Status: install ok installed
+Architecture: amd64
+Version: 1.5.4+dfsg2-5
+Source: libzstd
+
+Package: linux-libc-dev
+Status: install ok installed
+Architecture: amd64
+Version: 6.1.195-1
+Source: linux
+
+Package: login
+Status: install ok installed
+Architecture: amd64
+Version: 1:4.13+dfsg1-1+deb12u2
+Source: shadow
+
+Package: logsave
+Status: install ok installed
+Architecture: amd64
+Version: 1.47.0-2+b2
+Source: e2fsprogs (1.47.0-2)
+
+Package: openssh-client
+Status: install ok installed
+Architecture: amd64
+Version: 1:9.2p1-2+deb12u10
+Source: openssh
+
+Package: openssh-server
+Status: install ok installed
+Architecture: amd64
+Version: 1:9.2p1-2+deb12u10
+Source: openssh
+
+Package: openssh-sftp-server
+Status: install ok installed
+Architecture: amd64
+Version: 1:9.2p1-2+deb12u10
+Source: openssh
+
+Package: passwd
+Status: install ok installed
+Architecture: amd64
+Version: 1:4.13+dfsg1-1+deb12u2
+Source: shadow
+
+Package: python3-ldb
+Status: install ok installed
+Architecture: amd64
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u4
+Source: samba (2:4.17.12+dfsg-0+deb12u4)
+
+Package: python3-samba
+Status: install ok installed
+Architecture: amd64
+Version: 2:4.17.12+dfsg-0+deb12u4
+Source: samba
+
+Package: python3-talloc
+Status: install ok installed
+Architecture: amd64
+Version: 2.4.0-f2
+Source: talloc
+
+Package: python3-tdb
+Status: install ok installed
+Architecture: amd64
+Version: 1.4.8-2
+Source: tdb
+
+Package: samba
+Status: install ok installed
+Architecture: amd64
+Version: 2:4.17.12+dfsg-0+deb12u4
+
+Package: samba-ad-dc
+Status: install ok installed
+Architecture: all
+Version: 2:4.17.12+dfsg-0+deb12u4
+Source: samba
+
+Package: samba-common
+Status: install ok installed
+Architecture: all
+Version: 2:4.17.12+dfsg-0+deb12u4
+Source: samba
+
+Package: samba-common-bin
+Status: install ok installed
+Architecture: amd64
+Version: 2:4.17.12+dfsg-0+deb12u4
+Source: samba
+
+Package: zlib1g
+Status: install ok installed
+Architecture: amd64
+Version: 1:1.2.13.dfsg-1
+Source: zlib
+

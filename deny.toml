@@ -1,0 +1,57 @@
+# cargo-deny configuration for the agent (cargo deny check licenses | bans | sources | advisories).
+# Created 19.12.2026 with the eBPF release chain; run for real the same day with cargo-deny 0.22.3 (installed in a lab container,
+# NOT part of the build image):  cargo deny check   (needs network for the advisory database; `check licenses bans sources` works
+# offline). Result of that run: licenses, bans, sources ok; advisories: see the comments below.
+#
+# Only permissive licenses are allowed (all GPL-compatible, no copyleft that reaches the binary). MPL-2.0 is not used
+# today and is deliberately not listed: adding it needs a decision.
+
+[graph]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+
+[licenses]
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",           # foldhash (aya dependency), since 0.9.20
+    "Unicode-3.0",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    "CDLA-Permissive-2.0", # webpki-roots (certificate list)
+]
+confidence-threshold = 0.9
+
+# our own crates (publish = false, license LicenseRef-tyrosec-Source-Review-1.0)
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# our own crates depend on each other by path (`tyrosd-core = { path = ... }` has no version): that is no wildcard
+allow-wildcard-paths = true
+
+[advisories]
+yanked = "deny"
+# the RustSec database is fetched from here (network needed; `cargo deny --offline` skips it)
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = [
+    # rustls-pemfile only wraps the PEM code of rustls-pki-types; no security flaw, migration is a refactor of the TLS code.
+    # Review again at every release.
+    { id = "RUSTSEC-2025-0134", reason = "unmaintained thin wrapper around rustls-pki-types, no vulnerability" },
+]
+# Resolved on the integration branch (19.12.2026): the first real run found url 2.5.8 (RUSTSEC-2026-0592), serde_json 1.0.154
+# (RUSTSEC-2026-0649/0650/0659) and the yanked serde / serde_core / serde_derive 1.0.229 and pin-project-lite 0.2.17; the lock
+# files now hold url 2.5.9, serde_json 1.0.157, serde* 1.0.230, pin-project-lite 0.2.19. `cargo deny check` is green (advisories,
+# bans, licenses, sources; only "multiple versions" warnings remain). Nothing is ignored for these crates.
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

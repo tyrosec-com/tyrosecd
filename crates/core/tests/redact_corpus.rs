@@ -209,7 +209,17 @@ fn rules_compile_and_are_fast() {
     let _ = redact(b"DB_PASSWORD=x\nAKIAIOSFODNN7EXAMPLE\n");
     let ms = t.elapsed().as_millis();
     println!("first call (compiles all rules): {ms} ms");
-    assert!(ms < 2000, "compilation {ms} ms");
+    // Under load (parallel tests, shared build machine) the first call can take several times as long: the limit only
+    // catches a real breakage (rule compilation in the seconds range per call), the warm calls are the stable measure.
+    assert!(ms < 15_000, "compilation {ms} ms");
+    let mut best = u128::MAX;
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        let _ = redact(b"DB_PASSWORD=x\nAKIAIOSFODNN7EXAMPLE\n");
+        best = best.min(t.elapsed().as_millis());
+    }
+    println!("warm call (best of 5): {best} ms");
+    assert!(best < 1000, "warm call {best} ms: rules are compiled again on every call?");
 }
 
 #[test]

@@ -1,0 +1,286 @@
+Package: adduser
+Status: install ok installed
+Architecture: all
+Version: 3.152
+
+Package: apt
+Status: install ok installed
+Architecture: amd64
+Version: 3.0.4
+
+Package: autoconf
+Status: install ok installed
+Architecture: all
+Version: 2.72-3.1
+
+Package: automake
+Status: install ok installed
+Architecture: all
+Version: 1:1.17-4
+Source: automake-1.17
+
+Package: autotools-dev
+Status: install ok installed
+Architecture: all
+Version: 20240727.1
+
+Package: base-files
+Status: install ok installed
+Architecture: amd64
+Version: 13.8+deb13u8
+
+Package: base-passwd
+Status: install ok installed
+Architecture: amd64
+Version: 3.6.7
+
+Package: bash
+Status: install ok installed
+Architecture: amd64
+Version: 5.2.37-2+b10
+Source: bash (5.2.37-2)
+
+Package: binutils
+Status: install ok installed
+Architecture: amd64
+Version: 2.44-3
+
+Package: binutils-common
+Status: install ok installed
+Architecture: amd64
+Version: 2.44-3
+Source: binutils
+
+Package: curl
+Status: install ok installed
+Architecture: amd64
+Version: 8.14.1-2+deb13u7
+
+Package: libaqbanking-data
+Status: install ok installed
+Architecture: all
+Version: 6.6.0-1
+Source: libaqbanking
+
+Package: libaqbanking-dev
+Status: install ok installed
+Architecture: amd64
+Version: 6.6.0-1
+Source: libaqbanking
+
+Package: libaqbanking44
+Status: install ok installed
+Architecture: amd64
+Version: 6.6.0-1
+Source: libaqbanking
+
+Package: libasm-dev
+Status: install ok installed
+Architecture: amd64
+Version: 0.192-4
+Source: elfutils
+
+Package: libasm1t64
+Status: install ok installed
+Architecture: amd64
+Version: 0.192-4
+Source: elfutils
+
+Package: libatk-wrapper-java
+Status: install ok installed
+Architecture: all
+Version: 0.40.0-3
+Source: java-atk-wrapper
+
+Package: libbrlapi-jni
+Status: install ok installed
+Architecture: amd64
+Version: 6.7-3.1+deb13u5
+Source: brltty
+
+Package: libbrlapi0.8
+Status: install ok installed
+Architecture: amd64
+Version: 6.7-3.1+deb13u5
+Source: brltty
+
+Package: libbtrfs-dev
+Status: install ok installed
+Architecture: amd64
+Version: 6.14-1
+Source: btrfs-progs
+
+Package: libbtrfs0t64
+Status: install ok installed
+Architecture: amd64
+Version: 6.14-1
+Source: btrfs-progs
+
+Package: libcerf-dev
+Status: install ok installed
+Architecture: amd64
+Version: 2.4-2
+Source: libcerf
+
+Package: libcurl3t64-gnutls
+Status: install ok installed
+Architecture: amd64
+Version: 8.14.1-2+deb13u7
+Source: curl
+
+Package: libcurl4t64
+Status: install ok installed
+Architecture: amd64
+Version: 8.14.1-2+deb13u7
+Source: curl
+
+Package: libdw1t64
+Status: install ok installed
+Architecture: amd64
+Version: 0.192-4
+Source: elfutils
+
+Package: libegl-mesa0
+Status: install ok installed
+Architecture: amd64
+Version: 25.0.7-2+deb13u1
+Source: mesa
+
+Package: libelf-dev
+Status: install ok installed
+Architecture: amd64
+Version: 0.192-4
+Source: elfutils
+
+Package: libelf1t64
+Status: install ok installed
+Architecture: amd64
+Version: 0.192-4
+Source: elfutils
+
+Package: libgbm1
+Status: install ok installed
+Architecture: amd64
+Version: 25.0.7-2+deb13u1
+Source: mesa
+
+Package: libgl1-mesa-dri
+Status: install ok installed
+Architecture: amd64
+Version: 25.0.7-2+deb13u1
+Source: mesa
+
+Package: libglx-mesa0
+Status: install ok installed
+Architecture: amd64
+Version: 25.0.7-2+deb13u1
+Source: mesa
+
+Package: libgwenhywfar-core-dev
+Status: install ok installed
+Architecture: amd64
+Version: 5.12.0-1
+Source: libgwenhywfar
+
+Package: libgwenhywfar-data
+Status: install ok installed
+Architecture: all
+Version: 5.12.0-1
+Source: libgwenhywfar
+
+Package: libgwenhywfar79t64
+Status: install ok installed
+Architecture: amd64
+Version: 5.12.0-1
+Source: libgwenhywfar
+
+Package: libhwloc-dev
+Status: install ok installed
+Architecture: amd64
+Version: 2.12.0-4
+Source: hwloc
+
+Package: libhwloc-plugins
+Status: install ok installed
+Architecture: amd64
+Version: 2.12.0-4
+Source: hwloc
+
+Package: libhwloc15
+Status: install ok installed
+Architecture: amd64
+Version: 2.12.0-4
+Source: hwloc
+
+Package: libigraph-doc
+Status: install ok installed
+Architecture: all
+Version: 0.10.15+ds-3
+Source: igraph
+
+Package: libixion-doc
+Status: install ok installed
+Architecture: all
+Version: 0.19.0-7
+Source: libixion
+
+Package: libjmol-java
+Status: install ok installed
+Architecture: all
+Version: 16.2.33+dfsg-1
+Source: jmol
+
+Package: libldm-common0t64
+Status: install ok installed
+Architecture: amd64
+Version: 0.2.1-3+deb13u1
+Source: lomiri-download-manager
+
+Package: liblemonldap-ng-ssoaas-apache-client-perl
+Status: install ok installed
+Architecture: all
+Version: 2.21.2+ds-1+deb13u4
+Source: lemonldap-ng
+
+Package: liblomiri-api0
+Status: install ok installed
+Architecture: amd64
+Version: 0.2.2-1
+Source: lomiri-api
+
+Package: liblomiri-content-hub-dev
+Status: install ok installed
+Architecture: amd64
+Version: 2.1.0-4
+Source: lomiri-content-hub
+
+Package: liblomiri-content-hub1
+Status: install ok installed
+Architecture: amd64
+Version: 2.1.0-4
+Source: lomiri-content-hub
+
+Package: liblomiri-download-manager-client0t64
+Status: install ok installed
+Architecture: amd64
+Version: 0.2.1-3+deb13u1
+Source: lomiri-download-manager
+
+Package: liblomiri-download-manager-common0t64
+Status: install ok installed
+Architecture: amd64
+Version: 0.2.1-3+deb13u1
+Source: lomiri-download-manager
+
+Package: login.defs
+Status: install ok installed
+Architecture: all
+Version: 1:4.17.4-2
+Source: shadow
+
+Package: passwd
+Status: install ok installed
+Architecture: amd64
+Version: 1:4.17.4-2
+Source: shadow
+

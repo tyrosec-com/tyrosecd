@@ -209,6 +209,7 @@ pub fn start(webroots: impl Fn() -> Vec<String> + Send + 'static, emit: impl Fn(
                         exe: path.to_string(),
                         proc_chain: p.chain.clone(),
                         key: path.to_string(),
+                        chain: String::new(),
                     });
                 }
                 enforce

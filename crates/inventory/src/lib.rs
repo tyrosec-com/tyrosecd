@@ -17,10 +17,12 @@ pub mod containers;
 pub mod dbconf;
 pub mod fweffect;
 pub mod host;
+pub mod lz4;
 pub mod repos;
 pub mod shop;
 pub mod software;
 pub mod unpackaged;
+pub mod updates;
 
 #[derive(Serialize, Debug, Default)]
 pub struct Inventory {
@@ -33,6 +35,10 @@ pub struct Inventory {
     /// SSH server settings and "reboot required" (security score)
     pub ssh: host::Ssh,
     pub reboot: host::Reboot,
+    /// Pending package updates, read-only from the host's own package index (since 0.9.20, patch automation S0).
+    /// Missing = older agent. `status`/`reason` say why a list is not available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updates: Option<updates::Updates>,
     /// USB mass storage drivers: available/loaded/blocked (0.9.7)
     pub usb_storage: host::UsbStorage,
     /// time synchronization daemon (since 0.9.17): only for the instructions of the "clock is wrong" task
@@ -42,12 +48,18 @@ pub struct Inventory {
     /// detected shops (stage C1) and outgoing connections (stage C3)
     pub shops: Vec<shop::Shop>,
     pub egress: Vec<shop::Egress>,
+    /// 0.9.21: outgoing connections of web server processes to public addresses (numbers only, snapshot)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub egress_web: Option<shop::EgressWeb>,
     /// detected backups with the time of the most recent one (since 0.3.0)
     pub backups: Vec<backup::Backup>,
     /// Domains from the web server configuration (server_name/ServerName) – for the server's TLS and reachability checks
     pub sites: Vec<String>,
     /// Containers with their own packages (packages are in software.packages with location "container:<name>")
     pub containers: Vec<containers::Container>,
+    /// 0.9.21 RC3: `sandbox_denied` when the container roots found could not be read at all (then the empty list is not "no containers"); absent otherwise
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub containers_state: String,
     /// detected webroots (since 0.4.15) – places where the server can have decoys created; filled in by the agent
     pub webroots: Vec<String>,
     /// MySQL/MariaDB logging setting (since 0.4.16, decoys phase 2)
@@ -64,9 +76,35 @@ pub struct Inventory {
     /// `unit` (effective service limits, enabled, foreign drop-ins – see `selfguard`). Missing = older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<serde_json::Value>,
+    /// eBPF capability (since 0.9.20, stage E0): `{level A-D, reason, features, kernel, probed_at, ...}` – information
+    /// only, filled in by the agent; missing = older agent or probe not done yet
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ebpf: Option<serde_json::Value>,
+    /// TLS readability without BPF (since 0.9.20, stage T0): web servers, linkage, libssl, kTLS, UDP 443 – information only
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_probe: Option<serde_json::Value>,
+    /// State of the TLS observer (since 0.9.20, stage T1): `{mode off/shadow, running, targets, unsupported, stats, last_stop}`. Absent
+    /// while the observer was never switched on (it is off by default) – information only, never an alarm
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_state: Option<serde_json::Value>,
+    /// 0.9.21: how PHP web code runs on this server (from the running processes): `octane`, `swoole`, `roadrunner`, `frankenphp`, `php_fpm`, `other`
+    /// (a PHP application server of its own). Only roles that were found; absent = none seen / older agent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub web_worker_roles: Vec<String>,
+    /// 0.9.21: state of the attack-chain correlation: `on` (kernel sensors), `degraded` (events were lost lately: chains may have gaps),
+    /// `off` (only the minimal mode or nothing). Filled in by the agent; absent = older agent.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub chain_state: String,
+    /// 0.9.21: chain reports dropped by the sending brake since the agent started (counter, not part of the change check)
+    #[serde(skip_serializing_if = "is_zero")]
+    pub chain_dropped: u64,
     /// Part of `agent` whose change resends the inventory at once (state, not counters)
     #[serde(skip)]
     pub agent_state: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Debug, Default, Clone, PartialEq)]
@@ -76,6 +114,43 @@ pub struct WebInfo {
     pub logs: usize,
     /// logs added by hand with `tyrosecd weblog add`
     pub manual: usize,
+    /// trial patterns from open rule sets (0.9.20): only present while `web_oss = true`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oss: Option<WebOss>,
+    /// 0.9.21: per access log (path hash only): format found, lines read and understood (recent hours). Absent while nothing was read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<WebFormat>,
+}
+
+#[derive(Serialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct WebFormat {
+    /// hash of the log path (no path leaves the server)
+    pub src: String,
+    /// combined | nginx_json | caddy_json | traefik_json | mixed | unknown
+    pub fmt: String,
+    pub seen: u64,
+    pub parsed: u64,
+}
+
+/// What the trial pattern engine did since the agent started (nothing is hidden: skipped requests are counted)
+#[derive(Serialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct WebOss {
+    /// groups evaluated
+    pub groups: Vec<String>,
+    pub evaluated: u64,
+    /// not evaluated because more than 2000 requests per second arrived (every 4th is evaluated then)
+    pub sampled_rate: u64,
+    /// not evaluated because the CPU budget (3 % of a core) of that second was used up
+    pub sampled_cpu: u64,
+    /// not evaluated during a pause after sustained overload
+    pub skipped_paused: u64,
+    pub pauses: u64,
+    /// requests whose path was longer than 512 bytes (shortened for the evaluation)
+    pub clipped: u64,
+    /// memory of the result caches (KiB)
+    pub memo_kb: u64,
+    /// CPU time of the engine (ms)
+    pub busy_ms: u64,
 }
 
 #[derive(Serialize, Debug, Default, Clone, PartialEq)]
@@ -96,6 +171,21 @@ pub fn web() -> WebInfo {
         servers: s.servers.into_iter().map(|x| WebServer { name: x.name, exe: x.exe, logs: x.logs, piped: x.piped }).collect(),
         logs: s.logs,
         manual: s.manual,
+        formats: tyrosd_source_weblog::stats::formats().into_iter().map(|f| WebFormat { src: f.src, fmt: f.fmt, seen: f.seen, parsed: f.parsed }).collect(),
+        oss: {
+            let o = tyrosd_source_weblog::oss::stats();
+            o.on.then(|| WebOss {
+                groups: o.groups,
+                evaluated: o.evaluated,
+                sampled_rate: o.sampled_rate,
+                sampled_cpu: o.sampled_cpu,
+                skipped_paused: o.skipped_paused,
+                pauses: o.pauses,
+                clipped: o.clipped,
+                memo_kb: o.memo_bytes / 1024,
+                busy_ms: o.busy_ms,
+            })
+        },
     }
 }
 
@@ -151,6 +241,19 @@ pub struct Firewall {
     /// short code for `effective`: default_deny | catch_all_drop | policy_accept | docker_only | blocklist_only | empty_chains | ufw_inactive | partial | unknown
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    /// 0.9.21: packets dropped by the foreign firewall rules (policy DROP, ufw, fail2ban, Docker, …) as the agent last read them:
+    /// sums per category, no address, no port. Absent: not read (switched off, no tool, old agent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counters: Option<FwCounters>,
+}
+
+#[derive(Serialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct FwCounters {
+    /// total of all categories
+    pub policy: u64,
+    pub by_cat: std::collections::BTreeMap<String, u64>,
+    /// iptables-save | nft | iptables-save+nft
+    pub src: String,
 }
 
 impl Firewall {
@@ -307,7 +410,92 @@ pub fn firewall() -> Firewall {
     if !fw.ipv6_global.is_empty() {
         fw.v6_policy = v6_policy(&fw);
     }
+    // 0.9.21: counters of the foreign drop rules from the last reading of the metrics thread (nothing is read here)
+    if tyrosd_metrics::netcnt::enabled() {
+        fw.counters = tyrosd_metrics::netcnt::foreign_snapshot()
+            .filter(|(_, st)| st == "ok")
+            .map(|(f, _)| FwCounters { policy: f.total, by_cat: f.by_cat, src: f.src });
+    }
     fw
+}
+
+/// Roles of PHP web workers on this host (0.9.21), from `/proc/<pid>/{comm,cmdline}` of the running processes
+pub fn web_worker_roles() -> Vec<String> {
+    let mut procs: Vec<(String, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten().take(20_000) {
+            if e.file_name().to_string_lossy().parse::<u32>().is_err() {
+                continue;
+            }
+            let Ok(comm) = std::fs::read_to_string(e.path().join("comm")) else { continue };
+            let comm = comm.trim().to_string();
+            // only programs that can be a web worker: the cmdline of everything else is not read
+            if !(comm.starts_with("php") || comm == "rr" || comm.starts_with("roadrunner") || comm.starts_with("frankenphp") || comm.starts_with("swoole")) {
+                continue;
+            }
+            let cmd = std::fs::read(e.path().join("cmdline")).map(|b| String::from_utf8_lossy(&b).replace('\0', " ")).unwrap_or_default();
+            procs.push((comm, cmd.chars().take(400).collect()));
+        }
+    }
+    roles_from(&procs)
+}
+
+/// (comm, command line) of processes -> roles, sorted and without duplicates
+pub fn roles_from(procs: &[(String, String)]) -> Vec<String> {
+    let mut r = std::collections::BTreeSet::new();
+    for (comm, cmd) in procs {
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        if comm.starts_with("php-fpm") {
+            r.insert("php_fpm");
+        } else if comm == "rr" || comm.starts_with("roadrunner") {
+            r.insert("roadrunner");
+        } else if comm.starts_with("frankenphp") {
+            r.insert("frankenphp");
+        } else if comm.starts_with("swoole") {
+            r.insert("swoole");
+        } else if comm.starts_with("php") {
+            // `php artisan octane:start [--server=swoole|roadrunner|frankenphp]`, Laravel-S, Hyperf, Workerman: a PHP application server of its own
+            let argv: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            if words.iter().any(|w| w.ends_with("artisan")) && words.iter().any(|w| w.starts_with("octane:")) {
+                let srv = words.iter().find_map(|w| w.strip_prefix("--server=")).or_else(|| words.iter().find_map(|w| w.strip_prefix("octane:").filter(|s| *s != "start")));
+                r.insert(match srv {
+                    Some("swoole") | Some("openswoole") => "swoole",
+                    Some("roadrunner") => "roadrunner",
+                    Some("frankenphp") => "frankenphp",
+                    _ => "octane",
+                });
+            } else if tyrosd_core::chain::php_serves(&argv) {
+                r.insert("other");
+            }
+        }
+    }
+    r.into_iter().map(String::from).collect()
+}
+
+/// Host names of the websites per app (0.9.21): `sites` = (document root, "name, name") from the web server configuration. A site belongs
+/// to the app when its root is the app's root, a folder below it (`/var/www/shop/public` for an app in `/var/www/shop`) or the folder
+/// above it (a WordPress in `/var/www/html/blog`). At most 10 names per app, each at most 253 characters, lower case, no duplicates.
+pub fn fill_vhosts(apps: &mut [app::App], sites: &[(String, String)]) {
+    let norm = |p: &str| p.trim_end_matches('/').to_string();
+    for a in apps.iter_mut() {
+        let r = norm(&a.root);
+        if r.is_empty() {
+            continue;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for (root, doms) in sites {
+            let s = norm(root);
+            if s.is_empty() || !(s == r || s.starts_with(&format!("{r}/")) || r.starts_with(&format!("{s}/"))) {
+                continue;
+            }
+            for n in doms.split([',', ' ']).map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty() && x.len() <= 253 && x.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))) {
+                if names.len() < 10 && !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        a.vhosts = names;
+    }
 }
 
 /// Global IPv6 addresses from /proc/net/if_inet6 (scope 00 = global, without fc00::/7 and fe80::/10)
@@ -644,7 +832,9 @@ pub fn collect_in(webroots: Vec<String>) -> Inventory {
     search.dedup();
     let copy = search.clone();
     search.retain(|a| !copy.iter().any(|b| b != a && a.starts_with(&format!("{b}/"))));
-    let apps = app::detect(&search);
+    let mut apps = app::detect(&search);
+    // 0.9.21: which website (host names) each app answers for
+    fill_vhosts(&mut apps, &tyrosd_source_weblog::docroots());
     let fw = firewall();
     let owners = tyrosd_check::system::socket_owners();
     let mut seen = BTreeSet::new();
@@ -667,16 +857,20 @@ pub fn collect_in(webroots: Vec<String>) -> Inventory {
     roots.extend(apps.iter().map(|a| a.root.clone()));
     let mut software = software::collect_with(&roots);
     software.packages.extend(ct_pkgs);
+    let eg_all = shop::egress(&ports);
     Inventory {
         services: services(),
         processes: processes(),
-        egress: shop::egress(&ports),
+        egress: eg_all.clone(),
+        egress_web: shop::egress_web(&eg_all),
         listeners,
         firewall: fw,
         software,
         containers: cts,
+        containers_state: containers::state().to_string(),
         ssh: host::ssh("/"),
         reboot: host::reboot(),
+        updates: Some(updates::collect()),
         usb_storage: host::usb_storage(""),
         time_sync: host::time_sync(""),
         fail2ban: host::fail2ban("/"),
@@ -689,6 +883,12 @@ pub fn collect_in(webroots: Vec<String>) -> Inventory {
         apps,
         web: web(),
         agent: None,
+        ebpf: None,
+        chain_state: String::new(),
+        web_worker_roles: web_worker_roles(),
+        chain_dropped: 0,
+        tls_probe: None,
+        tls_state: None,
         agent_state: String::new(),
     }
 }
@@ -710,7 +910,7 @@ pub fn sites() -> Vec<String> {
 pub fn fingerprint(inv: &Inventory) -> String {
     let mut s = String::new();
     for c in &inv.containers {
-        s.push_str(&format!("ct:{}:{}:{}:{}\n", c.name, c.state, c.os, c.packages));
+        s.push_str(&format!("ct:{}:{}:{}:{}:{}\n", c.name, c.state, c.os, c.packages, c.image_ref.as_ref().map(|i| format!("{}:{}", i.name, i.tag)).unwrap_or_default()));
     }
     for d in &inv.sites {
         s.push_str(d);
@@ -747,7 +947,7 @@ pub fn fingerprint(inv: &Inventory) -> String {
     }
     for a in &inv.apps {
         s.push_str(&format!("
-app:{}:{}:{}:{}", a.kind, a.root, a.version, a.plugins.iter().map(|p| format!("{}={}", p.name, p.version)).collect::<Vec<_>>().join(",")));
+app:{}:{}:{}:{}:{}", a.kind, a.root, a.version, a.plugins.iter().map(|p| format!("{}={}", p.name, p.version)).collect::<Vec<_>>().join(","), a.vhosts.join(",")));
     }
     // web servers and whether access logs are read (a change in the number of logs alone does not resend)
     for w in &inv.web.servers {
@@ -760,12 +960,70 @@ app:{}:{}:{}:{}", a.kind, a.root, a.version, a.plugins.iter().map(|p| format!("{
     eg.dedup();
     s.push_str(&format!("\negress:{}", eg.join(",")));
     s.push_str(&format!("\nagent:{}", inv.agent_state));
+    // 0.9.21: a change of the chain state resends (the counter does not)
+    s.push_str(&format!("\nchain:{}", inv.chain_state));
+    // Pending updates (0.9.20 review N8): the set of pending packages, not the scan time or the age of the index
+    if let Some(u) = &inv.updates {
+        s.push_str("
+updates:");
+        s.push_str(&u.fingerprint());
+    }
+    // eBPF level and TLS linkage: a change resends the inventory (times and counters are not part of it)
+    if let Some(e) = &inv.ebpf {
+        // 0.9.20: whether the sensors run (and why not) is part of it, their counters are not
+        s.push_str(&format!(
+            "\nebpf:{}:{}:{}:{}",
+            e["level"].as_str().unwrap_or(""),
+            e["reason"].as_str().unwrap_or(""),
+            e["run"]["state"].as_str().unwrap_or(""),
+            e["run"]["why"].as_str().unwrap_or("").chars().take(40).collect::<String>()
+        ));
+    }
+    if let Some(t) = &inv.tls_probe {
+        s.push_str("\ntls:");
+        for w in t["webservers"].as_array().into_iter().flatten() {
+            s.push_str(&format!(
+                "{}:{}:{}:{}:{};",
+                w["kind"].as_str().unwrap_or(""),
+                w["binary_linkage"].as_str().unwrap_or(""),
+                w["libssl"]["soname"].as_str().unwrap_or(""),
+                w["http3_udp443"].as_bool().unwrap_or(false),
+                w["version"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    // TLS observer: switch and running state (counters are not part of it)
+    if let Some(t) = &inv.tls_state {
+        s.push_str(&format!("\ntlsobs:{}:{}:{}", t["mode"].as_str().unwrap_or(""), t["running"].as_bool().unwrap_or(false), t["blocked"].as_str().unwrap_or("")));
+    }
     s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.9.20: eBPF level and TLS linkage are part of the fingerprint (a change resends), times/counters are not
+    #[test]
+    fn ebpf_and_tls_probe_in_fingerprint_and_json() {
+        let mut inv = Inventory::default();
+        let base = fingerprint(&inv);
+        let js = serde_json::to_value(&inv).unwrap();
+        assert!(js.get("ebpf").is_none() && js.get("tls_probe").is_none(), "older shape stays unchanged without the probe");
+        inv.ebpf = Some(serde_json::json!({"level": "A", "reason": "ok", "probed_at": 1}));
+        let a = fingerprint(&inv);
+        assert_ne!(base, a);
+        inv.ebpf = Some(serde_json::json!({"level": "A", "reason": "ok", "probed_at": 999}));
+        assert_eq!(a, fingerprint(&inv), "the time of the probe does not resend");
+        inv.ebpf = Some(serde_json::json!({"level": "D", "reason": "eperm"}));
+        assert_ne!(a, fingerprint(&inv));
+        inv.tls_probe = Some(serde_json::json!({"webservers": [{"kind": "nginx", "binary_linkage": "dynamic", "libssl": {"soname": "libssl.so.3"}, "http3_udp443": false}]}));
+        let t1 = fingerprint(&inv);
+        inv.tls_probe = Some(serde_json::json!({"webservers": [{"kind": "nginx", "binary_linkage": "static", "libssl": null, "http3_udp443": false}]}));
+        assert_ne!(t1, fingerprint(&inv));
+        let js = serde_json::to_value(&inv).unwrap();
+        assert_eq!(js["ebpf"]["level"], "D");
+    }
 
     #[test]
     fn port_parsing() {
@@ -790,7 +1048,7 @@ mod tests {
     fn web_field_and_fingerprint() {
         let mut inv = Inventory::default();
         let fp0 = fingerprint(&inv);
-        inv.web = WebInfo { servers: vec![WebServer { name: "apache".into(), exe: "/opt/apache/bin/httpd".into(), logs: 0, piped: false }], logs: 0, manual: 0 };
+        inv.web = WebInfo { servers: vec![WebServer { name: "apache".into(), exe: "/opt/apache/bin/httpd".into(), logs: 0, piped: false }], logs: 0, manual: 0, oss: None, formats: Vec::new() };
         let fp1 = fingerprint(&inv);
         assert_ne!(fp0, fp1);
         let js = serde_json::to_value(&inv).unwrap();
@@ -882,5 +1140,107 @@ mod ipv6_tests {
         assert_eq!(listener_firewall("local", "::1", 8090, &fw("accept", true)), "-");
         // old agent / unknown v6: unchanged behaviour
         assert_eq!(listener_firewall("public", "::", 8090, &fw("", true)), "blocked");
+    }
+}
+
+#[cfg(test)]
+mod tls_state_tests {
+    use super::*;
+
+    /// 0.9.20 (T1): the TLS observer state is part of the fingerprint by mode/running/blocked only, never by counters
+    #[test]
+    fn tls_state_fingerprint_ignores_counters() {
+        let mut inv = Inventory::default();
+        let base = fingerprint(&inv);
+        assert!(serde_json::to_value(&inv).unwrap().get("tls_state").is_none(), "older shape stays unchanged while it was never switched on");
+        inv.tls_state = Some(serde_json::json!({"mode": "shadow", "running": true, "stats": {"judged": 5}}));
+        let a = fingerprint(&inv);
+        assert_ne!(base, a);
+        inv.tls_state = Some(serde_json::json!({"mode": "shadow", "running": true, "stats": {"judged": 5000}}));
+        assert_eq!(a, fingerprint(&inv));
+        inv.tls_state = Some(serde_json::json!({"mode": "shadow", "running": false, "blocked": "pause"}));
+        assert_ne!(a, fingerprint(&inv));
+    }
+}
+
+#[cfg(test)]
+mod updates_fingerprint_tests {
+    use super::*;
+    use crate::updates::{Pending, Updates};
+
+    fn pend(n: &str, c: &str) -> Pending {
+        Pending { name: n.into(), installed: "1".into(), candidate: c.into(), ..Default::default() }
+    }
+
+    /// 0.9.20 review N8: a new pending update resends the inventory; scan time, bytes read and the age of the index do not
+    #[test]
+    fn pending_updates_are_part_of_the_fingerprint_but_not_the_scan_cost() {
+        let mut inv = Inventory::default();
+        let none = fingerprint(&inv);
+        inv.updates = Some(Updates { manager: "apt".into(), status: "ok".into(), total: 2, pending: vec![pend("a", "2"), pend("b", "3")], ..Default::default() });
+        let a = fingerprint(&inv);
+        assert_ne!(none, a);
+        let u = inv.updates.as_mut().unwrap();
+        u.scan_ms = 900;
+        u.read_bytes = 1 << 20;
+        u.index_age_s = Some(77);
+        u.pending.reverse();
+        assert_eq!(a, fingerprint(&inv), "cost figures and the order of the list change nothing");
+        let u = inv.updates.as_mut().unwrap();
+        u.total = 3;
+        u.pending.push(pend("c", "9"));
+        assert_ne!(a, fingerprint(&inv));
+    }
+}
+
+#[cfg(test)]
+mod vhost_tests {
+    use super::*;
+
+    #[test]
+    fn apps_get_the_hosts_of_their_websites() {
+        let mk = |root: &str| app::App { kind: "Laravel".into(), root: root.into(), ..Default::default() };
+        let mut apps = vec![mk("/var/www/shop"), mk("/var/www/html/blog"), mk("/srv/none")];
+        let sites = vec![
+            ("/var/www/shop/public".to_string(), "Shop.Example.com, www.shop.example.com".to_string()),
+            ("/var/www/html".to_string(), "main.example.org".to_string()),
+            ("/var/www/shop2".to_string(), "other.example".to_string()),
+        ];
+        fill_vhosts(&mut apps, &sites);
+        assert_eq!(apps[0].vhosts, vec!["shop.example.com", "www.shop.example.com"]);
+        assert_eq!(apps[1].vhosts, vec!["main.example.org"], "an app below the document root answers for its site");
+        assert!(apps[2].vhosts.is_empty());
+        // limit
+        let many = vec![("/x".to_string(), (0..30).map(|i| format!("h{i}.example")).collect::<Vec<_>>().join(", "))];
+        let mut a = vec![mk("/x")];
+        fill_vhosts(&mut a, &many);
+        assert_eq!(a[0].vhosts.len(), 10);
+        // not serialized when empty
+        assert!(!serde_json::to_string(&apps[2]).unwrap().contains("vhosts"));
+    }
+}
+
+#[cfg(test)]
+mod worker_role_tests {
+    use super::*;
+
+    fn p(c: &str, a: &str) -> (String, String) {
+        (c.to_string(), a.to_string())
+    }
+
+    #[test]
+    fn roles_of_php_web_workers() {
+        let v = vec![
+            p("php-fpm8.3", "php-fpm: pool www"),
+            p("php", "php artisan octane:start --server=swoole --port=8000"),
+            p("php", "php artisan octane:roadrunner"),
+            p("rr", "rr serve"),
+            p("frankenphp", "frankenphp run"),
+            p("php", "php bin/hyperf.php start"),
+            p("php", "php artisan schedule:run"),
+            p("php", "php artisan octane:start"),
+        ];
+        assert_eq!(roles_from(&v), vec!["frankenphp", "octane", "other", "php_fpm", "roadrunner", "swoole"]);
+        assert!(roles_from(&[p("php", "php job.php"), p("bash", "bash")]).is_empty());
     }
 }

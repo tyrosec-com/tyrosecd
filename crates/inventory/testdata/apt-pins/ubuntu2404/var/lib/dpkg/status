@@ -1,0 +1,171 @@
+Package: adduser
+Status: install ok installed
+Architecture: all
+Version: 3.137ubuntu1
+
+Package: adwaita-icon-theme
+Status: install ok installed
+Architecture: all
+Version: 46.0-1
+
+Package: apt
+Status: install ok installed
+Architecture: amd64
+Version: 2.8.4ubuntu0.1
+
+Package: at-spi2-common
+Status: install ok installed
+Architecture: all
+Version: 2.52.0-1build1
+Source: at-spi2-core
+
+Package: base-files
+Status: install ok installed
+Architecture: amd64
+Version: 13ubuntu10.5
+
+Package: base-passwd
+Status: install ok installed
+Architecture: amd64
+Version: 3.6.3build1
+
+Package: bash
+Status: install ok installed
+Architecture: amd64
+Version: 5.2.21-2ubuntu4
+
+Package: bsdutils
+Status: install ok installed
+Architecture: amd64
+Version: 1:2.39.3-9ubuntu6.7
+Source: util-linux (2.39.3-9ubuntu6.7)
+
+Package: coreutils
+Status: install ok installed
+Architecture: amd64
+Version: 9.4-3ubuntu6.3
+
+Package: dash
+Status: install ok installed
+Architecture: amd64
+Version: 0.5.12-6ubuntu5
+
+Package: dbus
+Status: install ok installed
+Architecture: amd64
+Version: 1.14.10-4ubuntu4.2
+
+Package: dbus-bin
+Status: install ok installed
+Architecture: amd64
+Version: 1.14.10-4ubuntu4.2
+Source: dbus
+
+Package: dbus-daemon
+Status: install ok installed
+Architecture: amd64
+Version: 1.14.10-4ubuntu4.2
+Source: dbus
+
+Package: dbus-session-bus-common
+Status: install ok installed
+Architecture: all
+Version: 1.14.10-4ubuntu4.2
+Source: dbus
+
+Package: dbus-system-bus-common
+Status: install ok installed
+Architecture: all
+Version: 1.14.10-4ubuntu4.2
+Source: dbus
+
+Package: dbus-user-session
+Status: install ok installed
+Architecture: amd64
+Version: 1.14.10-4ubuntu4.2
+Source: dbus
+
+Package: dconf-gsettings-backend
+Status: install ok installed
+Architecture: amd64
+Version: 0.40.0-4ubuntu0.1
+Source: dconf
+
+Package: debconf
+Status: install ok installed
+Architecture: all
+Version: 1.5.86ubuntu1
+
+Package: debianutils
+Status: install ok installed
+Architecture: amd64
+Version: 5.17build1
+
+Package: dpkg
+Status: install ok installed
+Architecture: amd64
+Version: 1.22.6ubuntu6.6
+
+Package: findutils
+Status: install ok installed
+Architecture: amd64
+Version: 4.9.0-5build1
+
+Package: fontconfig
+Status: install ok installed
+Architecture: amd64
+Version: 2.15.0-1.1ubuntu2
+
+Package: gcc-14-base
+Status: install ok installed
+Architecture: amd64
+Version: 14.2.0-4ubuntu2~24.04.1
+Source: gcc-14
+
+Package: libgcc-s1
+Status: install ok installed
+Architecture: amd64
+Version: 14.2.0-4ubuntu2~24.04.1
+Source: gcc-14
+
+Package: libssl3t64
+Status: install ok installed
+Architecture: amd64
+Version: 3.0.13-0ubuntu3.16
+Source: openssl
+
+Package: libstdc++6
+Status: install ok installed
+Architecture: amd64
+Version: 14.2.0-4ubuntu2~24.04.1
+Source: gcc-14
+
+Package: libzstd1
+Status: install ok installed
+Architecture: amd64
+Version: 1.5.5+dfsg2-2build1.1
+Source: libzstd
+
+Package: login
+Status: install ok installed
+Architecture: amd64
+Version: 1:4.13+dfsg1-4ubuntu3.2
+Source: shadow
+
+Package: passwd
+Status: install ok installed
+Architecture: amd64
+Version: 1:4.13+dfsg1-4ubuntu3.2
+Source: shadow
+
+Package: perl-base
+Status: install ok installed
+Architecture: amd64
+Version: 5.38.2-3.2ubuntu0.7
+Source: perl
+
+Package: tar
+Status: install ok installed
+Architecture: amd64
+Version: 1.35+dfsg-3ubuntu0.4
+

@@ -1,0 +1,282 @@
+Package: adduser
+Version: 3.134
+Architecture: all
+
+Package: adwaita-icon-theme
+Version: 43-1
+Architecture: all
+
+Package: at-spi2-common
+Source: at-spi2-core
+Version: 2.46.0-5
+Architecture: all
+
+Package: libatk-bridge2.0-0
+Source: at-spi2-core
+Version: 2.46.0-5
+Architecture: amd64
+
+Package: libatk1.0-0
+Source: at-spi2-core
+Version: 2.46.0-5
+Architecture: amd64
+
+Package: libatspi2.0-0
+Source: at-spi2-core
+Version: 2.46.0-5
+Architecture: amd64
+
+Package: base-files
+Version: 12.4+deb12u15
+Architecture: amd64
+
+Package: base-passwd
+Version: 3.6.1
+Architecture: amd64
+
+Package: bash
+Source: bash (5.2.15-2)
+Version: 5.2.15-2+b13
+Architecture: amd64
+
+Package: coreutils
+Version: 9.1-1
+Architecture: amd64
+
+Package: dash
+Version: 0.5.12-2
+Architecture: amd64
+
+Package: dconf-gsettings-backend
+Source: dconf
+Version: 0.40.0-4
+Architecture: amd64
+
+Package: dconf-service
+Source: dconf
+Version: 0.40.0-4
+Architecture: amd64
+
+Package: debconf
+Version: 1.5.82
+Architecture: all
+
+Package: e2fsprogs
+Source: e2fsprogs (1.47.0-2)
+Version: 1.47.0-2+b2
+Architecture: amd64
+
+Package: libcom-err2
+Source: e2fsprogs (1.47.0-2)
+Version: 1.47.0-2+b2
+Architecture: amd64
+
+Package: libext2fs2
+Source: e2fsprogs (1.47.0-2)
+Version: 1.47.0-2+b2
+Architecture: amd64
+
+Package: libss2
+Source: e2fsprogs (1.47.0-2)
+Version: 1.47.0-2+b2
+Architecture: amd64
+
+Package: logsave
+Source: e2fsprogs (1.47.0-2)
+Version: 1.47.0-2+b2
+Architecture: amd64
+
+Package: libwebp7
+Source: libwebp
+Version: 1.2.4-0.2+deb12u1
+Architecture: amd64
+
+Package: libzstd1
+Source: libzstd
+Version: 1.5.4+dfsg2-5
+Architecture: amd64
+
+Package: linux-libc-dev
+Source: linux
+Version: 6.1.176-1
+Architecture: amd64
+
+Package: openssh-client
+Source: openssh
+Version: 1:9.2p1-2+deb12u10
+Architecture: amd64
+
+Package: openssh-server
+Source: openssh
+Version: 1:9.2p1-2+deb12u10
+Architecture: amd64
+
+Package: openssh-sftp-server
+Source: openssh
+Version: 1:9.2p1-2+deb12u10
+Architecture: amd64
+
+Package: libpam-modules
+Source: pam
+Version: 1.5.2-6+deb12u2
+Architecture: amd64
+
+Package: libpam-modules-bin
+Source: pam
+Version: 1.5.2-6+deb12u2
+Architecture: amd64
+
+Package: libpam-runtime
+Source: pam
+Version: 1.5.2-6+deb12u2
+Architecture: all
+
+Package: libpam0g
+Source: pam
+Version: 1.5.2-6+deb12u2
+Architecture: amd64
+
+Package: libldb-dev
+Source: samba (2:4.17.12+dfsg-0+deb12u4)
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: libldb2
+Source: samba (2:4.17.12+dfsg-0+deb12u4)
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: libsmbclient
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: libwbclient-dev
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: libwbclient0
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: python3-ldb
+Source: samba (2:4.17.12+dfsg-0+deb12u4)
+Version: 2:2.6.2+samba4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: python3-samba
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: samba-ad-dc
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: all
+
+Package: samba-common
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: all
+
+Package: samba-common-bin
+Source: samba
+Version: 2:4.17.12+dfsg-0+deb12u4
+Architecture: amd64
+
+Package: login
+Source: shadow
+Version: 1:4.13+dfsg1-1+deb12u2
+Architecture: amd64
+
+Package: passwd
+Source: shadow
+Version: 1:4.13+dfsg1-1+deb12u2
+Architecture: amd64
+
+Package: libpam-systemd
+Source: systemd
+Version: 252.39-1~deb12u2
+Architecture: amd64
+
+Package: libsystemd-shared
+Source: systemd
+Version: 252.39-1~deb12u2
+Architecture: amd64
+
+Package: libsystemd0
+Source: systemd
+Version: 252.39-1~deb12u2
+Architecture: amd64
+
+Package: libudev1
+Source: systemd
+Version: 252.39-1~deb12u2
+Architecture: amd64
+
+Package: libtalloc-dev
+Source: talloc
+Version: 2.4.0-f2
+Architecture: amd64
+
+Package: libtalloc2
+Source: talloc
+Version: 2.4.0-f2
+Architecture: amd64
+
+Package: python3-talloc
+Source: talloc
+Version: 2.4.0-f2
+Architecture: amd64
+
+Package: libtdb-dev
+Source: tdb
+Version: 1.4.8-2
+Architecture: amd64
+
+Package: libtdb1
+Source: tdb
+Version: 1.4.8-2
+Architecture: amd64
+
+Package: python3-tdb
+Source: tdb
+Version: 1.4.8-2
+Architecture: amd64
+
+Package: libtevent-dev
+Source: tevent
+Version: 0.14.1-1
+Architecture: amd64
+
+Package: libtevent0
+Source: tevent
+Version: 0.14.1-1
+Architecture: amd64
+
+Package: libwayland-client0
+Source: wayland
+Version: 1.21.0-1
+Architecture: amd64
+
+Package: libwayland-cursor0
+Source: wayland
+Version: 1.21.0-1
+Architecture: amd64
+
+Package: libwayland-egl1
+Source: wayland
+Version: 1.21.0-1
+Architecture: amd64
+
+Package: zlib1g
+Source: zlib
+Version: 1:1.2.13.dfsg-1
+Architecture: amd64
+

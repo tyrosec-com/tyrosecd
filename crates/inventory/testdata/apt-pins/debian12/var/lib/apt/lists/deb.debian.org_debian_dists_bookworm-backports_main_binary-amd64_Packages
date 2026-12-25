@@ -1,0 +1,198 @@
+Package: at-spi2-common
+Source: at-spi2-core
+Version: 2.56.2-1+deb13u1~bpo12+1
+Architecture: all
+
+Package: libatk-bridge2.0-0
+Source: at-spi2-core
+Version: 2.56.2-1+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libatk1.0-0
+Source: at-spi2-core
+Version: 2.56.2-1+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libatspi2.0-0
+Source: at-spi2-core
+Version: 2.56.2-1+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: e2fsprogs
+Version: 1.47.2-3~bpo12+1
+Architecture: amd64
+
+Package: libcom-err2
+Source: e2fsprogs
+Version: 1.47.2-3~bpo12+1
+Architecture: amd64
+
+Package: libext2fs2
+Source: e2fsprogs
+Version: 1.47.2-3~bpo12+1
+Architecture: amd64
+
+Package: libss2
+Source: e2fsprogs
+Version: 1.47.2-3~bpo12+1
+Architecture: amd64
+
+Package: logsave
+Source: e2fsprogs
+Version: 1.47.2-3~bpo12+1
+Architecture: amd64
+
+Package: libwebp7
+Source: libwebp
+Version: 1.5.0-0.1~bpo12+1
+Architecture: amd64
+
+Package: linux-libc-dev
+Source: linux
+Version: 6.12.95-1~bpo12+1
+Architecture: all
+
+Package: openssh-client
+Source: openssh
+Version: 1:10.0p1-7~bpo12+1
+Architecture: amd64
+
+Package: openssh-server
+Source: openssh
+Version: 1:10.0p1-7~bpo12+1
+Architecture: amd64
+
+Package: openssh-sftp-server
+Source: openssh
+Version: 1:10.0p1-7~bpo12+1
+Architecture: amd64
+
+Package: libldb-dev
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:2.11.0+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libldb2
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:2.11.0+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libsmbclient
+Source: samba
+Version: 2:4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libtalloc-dev
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:2.4.3+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libtalloc2
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:2.4.3+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libtdb-dev
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:1.4.13+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libtdb1
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:1.4.13+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libtevent-dev
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:0.16.2+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libtevent0
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:0.16.2+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libwbclient-dev
+Source: samba
+Version: 2:4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libwbclient0
+Source: samba
+Version: 2:4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: python3-ldb
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:2.11.0+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: python3-samba
+Source: samba
+Version: 2:4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: python3-talloc
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:2.4.3+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: python3-tdb
+Source: samba (2:4.22.6+dfsg-0+deb13u1~bpo12+1)
+Version: 2:1.4.13+samba4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: samba
+Version: 2:4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: samba-ad-dc
+Source: samba
+Version: 2:4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: samba-common
+Source: samba
+Version: 2:4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: all
+
+Package: samba-common-bin
+Source: samba
+Version: 2:4.22.6+dfsg-0+deb13u1~bpo12+1
+Architecture: amd64
+
+Package: libpam-systemd
+Source: systemd
+Version: 254.26-1~bpo12+1
+Architecture: amd64
+
+Package: libsystemd-shared
+Source: systemd
+Version: 254.26-1~bpo12+1
+Architecture: amd64
+
+Package: libsystemd0
+Source: systemd
+Version: 254.26-1~bpo12+1
+Architecture: amd64
+
+Package: libudev1
+Source: systemd
+Version: 254.26-1~bpo12+1
+Architecture: amd64
+
+Package: libwayland-client0
+Source: wayland
+Version: 1.23.0-1~bpo12+1
+Architecture: amd64
+
+Package: libwayland-cursor0
+Source: wayland
+Version: 1.23.0-1~bpo12+1
+Architecture: amd64
+
+Package: libwayland-egl1
+Source: wayland
+Version: 1.23.0-1~bpo12+1
+Architecture: amd64
+

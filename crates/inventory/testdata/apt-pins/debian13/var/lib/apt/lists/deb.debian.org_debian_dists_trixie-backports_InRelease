@@ -1,0 +1,7 @@
+Origin: Debian Backports
+Label: Debian Backports
+Suite: stable-backports
+Codename: trixie-backports
+NotAutomatic: yes
+ButAutomaticUpgrades: yes
+No-Support-for-Architecture-all: Packages

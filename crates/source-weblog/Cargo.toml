@@ -8,7 +8,10 @@ publish.workspace = true
 [dependencies]
 libc.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
+aho-corasick.workspace = true
 serde_json.workspace = true
+prost.workspace = true
 tyrosd-proto.workspace = true
 tyrosd-source-auth.workspace = true
 tyrosd-core.workspace = true

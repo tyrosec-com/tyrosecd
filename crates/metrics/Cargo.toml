@@ -9,3 +9,4 @@ publish.workspace = true
 tyrosd-core.workspace = true
 libc.workspace = true
 tyrosd-proto.workspace = true
+serde_json.workspace = true

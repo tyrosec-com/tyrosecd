@@ -1,0 +1,30 @@
+[package]
+name = "tyrosd-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "TLS plaintext observer (stages T1-T3): uprobe events, strict HTTP/1.1 and HTTP/2 parsing, redaction, shadow-mode rule hand-over"
+
+[features]
+# the kernel side (aya loader + compiled BPF object); off by default so that the workspace builds and tests without clang
+bpf = ["dep:aya"]
+# lab and test switches through the environment (TYROSD_TLS_RATE, _CONN_OFF, _FORCE_SYSCALL, _POLL_SECS); never in a release
+lab = []
+
+[dependencies]
+tyrosd-ebpf.workspace = true
+tyrosd-source-weblog.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+sha2.workspace = true
+regex.workspace = true
+aya = { version = "=0.16.0", default-features = false, optional = true }
+
+[build-dependencies]
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tyrosd-ebpf = { workspace = true, features = ["testelf"] }

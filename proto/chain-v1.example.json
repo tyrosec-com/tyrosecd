@@ -1,0 +1,34 @@
+{
+  "schema": "tyrosec.chain/1",
+  "id": "5001-1766138401600",
+  "t0": 1766138401000,
+  "sensor": "on",
+  "conf": 1.0,
+  "score": 14,
+  "lost": 0,
+  "truncated": 0,
+  "nodes": [
+    {"id": "n1", "kind": "request", "t": 0, "t_prec": "log", "source": "weblog", "conf": 1.0, "phase": "TA0001", "mitre": "T1190",
+     "props": {"method": "POST", "path": "/wp-content/uploads/x.php", "status": 200, "size": 123, "ip": "203.0.113.9"}, "outcome": "succeeded", "outcome_by": "http_status"},
+    {"id": "n2", "kind": "process", "t": 600, "t_prec": "inferred", "source": "ebpf_exec_parent", "conf": 0.9, "phase": "TA0002",
+     "props": {"pid": 4400, "comm": "php-fpm", "role": "web_worker", "partial": true}, "outcome": "unknown"},
+    {"id": "n3", "kind": "process", "t": 600, "t_prec": "exact", "source": "ebpf_exec", "conf": 0.98, "phase": "TA0002", "mitre": "T1059.004",
+     "props": {"pid": 5001, "ppid": 4400, "uid": 33, "comm": "sh", "exe": "/bin/sh", "argv": "-c id", "container": "0123456789ab"}, "outcome": "succeeded", "outcome_by": "kernel_exec"},
+    {"id": "n4", "kind": "connection", "t": 2100, "t_prec": "exact", "source": "ebpf_connect", "conf": 0.98, "phase": "TA0011", "mitre": "T1071",
+     "props": {"pid": 5001, "comm": "curl", "ip": "198.51.100.7", "port": 443, "proto": "tcp"}, "outcome": "unknown"},
+    {"id": "n5", "kind": "file", "t": 3000, "t_prec": "exact", "source": "fim", "conf": 1.0, "phase": "TA0003", "mitre": "T1505.003",
+     "props": {"path": "/var/www/html/a.php", "op": "create", "pid": 4400, "exe": "/usr/sbin/php-fpm8.2"}, "outcome": "succeeded", "outcome_by": "fim_create"},
+    {"id": "n6", "kind": "action", "t": 5400, "t_prec": "exact", "source": "action_result", "conf": 1.0, "phase": "TA0001",
+     "props": {"action": "block_ip", "target": "203.0.113.9", "result": "ok", "affects": "both"}, "outcome": "succeeded", "outcome_by": "action_result"}
+  ],
+  "edges": [
+    {"from": "n1", "to": "n2", "type": "triggers", "conf": 0.9, "source": "timing"},
+    {"from": "n2", "to": "n3", "type": "spawns", "conf": 0.98, "source": "ebpf_exec"},
+    {"from": "n3", "to": "n4", "type": "connects", "conf": 0.98, "source": "ebpf_connect"},
+    {"from": "n2", "to": "n5", "type": "writes", "conf": 0.95, "source": "fanotify_pid"},
+    {"from": "n6", "to": "n1", "type": "blocks", "conf": 0.9, "source": "action_result"}
+  ],
+  "gaps": [
+    {"between": ["n4", "n5"], "reason": "sensor_lost"}
+  ]
+}

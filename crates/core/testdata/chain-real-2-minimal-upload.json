@@ -1,0 +1,169 @@
+{
+ "conf": 0.6,
+ "edges": [
+  {
+   "conf": 0.8,
+   "from": "n1",
+   "source": "fanotify_pid",
+   "to": "n2",
+   "type": "writes"
+  },
+  {
+   "conf": 0.85,
+   "from": "n3",
+   "source": "path_match",
+   "to": "n2",
+   "type": "requests"
+  },
+  {
+   "conf": 0.85,
+   "from": "n4",
+   "source": "path_match",
+   "to": "n2",
+   "type": "requests"
+  },
+  {
+   "conf": 0.85,
+   "from": "n5",
+   "source": "path_match",
+   "to": "n2",
+   "type": "requests"
+  },
+  {
+   "conf": 0.9,
+   "from": "n6",
+   "source": "action_result",
+   "to": "n1",
+   "type": "blocks"
+  }
+ ],
+ "gaps": [
+  {
+   "between": [
+    "n1",
+    "n2"
+   ],
+   "reason": "no_sensor"
+  }
+ ],
+ "id": "fc72a82ff-1797644963019",
+ "lost": 0,
+ "nodes": [
+  {
+   "conf": 1,
+   "id": "n2",
+   "kind": "file",
+   "mitre": "T1505.003",
+   "outcome": "succeeded",
+   "outcome_by": "fim_create",
+   "phase": "TA0003",
+   "props": {
+    "exe": "/usr/sbin/php-fpm8.3",
+    "op": "create",
+    "path": "/var/www/html/uploads/shell.php",
+    "pid": 1910022
+   },
+   "source": "fim",
+   "t": 0,
+   "t_prec": "exact"
+  },
+  {
+   "conf": 1,
+   "id": "n1",
+   "kind": "request",
+   "mitre": "T1190",
+   "outcome": "succeeded",
+   "outcome_by": "http_status",
+   "phase": "TA0001",
+   "props": {
+    "ip": "203.0.113.9",
+    "method": "POST",
+    "path": "/upload.php",
+    "size": 36,
+    "status": 200
+   },
+   "source": "weblog",
+   "t": 449,
+   "t_prec": "log"
+  },
+  {
+   "conf": 1,
+   "id": "n3",
+   "kind": "request",
+   "mitre": "T1190",
+   "outcome": "succeeded",
+   "outcome_by": "http_status",
+   "phase": "TA0001",
+   "props": {
+    "ip": "203.0.113.9",
+    "method": "POST",
+    "path": "/uploads/shell.php",
+    "size": 65,
+    "status": 200
+   },
+   "source": "weblog",
+   "t": 4450,
+   "t_prec": "log"
+  },
+  {
+   "conf": 1,
+   "id": "n4",
+   "kind": "request",
+   "mitre": "T1190",
+   "outcome": "succeeded",
+   "outcome_by": "http_status",
+   "phase": "TA0001",
+   "props": {
+    "ip": "203.0.113.9",
+    "method": "POST",
+    "path": "/uploads/shell.php",
+    "size": 5,
+    "status": 200
+   },
+   "source": "weblog",
+   "t": 9452,
+   "t_prec": "log"
+  },
+  {
+   "conf": 1,
+   "id": "n5",
+   "kind": "request",
+   "mitre": "T1190",
+   "outcome": "succeeded",
+   "outcome_by": "http_status",
+   "phase": "TA0001",
+   "props": {
+    "ip": "203.0.113.9",
+    "method": "POST",
+    "path": "/uploads/shell.php",
+    "size": 5,
+    "status": 200
+   },
+   "source": "weblog",
+   "t": 13454,
+   "t_prec": "log"
+  },
+  {
+   "conf": 1,
+   "id": "n6",
+   "kind": "action",
+   "outcome": "succeeded",
+   "outcome_by": "action_result",
+   "phase": "TA0001",
+   "props": {
+    "action": "block_ip",
+    "affects": "both",
+    "result": "ok",
+    "target": "203.0.113.9"
+   },
+   "source": "action_result",
+   "t": 24087,
+   "t_prec": "exact"
+  }
+ ],
+ "schema": "tyrosec.chain/1",
+ "score": 11,
+ "sensor": "off",
+ "t0": 1797644963019,
+ "truncated": 0
+}

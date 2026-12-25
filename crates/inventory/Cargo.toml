@@ -7,12 +7,15 @@ publish.workspace = true
 
 [dependencies]
 tyrosd-core.workspace = true
+tyrosd-metrics.workspace = true
 tyrosd-source-weblog.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tyrosd-check.workspace = true
 walkdir.workspace = true
+flate2 = "1"
 tyrosd-detect.workspace = true
+tyrosd-source-auth.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

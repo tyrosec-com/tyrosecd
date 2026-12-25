@@ -1,0 +1,6 @@
+Origin: Debian
+Label: Debian
+Suite: oldstable-updates
+Version: 12-updates
+Codename: bookworm-updates
+No-Support-for-Architecture-all: Packages

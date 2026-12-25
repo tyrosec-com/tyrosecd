@@ -1,0 +1,10 @@
+# RHEL family httpd (Alma/Rocky 9): comm is "httpd", libssl comes from mod_ssl.so (NEEDED libssl.so.3)
+ARG BASE=almalinux:9
+FROM ${BASE}
+ARG MPM=event
+RUN dnf -y -q install httpd mod_ssl mod_http2 openssl >/dev/null 2>&1 && dnf clean all >/dev/null
+RUN openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj /CN=spike.test -keyout /etc/pki/tls/private/localhost.key -out /etc/pki/tls/certs/localhost.crt 2>/dev/null; \
+    sed -i "s/^LoadModule mpm_.*/#&/; s/^#\(LoadModule mpm_${MPM}_module\)/\1/" /etc/httpd/conf.modules.d/00-mpm.conf; \
+    printf 'Protocols h2 http/1.1\nStartServers 2\n' > /etc/httpd/conf.d/zz-h2.conf; \
+    echo ok > /var/www/html/index.html; echo ok > /var/www/html/post
+CMD ["sh","-c","exec /usr/sbin/httpd -D FOREGROUND"]

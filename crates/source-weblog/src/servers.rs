@@ -48,6 +48,9 @@ pub struct Server {
 pub struct Found {
     pub servers: Vec<Server>,
     pub sites: Vec<(String, String)>,
+    /// 0.9.21: access log file (as written in the configuration) → the one website (first `server_name`/`ServerName`) whose
+    /// `server { access_log … }` / `<VirtualHost> CustomLog …` names it. A log shared by several websites is not listed.
+    pub log_vhosts: HashMap<String, String>,
 }
 
 /// Kind of web server for a process or program name
@@ -381,6 +384,182 @@ pub fn read_conf(kind: &str, conf: &str, root: &str) -> ConfInfo {
     info
 }
 
+/// 0.9.21 RC3: nginx text with one statement per line: comments cut, every `{`, `}` and `;` ends a line (a one-line block
+/// `server { listen 80; server_name a.lab; root /x; }` reads like the multi-line form). Used by the parsers that work line by line.
+pub(crate) fn statements(conf: &str) -> String {
+    let mut norm = String::with_capacity(conf.len() + 64);
+    // open quote (`'` or `"`) carries over lines (multi-line log_format); an escaped character is copied as is
+    let mut quote: Option<char> = None;
+    for raw in conf.lines() {
+        let line = match raw.find('#') {
+            Some(i) if quote.is_none() && (i == 0 || raw[..i].ends_with(char::is_whitespace)) => &raw[..i],
+            _ => raw,
+        };
+        let cs: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < cs.len() {
+            let ch = cs[i];
+            if let Some(q) = quote {
+                norm.push(ch);
+                if ch == '\\' && i + 1 < cs.len() {
+                    i += 1;
+                    norm.push(cs[i]);
+                } else if ch == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match ch {
+                // a quote opens only at the start of a token (not an apostrophe inside a word)
+                '\'' | '"' if i == 0 || cs[i - 1].is_whitespace() => {
+                    quote = Some(ch);
+                    norm.push(ch);
+                }
+                // `${var}` and a regex quantifier `{4}` / `{2,5}` are no blocks
+                '{' if i > 0 && cs[i - 1] == '$' => {
+                    while i < cs.len() {
+                        norm.push(cs[i]);
+                        if cs[i] == '}' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                '{' if quantifier_len(&cs[i..]).is_some() => {
+                    let n = quantifier_len(&cs[i..]).unwrap_or(1);
+                    norm.extend(&cs[i..i + n]);
+                    i += n - 1;
+                }
+                '{' => {
+                    while norm.ends_with(' ') {
+                        norm.pop();
+                    }
+                    norm.push_str(" {\n");
+                }
+                '}' => norm.push_str("\n}\n"),
+                ';' => norm.push_str(";\n"),
+                c => norm.push(c),
+            }
+            i += 1;
+        }
+        norm.push('\n');
+    }
+    norm
+}
+
+/// `{4}`, `{2,}`, `{2,5}` at the start of `cs`: length including the closing brace
+fn quantifier_len(cs: &[char]) -> Option<usize> {
+    let mut i = 1;
+    let digits = |i: &mut usize| {
+        let st = *i;
+        while *i < cs.len() && cs[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i > st
+    };
+    if !digits(&mut i) {
+        return None;
+    }
+    if cs.get(i) == Some(&',') {
+        i += 1;
+        digits(&mut i);
+    }
+    (cs.get(i) == Some(&'}')).then_some(i + 1)
+}
+
+/// 0.9.21: access logs of single websites in one configuration file: `(log path, website)`. nginx: `access_log` inside a `server { … }`
+/// block (brace depth counted), Apache: `CustomLog`/`TransferLog` inside `<VirtualHost> … </VirtualHost>`. The website is the first usable
+/// `server_name` / `ServerName` (a name with a dot, no wildcard, no variable, no placeholder). Logs with a variable (`$host`), piped or
+/// `off` logs are skipped. Only an indication for the statistics: a line that names its host (vhost_combined, JSON) wins.
+pub fn parse_log_vhosts(kind: &str, conf: &str, root: &str) -> Vec<(String, String)> {
+    let usable = |n: &str| {
+        let n = n.trim_matches('"').split(':').next().unwrap_or("");
+        (n.contains('.') && !n.starts_with('*') && !n.starts_with('~') && !n.contains(['$', '%', '*', '\\']) && n.len() <= 253).then(|| n.to_ascii_lowercase())
+    };
+    let one_per_line = if kind == "nginx" { statements(conf) } else { String::new() };
+    let conf = if kind == "nginx" { one_per_line.as_str() } else { conf };
+    let mut out = Vec::new();
+    let (mut logs, mut name): (Vec<String>, Option<String>) = (Vec::new(), None);
+    let flush = |logs: &mut Vec<String>, name: &mut Option<String>, out: &mut Vec<(String, String)>| {
+        if let Some(n) = name.take() {
+            for l in logs.drain(..) {
+                out.push((l, n.clone()));
+            }
+        }
+        logs.clear();
+        *name = None;
+    };
+    let mut depth = 0i32;
+    let mut server_depth: Option<i32> = None;
+    let mut in_vh = false;
+    for raw in conf.lines().take(20_000) {
+        let l = raw.trim();
+        if l.starts_with('#') || l.is_empty() {
+            continue;
+        }
+        if kind == "apache" {
+            let low = l.to_ascii_lowercase();
+            if low.starts_with("<virtualhost") {
+                flush(&mut logs, &mut name, &mut out);
+                in_vh = true;
+                continue;
+            }
+            if low.starts_with("</virtualhost") {
+                flush(&mut logs, &mut name, &mut out);
+                in_vh = false;
+                continue;
+            }
+            if !in_vh {
+                continue;
+            }
+            let (d, rest) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+            let first = rest.trim();
+            let a = if let Some(q) = first.strip_prefix('"') { q.split('"').next().unwrap_or("") } else { first.split_whitespace().next().unwrap_or("") };
+            match d.to_ascii_lowercase().as_str() {
+                "servername" => name = usable(a),
+                "customlog" | "transferlog" if !a.is_empty() && !a.starts_with('|') && !a.contains('$') && !a.starts_with("syslog:") && logs.len() < 8 => {
+                    logs.push(join(root, a));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if kind != "nginx" {
+            continue;
+        }
+        // nginx: count braces outside the directive text (good enough for the usual files)
+        let code = l.split('#').next().unwrap_or(l);
+        let opens = code.matches('{').count() as i32;
+        let closes = code.matches('}').count() as i32;
+        if server_depth.is_none() && opens > 0 && (code.starts_with("server {") || code.starts_with("server{")) {
+            server_depth = Some(depth + 1);
+            logs.clear();
+            name = None;
+        } else if server_depth.is_some() {
+            let (d, rest) = code.split_once(char::is_whitespace).unwrap_or((code, ""));
+            let a = rest.trim().trim_end_matches(';').trim().trim_matches('"');
+            let a = a.split_whitespace().next().unwrap_or("");
+            match d {
+                "server_name" if name.is_none() => name = rest.trim().trim_end_matches(';').split_whitespace().find_map(usable),
+                "access_log" if !a.is_empty() && a != "off" && !a.contains('$') && !a.starts_with("syslog:") && !a.starts_with("memory:") && logs.len() < 8 => {
+                    logs.push(join(root, a));
+                }
+                _ => {}
+            }
+        }
+        depth += opens - closes;
+        if let Some(sd) = server_depth {
+            if depth < sd {
+                server_depth = None;
+                flush(&mut logs, &mut name, &mut out);
+            }
+        }
+    }
+    flush(&mut logs, &mut name, &mut out);
+    out
+}
+
 /// Find running web servers under `proc_root` (`/proc`; tests use a fake tree)
 pub fn scan(proc_root: &str) -> Found {
     let Ok(rd) = std::fs::read_dir(proc_root) else { return Found::default() };
@@ -459,6 +638,19 @@ pub fn scan(proc_root: &str) -> Found {
                 for l in info.logs {
                     if !logs.contains(&l) && std::fs::metadata(&l).is_ok_and(|m| m.is_file()) {
                         logs.push(l);
+                    }
+                }
+                for t in &info.texts {
+                    for (log, vh) in parse_log_vhosts(k, t, &root) {
+                        match found.log_vhosts.get(&log).cloned() {
+                            Some(x) if x != vh => {
+                                found.log_vhosts.insert(log, String::new());
+                            }
+                            Some(_) => {}
+                            None => {
+                                found.log_vhosts.insert(log, vh);
+                            }
+                        }
                     }
                 }
                 if custom {
@@ -741,5 +933,97 @@ CustomLog /srv/logs/access_log combined
         let args: Vec<String> = ["httpd", "-d", "/srv/a", "-f", "conf/x.conf"].iter().map(|s| s.to_string()).collect();
         assert_eq!(arg(&args, "-f").as_deref(), Some("conf/x.conf"));
         assert_eq!(join("/srv/a", "conf/x.conf"), "/srv/a/conf/x.conf");
+    }
+}
+
+#[cfg(test)]
+mod log_vhost_tests {
+    use super::*;
+
+    #[test]
+    fn nginx_server_blocks() {
+        let c = "http {\n  access_log /var/log/nginx/access.log;\n  server {\n    listen 80;\n    server_name _;\n    access_log /var/log/nginx/default.log;\n  }\n  server {\n    server_name www.shop.example.com shop.example.com;\n    location / { try_files $uri /index.php; }\n    access_log /var/log/nginx/shop.log combined;\n    access_log off;\n  }\n  server {\n    server_name *.wild.example.com blog.example.org;\n    access_log logs/blog.log;\n  }\n  server {\n    server_name dyn.example.com;\n    access_log /var/log/nginx/$host.log;\n  }\n}\n";
+        let v = parse_log_vhosts("nginx", c, "/etc/nginx");
+        assert_eq!(
+            v,
+            vec![
+                ("/var/log/nginx/shop.log".to_string(), "www.shop.example.com".to_string()),
+                ("/etc/nginx/logs/blog.log".to_string(), "blog.example.org".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn apache_virtual_hosts() {
+        let c = "ServerName global.example\nCustomLog /var/log/apache2/other.log combined\n<VirtualHost *:80>\n  ServerName Shop.Example.com\n  ServerAlias www.shop.example.com\n  CustomLog ${APACHE_LOG_DIR}/shop.log combined\n  CustomLog /var/log/apache2/shop-ssl.log combined\n</VirtualHost>\n<VirtualHost *:80>\n  ServerName piped.example.com\n  CustomLog \"|/usr/bin/rotatelogs x 86400\" combined\n</VirtualHost>\n";
+        let v = parse_log_vhosts("apache", c, "/etc/apache2");
+        assert_eq!(v, vec![("/var/log/apache2/shop-ssl.log".to_string(), "shop.example.com".to_string())]);
+    }
+
+    #[test]
+    fn statements_keep_quantifiers_variables_and_strings() {
+        // regex quantifier, ${var}, strings with braces and semicolons stay on one line
+        let n = statements("location ~ ^/a/[0-9]{4}/(x|y){2,5}$ { return 404; }
+set $v \"${host}-${uri}\";
+add_header X \"}\";
+add_header Y '{ a; b }';
+");
+        let l: Vec<&str> = n.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        assert_eq!(l[0], "location ~ ^/a/[0-9]{4}/(x|y){2,5}$ {");
+        assert_eq!(l[1], "return 404;");
+        assert_eq!(l[2], "}");
+        assert_eq!(l[3], "set $v \"${host}-${uri}\";");
+        assert_eq!(l[4], "add_header X \"}\";");
+        assert_eq!(l[5], "add_header Y '{ a; b }';");
+        // JSON log_format over several lines, '#' inside the string is no comment
+        let n = statements("log_format j escape=json '{\"t\":\"$time\",'
+  '\"u\":\"#$uri\"}';
+server { listen 80; }
+");
+        let l: Vec<&str> = n.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(l[0], "log_format j escape=json '{\"t\":\"$time\",'");
+        assert_eq!(l[1], "  '\"u\":\"#$uri\"}';");
+        assert_eq!(l[2], "server {");
+        // comments, nested blocks, one-line blocks, apostrophe inside a word, escaped quote: old behaviour
+        let n = statements("# c
+http { # x
+  server { listen 80; server_name a.b; location / { root /x; } }
+}
+add_header Z it's; # n
+set $q \"a\\\"b;\";
+listen 1;
+");
+        let l: Vec<&str> = n.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        assert_eq!(&l[..9], &["http {", "server {", "listen 80;", "server_name a.b;", "location / {", "root /x;", "}", "}", "}"]);
+        assert_eq!(&l[9..], &["add_header Z it's;", "set $q \"a\\\"b;\";", "listen 1;"]);
+    }
+
+    #[test]
+    fn vhost_and_sites_with_quantifier_and_json_log_format() {
+        let c = "http {
+ log_format j escape=json '{\"host\":\"$host\"}';
+ server {
+  server_name ~^(?<s>[a-z]{2})\\.a\\.com$;
+  location ~ ^/y/[0-9]{4}$ { return 404; }
+ }
+ server {
+  server_name shop.example.com;
+  root /var/www/${site};
+  location ~ \\.php$ { fastcgi_pass x; }
+  access_log /var/log/nginx/shop.log j;
+ }
+ server { server_name b.example.org; root /srv/b; access_log /var/log/nginx/b.log; }
+}
+";
+        let v = parse_log_vhosts("nginx", c, "/etc/nginx");
+        assert_eq!(v, vec![("/var/log/nginx/shop.log".to_string(), "shop.example.com".to_string()), ("/var/log/nginx/b.log".to_string(), "b.example.org".to_string())]);
+        assert_eq!(crate::parse_sites(c), vec![("/srv/b".to_string(), "b.example.org".to_string())]);
+    }
+
+    #[test]
+    fn other_kinds_and_runaway_files_are_harmless() {
+        assert!(parse_log_vhosts("caddy", "server { access_log /x; server_name a.b; }", "").is_empty());
+        let big = "server {\n".repeat(50_000);
+        let _ = parse_log_vhosts("nginx", &big, "");
     }
 }

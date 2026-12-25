@@ -1,0 +1,17 @@
+# Second, pinned build image for the BPF objects of the eBPF sensors (agent/ebpf/build.sh). Separate from build/Dockerfile on
+# purpose: the verified rebuild of the standard binary (verify.sh) does not change, and the standard release has no sensors.
+#     docker build -t tyrosecd-ebpf-build -f agent/build/Dockerfile.ebpf agent/build
+#     docker run --rm -v "$(pwd)/agent/ebpf:/e" -w /e tyrosecd-ebpf-build sh build.sh
+# Checked 19.12.2026: this image builds objects whose SHA-256 are identical to the ones from the lab image (x86_64 cf4f03a4...,
+# aarch64 367b69b7..., see ebpf/obj/SHA256SUMS). Package versions: Debian 12, clang 14.0.6 (ebpf/clang.pin). When Debian replaces
+# one of the pinned package versions the build fails loudly; re-pin and compare the object hashes again.
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      clang-14=1:14.0.6-12 llvm-14=1:14.0.6-12 libbpf-dev=1:1.1.2-0+deb12u1 linux-libc-dev=6.1.195-1 \
+ && ln -s /usr/bin/clang-14 /usr/local/bin/clang && ln -s /usr/lib/llvm-14/bin/llvm-strip /usr/local/bin/llvm-strip \
+ && rm -rf /var/lib/apt/lists/*
+
+# build.sh checks the compiler against ebpf/clang.pin (14.0.6)
+WORKDIR /e

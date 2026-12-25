@@ -1,0 +1,11 @@
+ARG BASE=ubuntu:24.04
+FROM ${BASE}
+ARG MPM=event
+ARG MAXCONN=0
+# Apache with mod_ssl and HTTP/2 (stage T3/T4 lab). Debian/Ubuntu package: OpenSSL is linked dynamically (libssl.so.3)
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends apache2 openssl ca-certificates >/dev/null && rm -rf /var/lib/apt/lists/*
+RUN openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj /CN=spike.test -keyout /etc/ssl/spike.key -out /etc/ssl/spike.crt 2>/dev/null
+RUN a2enmod ssl http2 headers remoteip >/dev/null; a2dismod -f mpm_event mpm_worker mpm_prefork >/dev/null 2>&1; a2enmod mpm_${MPM} >/dev/null; \
+    printf 'Protocols h2 http/1.1\nRemoteIPHeader X-Forwarded-For\nRemoteIPInternalProxy 172.16.0.0/12\nMaxConnectionsPerChild %s\nStartServers 2\n<VirtualHost *:443>\n SSLEngine on\n SSLCertificateFile /etc/ssl/spike.crt\n SSLCertificateKeyFile /etc/ssl/spike.key\n DocumentRoot /var/www/html\n</VirtualHost>\n' "${MAXCONN}" > /etc/apache2/sites-enabled/zz-ssl.conf; \
+    echo ok > /var/www/html/index.html; echo ok > /var/www/html/post
+CMD ["sh","-c","mkdir -p /var/run/apache2 /var/lock/apache2 /var/log/apache2 && . /etc/apache2/envvars && exec apache2 -D FOREGROUND"]

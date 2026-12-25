@@ -87,7 +87,7 @@ pub struct Envelope {
     pub prev_hash: Vec<u8>,
     #[prost(int64, tag = "3")]
     pub ts_ns: i64,
-    #[prost(oneof = "envelope::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19")]
+    #[prost(oneof = "envelope::Body", tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21")]
     pub body: Option<envelope::Body>,
 }
 
@@ -117,6 +117,12 @@ pub mod envelope {
         /// SSH login waiting for approval on a paired phone (since 0.9.0)
         #[prost(message, tag = "19")]
         SshApproval(super::SshApproval),
+        /// 0.9.21: course of one SSH session (only with central release `policy.session`)
+        #[prost(message, tag = "20")]
+        SessionReport(super::SessionReport),
+        /// 0.9.21: web traffic of one closed 5-minute bucket
+        #[prost(message, tag = "21")]
+        WebStats(super::WebStats),
     }
 }
 
@@ -210,6 +216,9 @@ pub struct ActionResult {
     pub ok: bool,
     #[prost(string, tag = "3")]
     pub message: String,
+    /// 0.9.20 (chain/1, L8): what the measure reaches: new | existing | both (empty = not stated)
+    #[prost(string, tag = "4")]
+    pub affects: String,
 }
 
 /// Traffic per port in the last minute (estimated from TCP connections)
@@ -357,6 +366,9 @@ pub struct MetricPoint {
     /// Traffic per port (since agent 0.3.0)
     #[prost(message, repeated, tag = "18")]
     pub ports: Vec<PortTraffic>,
+    /// 0.9.21: cumulative packet counters (None = not collected / switched off)
+    #[prost(message, optional, tag = "19")]
+    pub net: Option<NetCounters>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -392,6 +404,9 @@ pub struct Detection {
     /// Key for deduplication in the central server (e.g. destination IP:port + program)
     #[prost(string, tag = "8")]
     pub key: String,
+    /// 0.9.20: attack chain as JSON (schema `tyrosec.chain/1`, at most 16 KB; empty = none). Proto3: older receivers skip the field.
+    #[prost(string, tag = "9")]
+    pub chain: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -483,6 +498,10 @@ pub struct Heartbeat {
     /// compares it with its own clock: the deviation shows a clock that is not synchronized, without any system call.
     #[prost(uint64, tag = "23")]
     pub clock_ms: u64,
+    /// of the process starts without command line: those whose process was already gone when the agent read it (since
+    /// 0.9.19; 0 = not sent). Rest = alive but without command line (kernel threads, zombies, programs that clear it).
+    #[prost(uint64, tag = "24")]
+    pub exec_gone: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -563,6 +582,178 @@ pub struct LoginEvent {
     /// the central server then only knows `method`.
     #[prost(bool, tag = "12")]
     pub password: bool,
+    /// 0.9.20 (chain/1, L5): PID of the sshd session process of the log line (0 = unknown)
+    #[prost(uint32, tag = "13")]
+    pub session_pid: u32,
+    /// 0.9.21: audit session id (0 = unknown). Key together with `boot_id`.
+    #[prost(uint64, tag = "14")]
+    pub ses: u64,
+    /// 0.9.21: audit login uid; only valid with `ses != 0` (0 = root is a value)
+    #[prost(int64, tag = "15")]
+    pub auid: i64,
+    /// 0.9.21: terminal (at most 16 bytes)
+    #[prost(string, tag = "16")]
+    pub tty: String,
+    /// 0.9.21: end of the session (0 = open/unknown). The end is sent as a second LoginEvent.
+    #[prost(int64, tag = "17")]
+    pub close_ts_ns: i64,
+    /// 0.9.21: exit | disconnect | timeout | killed | reboot | unknown
+    #[prost(string, tag = "18")]
+    pub end_reason: String,
+    /// 0.9.21: boot id (32 hex)
+    #[prost(string, tag = "19")]
+    pub boot_id: String,
+}
+
+/// 0.9.21: web traffic of one closed 5-minute bucket (Envelope 21). Limits: at most 32 vhosts + "_other", at most 16 `cls` per
+/// vhost, encoded at most 16 KB. Counters of a state other than "ok" are not valid.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct WebStats {
+    /// bucket start, Unix seconds, multiple of 300 (UTC)
+    #[prost(int64, tag = "1")]
+    pub start_ts: i64,
+    #[prost(uint32, tag = "2")]
+    pub span_s: u32,
+    #[prost(uint64, tag = "3")]
+    pub lines_seen: u64,
+    #[prost(uint64, tag = "4")]
+    pub lines_parsed: u64,
+    #[prost(message, repeated, tag = "5")]
+    pub vh: Vec<WebVhost>,
+    /// combined | nginx_json | caddy_json | traefik_json | mixed | unknown
+    #[prost(string, tag = "6")]
+    pub src_format: String,
+    #[prost(uint32, tag = "7")]
+    pub vh_folded: u32,
+    /// bit0 cpu guard tripped, bit1 late lines added to an older bucket
+    #[prost(uint32, tag = "8")]
+    pub flags: u32,
+    /// ok | format_unreadable | cpu_guard
+    #[prost(string, tag = "9")]
+    pub state: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct WebVhost {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(uint64, tag = "2")]
+    pub req: u64,
+    /// exactly 7: 2xx, 3xx, 401/403, 404, other 4xx, 5xx, other
+    #[prost(uint32, repeated, tag = "3")]
+    pub st: Vec<u32>,
+    /// exactly 4: GET, POST, HEAD, other
+    #[prost(uint32, repeated, tag = "4")]
+    pub meth: Vec<u32>,
+    #[prost(uint64, tag = "5")]
+    pub bytes_out: u64,
+    #[prost(uint32, tag = "6")]
+    pub uips: u32,
+    #[prost(message, repeated, tag = "7")]
+    pub cls: Vec<WebCls>,
+    /// exactly 6: page, asset, api, login, admin, other
+    #[prost(uint32, repeated, tag = "8")]
+    pub kind: Vec<u32>,
+    /// exactly 4: direct, search, external, empty
+    #[prost(uint32, repeated, tag = "9")]
+    pub r#ref: Vec<u32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct WebCls {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(uint32, tag = "2")]
+    pub n: u32,
+}
+
+/// 0.9.21: cumulative counters (MetricPoint.net). Value fields of a state other than "ok" are 0 and ignored.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct NetCounters {
+    #[prost(uint64, tag = "1")]
+    pub own_drop_pkts: u64,
+    #[prost(uint64, tag = "2")]
+    pub own_web_drop_pkts: u64,
+    #[prost(uint64, tag = "3")]
+    pub policy_drop_pkts: u64,
+    #[prost(uint64, tag = "4")]
+    pub tcp_out_rsts: u64,
+    #[prost(uint64, tag = "5")]
+    pub tcp_attempt_fails: u64,
+    #[prost(uint64, tag = "6")]
+    pub udp_no_ports: u64,
+    #[prost(uint64, tag = "7")]
+    pub epoch: u64,
+    /// ok | no_rules | unsupported | off
+    #[prost(string, tag = "8")]
+    pub own_state: String,
+    /// ok | unsupported | off | no_permission
+    #[prost(string, tag = "9")]
+    pub policy_state: String,
+    /// ok | unsupported | off
+    #[prost(string, tag = "10")]
+    pub snmp_state: String,
+}
+
+/// 0.9.21: course of one SSH session (Envelope 20), key (boot_id, ses). Cumulative: a later report replaces an earlier one.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SessionReport {
+    #[prost(string, tag = "1")]
+    pub boot_id: String,
+    #[prost(uint64, tag = "2")]
+    pub ses: u64,
+    #[prost(int64, tag = "3")]
+    pub auid: i64,
+    #[prost(string, tag = "4")]
+    pub tty: String,
+    #[prost(uint32, tag = "5")]
+    pub login_pid: u32,
+    #[prost(int64, tag = "6")]
+    pub start_ts_ns: i64,
+    #[prost(int64, tag = "7")]
+    pub end_ts_ns: i64,
+    #[prost(string, tag = "8")]
+    pub end_reason: String,
+    #[prost(message, repeated, tag = "9")]
+    pub actions: Vec<SessionAction>,
+    #[prost(uint32, tag = "10")]
+    pub dropped: u32,
+    #[prost(bool, tag = "11")]
+    pub actions_complete: bool,
+    /// audit_id | ppid
+    #[prost(string, tag = "12")]
+    pub r#match: String,
+    #[prost(uint32, tag = "13")]
+    pub conf: u32,
+    #[prost(bool, tag = "14")]
+    pub r#final: bool,
+    #[prost(string, tag = "15")]
+    pub src_user: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SessionAction {
+    #[prost(int64, tag = "1")]
+    pub ts_ns: i64,
+    /// exec | sudo | su | persist | file | net
+    #[prost(string, tag = "2")]
+    pub kind: String,
+    #[prost(uint32, tag = "3")]
+    pub pid: u32,
+    #[prost(uint32, tag = "4")]
+    pub ppid: u32,
+    #[prost(uint32, tag = "5")]
+    pub uid: u32,
+    #[prost(string, tag = "6")]
+    pub prog: String,
+    #[prost(string, tag = "7")]
+    pub cmd: String,
+    #[prost(string, tag = "8")]
+    pub target: String,
+    #[prost(string, tag = "9")]
+    pub sub: String,
+    #[prost(uint32, tag = "10")]
+    pub flags: u32,
 }
 
 /// Server inventory (services, processes, ports, firewall) as JSON (see tyrosd-inventory)
@@ -570,4 +761,178 @@ pub struct LoginEvent {
 pub struct InventoryReport {
     #[prost(bytes = "vec", tag = "1")]
     pub json_zstd: Vec<u8>,
+}
+
+#[cfg(test)]
+mod chain_compat_tests {
+    use super::*;
+    use prost::Message;
+
+    /// `Detection` as 0.9.19 knew it (fields 1-8): an older receiver must read what a newer agent sends, and the other way round
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldDetection {
+        #[prost(string, tag = "1")]
+        rule: String,
+        #[prost(string, tag = "2")]
+        severity: String,
+        #[prost(string, tag = "3")]
+        title: String,
+        #[prost(string, tag = "4")]
+        detail: String,
+        #[prost(uint32, tag = "5")]
+        pid: u32,
+        #[prost(string, tag = "6")]
+        exe: String,
+        #[prost(string, repeated, tag = "7")]
+        proc_chain: Vec<String>,
+        #[prost(string, tag = "8")]
+        key: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldLogin {
+        #[prost(string, tag = "1")]
+        service: String,
+        #[prost(string, tag = "4")]
+        ip: String,
+        #[prost(bool, tag = "12")]
+        password: bool,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldActionResult {
+        #[prost(uint64, tag = "1")]
+        id: u64,
+        #[prost(bool, tag = "2")]
+        ok: bool,
+        #[prost(string, tag = "3")]
+        message: String,
+    }
+
+    #[test]
+    fn the_new_fields_are_invisible_to_an_old_receiver_and_optional_for_a_new_one() {
+        assert_eq!(PROTOCOL_VERSION, 1, "the protocol version does not change");
+        let new = Detection { rule: "chain".into(), severity: "high".into(), title: "t".into(), key: "chain:c-1".into(), chain: "{\"schema\":\"tyrosec.chain/1\"}".into(), ..Default::default() };
+        let old = OldDetection::decode(new.encode_to_vec().as_slice()).unwrap();
+        assert_eq!((old.rule.as_str(), old.key.as_str()), ("chain", "chain:c-1"));
+        // an old agent sends no `chain`: the new receiver sees an empty field
+        let back = Detection::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert!(back.chain.is_empty() && back.rule == "chain");
+        // the same for the login event and the action result
+        let l = LoginEvent { service: "ssh".into(), ip: "203.0.113.5".into(), session_pid: 4711, password: true, ..Default::default() };
+        let ol = OldLogin::decode(l.encode_to_vec().as_slice()).unwrap();
+        assert_eq!((ol.ip.as_str(), ol.password), ("203.0.113.5", true));
+        assert_eq!(LoginEvent::decode(ol.encode_to_vec().as_slice()).unwrap().session_pid, 0);
+        let a = ActionResult { id: 7, ok: true, message: "m".into(), affects: "both".into() };
+        let oa = OldActionResult::decode(a.encode_to_vec().as_slice()).unwrap();
+        assert_eq!((oa.id, oa.ok), (7, true));
+        assert_eq!(ActionResult::decode(oa.encode_to_vec().as_slice()).unwrap().affects, "");
+    }
+}
+
+#[cfg(test)]
+mod v21_compat_tests {
+    use super::*;
+    use prost::Message;
+
+    /// Old receiver: knows Envelope bodies up to 19, MetricPoint up to 18, LoginEvent up to 13.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldEnvelope {
+        #[prost(uint64, tag = "1")]
+        seq: u64,
+        #[prost(int64, tag = "3")]
+        ts_ns: i64,
+        #[prost(message, optional, tag = "19")]
+        ssh: Option<SshApproval>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldMetric {
+        #[prost(int64, tag = "1")]
+        ts_ns: i64,
+        #[prost(uint32, tag = "13")]
+        procs: u32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldLogin13 {
+        #[prost(string, tag = "4")]
+        ip: String,
+        #[prost(uint32, tag = "13")]
+        session_pid: u32,
+    }
+
+    fn vh() -> WebVhost {
+        WebVhost {
+            name: "a.lab".into(),
+            req: 10,
+            st: vec![8, 1, 0, 1, 0, 0, 0],
+            meth: vec![8, 2, 0, 0],
+            bytes_out: 1234,
+            uips: 3,
+            cls: vec![WebCls { key: "sqli".into(), n: 2 }],
+            kind: vec![5, 3, 1, 1, 0, 0],
+            r#ref: vec![6, 1, 1, 2],
+        }
+    }
+
+    #[test]
+    fn new_bodies_roundtrip_and_old_receiver_ignores_them() {
+        let ws = WebStats { start_ts: 1_766_300_100, span_s: 300, lines_seen: 11, lines_parsed: 10, vh: vec![vh()], src_format: "combined".into(), state: "ok".into(), ..Default::default() };
+        let e = Envelope { seq: 5, ts_ns: 9, body: Some(envelope::Body::WebStats(ws)), ..Default::default() };
+        let b = e.encode_to_vec();
+        assert_eq!(Envelope::decode(b.as_slice()).unwrap(), e);
+        let old = OldEnvelope::decode(b.as_slice()).unwrap();
+        assert_eq!((old.seq, old.ts_ns, old.ssh), (5, 9, None), "an old receiver skips body 21");
+        let sr = SessionReport { boot_id: "ab".repeat(16), ses: 3, login_pid: 77, actions: vec![SessionAction { kind: "exec".into(), prog: "/bin/ls".into(), ..Default::default() }], r#match: "audit_id".into(), conf: 100, ..Default::default() };
+        let e2 = Envelope { seq: 6, ts_ns: 10, body: Some(envelope::Body::SessionReport(sr)), ..Default::default() };
+        assert_eq!(Envelope::decode(e2.encode_to_vec().as_slice()).unwrap(), e2);
+        assert_eq!(OldEnvelope::decode(e2.encode_to_vec().as_slice()).unwrap().ssh, None);
+        // the old SshApproval body 19 stays readable by the new decoder
+        let e3 = Envelope { seq: 7, body: Some(envelope::Body::SshApproval(SshApproval::default())), ..Default::default() };
+        assert!(matches!(Envelope::decode(e3.encode_to_vec().as_slice()).unwrap().body, Some(envelope::Body::SshApproval(_))));
+    }
+
+    #[test]
+    fn metric_net_and_login_fields_are_additive() {
+        let net = NetCounters { own_drop_pkts: 1300, own_web_drop_pkts: 40, epoch: 2, own_state: "ok".into(), policy_state: "unsupported".into(), snmp_state: "ok".into(), tcp_out_rsts: 5, ..Default::default() };
+        let m = MetricPoint { ts_ns: 1, procs: 9, net: Some(net.clone()), ..Default::default() };
+        let b = m.encode_to_vec();
+        let old = OldMetric::decode(b.as_slice()).unwrap();
+        assert_eq!((old.ts_ns, old.procs), (1, 9));
+        assert_eq!(MetricPoint::decode(b.as_slice()).unwrap().net, Some(net));
+        // an old agent sends no `net`: None, never a zero
+        assert_eq!(MetricPoint::decode(old.encode_to_vec().as_slice()).unwrap().net, None);
+        let l = LoginEvent { ip: "203.0.113.9".into(), session_pid: 4, ses: 12, auid: 0, tty: "pts/0".into(), close_ts_ns: 99, end_reason: "exit".into(), boot_id: "0".repeat(32), ..Default::default() };
+        let ol = OldLogin13::decode(l.encode_to_vec().as_slice()).unwrap();
+        assert_eq!((ol.ip.as_str(), ol.session_pid), ("203.0.113.9", 4));
+        let back = LoginEvent::decode(ol.encode_to_vec().as_slice()).unwrap();
+        assert_eq!((back.ses, back.close_ts_ns, back.tty.as_str(), back.boot_id.as_str()), (0, 0, "", ""));
+        let full = LoginEvent::decode(l.encode_to_vec().as_slice()).unwrap();
+        assert_eq!((full.ses, full.auid, full.tty.as_str(), full.close_ts_ns, full.end_reason.as_str()), (12, 0, "pts/0", 99, "exit"));
+    }
+
+    /// Unknown tags (a future field) in the new messages are tolerated.
+    #[test]
+    fn unknown_tags_are_tolerated() {
+        let mut b = WebStats { start_ts: 300, state: "ok".into(), ..Default::default() }.encode_to_vec();
+        prost::encoding::string::encode(99, &"future".to_string(), &mut b);
+        let w = WebStats::decode(b.as_slice()).unwrap();
+        assert_eq!((w.start_ts, w.state.as_str()), (300, "ok"));
+        let mut b2 = SessionReport { ses: 1, ..Default::default() }.encode_to_vec();
+        prost::encoding::uint64::encode(77, &5u64, &mut b2);
+        assert_eq!(SessionReport::decode(b2.as_slice()).unwrap().ses, 1);
+        let mut b3 = NetCounters { epoch: 1, ..Default::default() }.encode_to_vec();
+        prost::encoding::string::encode(60, &"x".to_string(), &mut b3);
+        assert_eq!(NetCounters::decode(b3.as_slice()).unwrap().epoch, 1);
+    }
+
+    /// The tags are frozen by the contract (agent/proto/tyrosd.proto): the wire bytes of known messages are pinned.
+    #[test]
+    fn tags_are_frozen() {
+        assert_eq!(WebCls { key: "x".into(), n: 7 }.encode_to_vec(), vec![0x0a, 1, b'x', 0x10, 7]);
+        assert_eq!(NetCounters { own_drop_pkts: 1, snmp_state: "ok".into(), ..Default::default() }.encode_to_vec(), vec![0x08, 1, 0x52, 2, b'o', b'k']);
+        assert_eq!(WebVhost { r#ref: vec![1, 2, 3, 4], ..Default::default() }.encode_to_vec()[0], 0x4a, "ref = tag 9, packed");
+        assert_eq!(SessionReport { r#final: true, ..Default::default() }.encode_to_vec(), vec![0x70, 1], "final = tag 14");
+        let e = Envelope { body: Some(envelope::Body::WebStats(WebStats::default())), ..Default::default() }.encode_to_vec();
+        assert_eq!(e, vec![0xaa, 0x01, 0x00], "body 21");
+    }
 }
