@@ -1491,6 +1491,43 @@ fn web_dir(path: &str) -> bool {
     l.starts_with("/var/www/") || l.starts_with("/srv/") || l.contains("/public_html/") || l.contains("/httpdocs/") || l.starts_with("/usr/share/nginx/")
 }
 
+/// Severity of a `webshell_written` finding (0.9.22, tester): web code = critical; a small file in a web folder that is no
+/// web code (.html, EICAR-sized) keeps `high`; only outside the web folders the checkout-skimmer pattern alone is `medium`.
+fn webshell_severity(web: bool, path: &str, hits: &[&str]) -> &'static str {
+    if web {
+        "critical"
+    } else if web_dir(path) {
+        "high"
+    } else {
+        tyrosd_check::web::severity_outside_web(path, hits)
+    }
+}
+
+#[cfg(test)]
+mod webshell_severity_tests {
+    use super::*;
+
+    #[test]
+    fn skimmer_only_is_medium_outside_the_web_folders_only() {
+        let sk = ["skimmer_form_harvest"];
+        assert_eq!(webshell_severity(false, "/tmp/i.html", &sk), "medium");
+        assert_eq!(webshell_severity(false, "/var/lib/docker/overlay2/ab/diff/tmp/x/i.html", &sk), "medium");
+        // web folder, not web code (.html) -> as before
+        assert_eq!(webshell_severity(false, "/var/www/html/index.html", &sk), "high");
+        assert_eq!(webshell_severity(false, "/srv/www/x/a.html", &sk), "high");
+        assert_eq!(webshell_severity(false, "/home/u/public_html/a.html", &sk), "high");
+        // web code -> critical
+        assert_eq!(webshell_severity(true, "/var/www/html/a.js", &sk), "critical");
+        // shop paths and any other pattern
+        assert_eq!(webshell_severity(false, "/tmp/checkout.html", &sk), "high");
+        assert_eq!(webshell_severity(false, "/tmp/x.php", &["eval_decode"]), "high");
+        assert_eq!(webshell_severity(false, "/tmp/x.php", &["skimmer_form_harvest", "eval_decode"]), "high");
+        // path tricks: not a web folder path as given (the event path is canonical), no shop word -> medium; shop word anywhere -> high
+        assert_eq!(webshell_severity(false, "/tmp/../tmp/x.html", &sk), "medium");
+        assert_eq!(webshell_severity(false, "/tmp/Shop/x.html", &sk), "high");
+    }
+}
+
 fn web_code(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
     web_dir(path) && [".php", ".phtml", ".phar", ".php5", ".php7", ".pht", ".inc", ".js"].iter().any(|e| l.ends_with(e)) && !l.contains("/node_modules/")
@@ -1771,7 +1808,8 @@ Written by: {comm}") };
                         rule: "webshell_written".into(),
                         // critical only where the web server can run it; a file in /tmp is staging at most → high
                         // 0.9.19: a deploy window does not lower a web shell pattern any more (before: critical -> high)
-                        severity: if !web { "high" } else { "critical" }.into(),
+                        // 0.9.22: outside the web folders the checkout-skimmer pattern alone (a download, a page) is only medium
+                        severity: webshell_severity(web, &path, &hits).into(),
                         title: format!(
                             "Malicious code detected in file: {}{}",
                             path.rsplit('/').next().unwrap_or(&path),

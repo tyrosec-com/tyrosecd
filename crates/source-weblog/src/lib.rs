@@ -226,6 +226,8 @@ pub const ARCHIVE_MIN_BYTES: u64 = 1024 * 1024;
 const CATCHALL_VOTES: usize = 3;
 /// Window in which the evidence of a cluster is valid, and the largest page that can be a catch-all page
 const CATCHALL_WINDOW: Duration = Duration::from_secs(3600);
+/// 0.9.22: the catch-all hint of one website is repeated at most this often
+const CATCHALL_HINT_EVERY: Duration = Duration::from_secs(24 * 3600);
 const CATCHALL_MAX_BYTES: u64 = 128 * 1024;
 
 /// Equally sized answers (+-64 bytes) of one website: distinct probe addresses (hashes, at most 8) and whether the home page
@@ -562,6 +564,8 @@ pub struct Analyzer {
     fallback: HashMap<String, Vec<u64>>,
     /// 0.9.20: catch-all detection from the log alone (per website or log file)
     catchall: HashMap<String, Vec<CatchCluster>>,
+    /// 0.9.22: last time the catch-all hint was sent per website (once per day instead of once per hour)
+    catchall_sent: HashMap<String, Instant>,
     /// Sizes of 302 responses to requests other than the login, per website/log ("redirects everything", e.g. plugins
     /// that hide wp-login.php – real case: a website answers everything with 302 → /)
     redirects: HashMap<String, Vec<u64>>,
@@ -1076,7 +1080,7 @@ impl Analyzer {
     pub const MAX_PER_MIN: u32 = 60;
 
     pub fn new(recent: Arc<RecentPhp>) -> Self {
-        Analyzer { recent, probes: HashMap::new(), probes_since: Instant::now(), probes_urgent: false, probes_sure: false, handlers: apache_handlers(), fallback: HashMap::new(), catchall: HashMap::new(), redirects: HashMap::new(), fails: HashMap::new(), pending_wp: HashMap::new(), bf: HashMap::new(), legit: HashMap::new(), legit_login: HashMap::new(), xml_multi: HashMap::new(), admin: None, roots: Vec::new(), sites: HashMap::new(), logins: tyrosd_source_auth::Aggregator::new(Duration::from_secs(300)), seen: HashMap::new(), budget: (Instant::now(), 0) }
+        Analyzer { recent, probes: HashMap::new(), probes_since: Instant::now(), probes_urgent: false, probes_sure: false, handlers: apache_handlers(), fallback: HashMap::new(), catchall: HashMap::new(), catchall_sent: HashMap::new(), redirects: HashMap::new(), fails: HashMap::new(), pending_wp: HashMap::new(), bf: HashMap::new(), legit: HashMap::new(), legit_login: HashMap::new(), xml_multi: HashMap::new(), admin: None, roots: Vec::new(), sites: HashMap::new(), logins: tyrosd_source_auth::Aggregator::new(Duration::from_secs(300)), seen: HashMap::new(), budget: (Instant::now(), 0) }
     }
 
     fn once(&mut self, key: &str) -> bool {
@@ -1559,7 +1563,16 @@ Log: {log}", n.site, r.ip, n.learned_days);
 
     /// Hint instead of an alarm: the application answers every address with the same page (once per hour and website)
     fn catchall_note(&mut self, r: &Req, key: &str, what: &str, log: &str, out: &mut Vec<Out>) {
-        if self.once(&format!("catchall|{key}")) {
+        // 0.9.22 (F7): the hint is information about the website, not an event - once per day and website (was: hourly = ~20 open
+        // hints per day on four servers). Bounded memory; a lost entry only means one more hint. Real findings are not affected.
+        let daily = self.catchall_sent.get(key).is_some_and(|t| t.elapsed() < CATCHALL_HINT_EVERY);
+        if !daily && self.once(&format!("catchall|{key}")) {
+            if self.catchall_sent.len() >= 1000 {
+                self.catchall_sent.retain(|_, t| t.elapsed() < CATCHALL_HINT_EVERY);
+            }
+            if self.catchall_sent.len() < 1000 {
+                self.catchall_sent.insert(key.to_string(), Instant::now());
+            }
             out.push(Self::detection(
                 "web_sensitive_file_served",
                 "info",
@@ -2997,6 +3010,67 @@ server {
             let o = a.feed(&bf_line("GET", p, 200, 1449 + 7, "198.51.100.7"), "l");
             assert!(sev_of(&o).iter().all(|(_, s)| s == "info"), "{p}: {:?}", sev_of(&o));
         }
+    }
+
+    #[test]
+    fn catch_all_hint_is_sent_once_per_day_and_website() {
+        let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+        a.feed(&bf_line("GET", "/", 200, 1449, "203.0.113.5"), "l");
+        let n = |a: &mut Analyzer, p: &str| a.feed(&bf_line("GET", p, 200, 1449, "198.51.100.7"), "l").len();
+        assert_eq!(n(&mut a, "/.env"), 1, "first hint");
+        // an hour later the generic once() would allow it again; the daily limit must not
+        a.seen.clear();
+        assert_eq!(n(&mut a, "/.git/config"), 0, "no second hint within the day");
+        // a real file of another size on the same site still alarms
+        let real = a.feed(&bf_line("GET", "/backup.sql", 200, 90_000, "198.51.100.7"), "l");
+        assert!(sev_of(&real).iter().any(|(_, s)| s != "info"), "{:?}", sev_of(&real));
+        // after a day the hint may come again
+        a.catchall_sent.values_mut().for_each(|t| *t = Instant::now() - Duration::from_secs(25 * 3600));
+        a.seen.clear();
+        assert_eq!(n(&mut a, "/phpinfo.php"), 1);
+    }
+
+    /// Test (C-Tester): the daily limit is per website, never hides a real finding (also right after a hint of the same website),
+    /// does not use up the report budget while it blocks, and fails open at the memory limit
+    #[test]
+    fn catch_all_daily_limit_is_per_website_and_never_hides_real_findings() {
+        let root = std::env::temp_dir().join(format!("ca-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".env"), vec![b'x'; 812]).unwrap();
+        let line = |site: &str, p: &str, sz: u64| parse_line(&format!(r#"{site}:443 198.51.100.7 - - [10/Dec/2026:12:00:00 +0100] "GET {p} HTTP/1.1" 200 {sz} "-" "x""#)).unwrap();
+        let mut a = Analyzer::new(Arc::new(RecentPhp::default()));
+        a.feed(&line("a.example", "/", 1449), "l");
+        a.feed(&line("b.example", "/", 1449), "l");
+        assert_eq!(a.feed(&line("a.example", "/.git/config", 1449), "l").len(), 1, "hint site a");
+        assert_eq!(a.feed(&line("b.example", "/.git/config", 1449), "l").len(), 1, "site b has its own hint");
+        // the budget is not used by blocked hints: many more probes of the same site do not use it up
+        let used = a.budget.1;
+        for p in ["/.env", "/phpinfo.php", "/info.php", "/.aws/credentials", "/dump.sql", "/database.sql", "/backup.sql.gz", "/.git/HEAD"] {
+            a.seen.clear();
+            assert_eq!(a.feed(&line("a.example", p, 1449), "l").len(), 0, "{p}: no second hint within the day");
+        }
+        assert_eq!(a.budget.1, used, "a blocked hint must not use up the report budget");
+        // directly after the hint of a.example: a debug tool of another size and a real file on disk still alarm (high)
+        a.seen.clear();
+        let tool = a.feed(&line("a.example", "/_ignition/health-check", 120), "l");
+        assert_eq!(sev_of(&tool)[0].1, "high", "{:?}", sev_of(&tool));
+        a.roots = vec![root.to_string_lossy().into_owned()];
+        let real = a.feed(&line("a.example", "/.env", 812), "l");
+        assert!(sev_of(&real).iter().any(|(r, s)| r == "web_sensitive_file_served" && s == "high"), "{:?}", sev_of(&real));
+        std::fs::remove_dir_all(&root).ok();
+        // memory limit: full map of fresh entries -> a new website still gets its hint (fail open), the map does not grow
+        let mut m = Analyzer::new(Arc::new(RecentPhp::default()));
+        for i in 0..1000 {
+            m.catchall_sent.insert(format!("s{i}"), Instant::now());
+        }
+        m.feed(&line("n.example", "/", 1449), "l");
+        assert_eq!(m.feed(&line("n.example", "/.env", 1449), "l").len(), 1, "fail open at the limit");
+        assert!(m.catchall_sent.len() <= 1000, "{}", m.catchall_sent.len());
+        // expired entries are cleaned when the limit is reached
+        m.catchall_sent.values_mut().for_each(|t| *t = Instant::now() - Duration::from_secs(25 * 3600));
+        m.seen.clear();
+        assert_eq!(m.feed(&line("n.example", "/.git/config", 1449), "l").len(), 1);
+        assert!(m.catchall_sent.len() < 1000 && m.catchall_sent.contains_key("n.example"), "{}", m.catchall_sent.len());
     }
 
     #[test]

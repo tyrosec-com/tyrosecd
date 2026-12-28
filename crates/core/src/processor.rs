@@ -887,6 +887,11 @@ impl Processor {
         if meta.caps.is_some() {
             notes.push("file_caps".into());
         }
+        // 0.9.22 F4: file in a freshly created Docker/Podman image layer (pull/build) – the central server reports
+        // `container_layer_new` (info) instead of `binary_changed`; only a stat of the layer dir, only below overlay roots
+        if matches!(ev.op, Op::Create | Op::Modify | Op::Rename) && crate::container::in_new_image_layer(&inp.path) {
+            notes.push("layer_new".into());
+        }
         // without a verified package process or update window: compare a new/changed system file with the package
         // database
         // (e.g. only found by the periodic scan after an automatic update)

@@ -837,6 +837,12 @@ pub fn recon_weight(verb: &str) -> usize {
     }
 }
 
+/// 0.9.22 (F1): system information every package script, installer or AI tool asks for (OS, kernel, hardware, time zone)
+pub fn recon_harmless(verb: &str) -> bool {
+    matches!(verb, "uname" | "lsb_release" | "hostname" | "hostnamectl" | "lscpu" | "lsblk" | "nproc" | "timedatectl" | "locale" | "localectl" | "lspci" | "lsusb"
+        | "lshw" | "hwinfo" | "read:/etc/os-release" | "read:/etc/lsb-release" | "read:release" | "read:/etc/issue" | "read:/proc/version" | "read:/proc/cpuinfo")
+}
+
 /// Burst of discovery commands per session (the same verb counts once)
 pub struct Recon {
     window: Duration,
@@ -846,6 +852,27 @@ pub struct Recon {
 impl Recon {
     pub fn new(window: Duration) -> Self {
         Recon { window, seen: HashMap::new() }
+    }
+
+    /// Web context (0.9.22, F1): harmless system verbs (`uname`, `lsb_release`, ...) alone never count - a report needs at least
+    /// one attack verb (`id`, `whoami`, passwd/shadow, network listing, `find -perm` ...) plus one more distinct verb.
+    pub fn note_web(&mut self, session: i64, verb: String, now: Instant) -> Option<Vec<String>> {
+        let w = self.window;
+        self.seen.retain(|_, v| {
+            v.retain(|(t, _)| now.duration_since(*t) < w);
+            !v.is_empty()
+        });
+        let v = self.seen.entry(session).or_default();
+        if !v.iter().any(|(_, x)| *x == verb) {
+            v.push((now, verb));
+        }
+        let attack = v.iter().filter(|(_, x)| !recon_harmless(x)).count();
+        if attack >= 1 && v.len() >= 2 {
+            let out = v.iter().map(|(_, x)| x.clone()).collect();
+            v.clear();
+            return Some(out);
+        }
+        None
     }
 
     /// Records a verb for a session; returns the distinct verbs once their weight (`recon_weight`) reaches the threshold
@@ -906,7 +933,11 @@ pub fn recon_burst(p: &Info, trusted_chain: impl FnOnce() -> Vec<String>, web: b
     let sid = session(p.pid, p.ppid);
     let r = RECON.get_or_init(|| Mutex::new(Recon::new(Duration::from_secs(120))));
     let mut g = r.lock().ok()?;
-    g.note(if web { -1_000_000 - sid } else { sid }, verb, if web { 2 } else { 6 }, !web, Instant::now())
+    if web {
+        g.note_web(-1_000_000 - sid, verb, Instant::now())
+    } else {
+        g.note(sid, verb, 6, true, Instant::now())
+    }
 }
 
 /// V4-06 (0.9.15, T1490): a backup tool deletes snapshots or a whole repository – `restic forget`, `borg delete`,
@@ -1191,6 +1222,79 @@ mod tests {
         for v in ["uname", "lscpu", "lsblk", "read:/etc/os-release"] {
             assert!(r.note(5, v.into(), 6, true, t).is_none(), "{v}");
         }
+    }
+
+    #[test]
+    fn recon_web_tester_window_sessions_and_disguises() {
+        let s = Duration::from_secs;
+        let t = Instant::now();
+        // window: 2 verbs 119 s apart report, 121 s apart do not (the older verb falls out of the 120 s window)
+        let mut r = Recon::new(s(120));
+        assert!(r.note_web(-1, "uname".into(), t).is_none());
+        assert!(r.note_web(-1, "id".into(), t + s(119)).is_some(), "119 s");
+        let mut r = Recon::new(s(120));
+        assert!(r.note_web(-1, "uname".into(), t).is_none());
+        assert!(r.note_web(-1, "id".into(), t + s(121)).is_none(), "121 s");
+        // the attack verb alone, later on, plus a harmless one again inside the window reports (id stays 'seen')
+        assert!(r.note_web(-1, "hostname".into(), t + s(122)).is_some());
+        // sessions are separate: uname in one session, id in another never report
+        let mut r = Recon::new(s(120));
+        assert!(r.note_web(-1_000_001, "uname".into(), t).is_none());
+        assert!(r.note_web(-1_000_002, "id".into(), t).is_none());
+        assert!(r.note_web(-1_000_003, "lsb_release".into(), t).is_none());
+        // harmless verbs never accumulate to a report, however many and however often
+        let mut r = Recon::new(s(120));
+        for i in 0..50 {
+            for v in ["uname", "lsb_release", "hostname", "hostnamectl", "lscpu", "lsblk", "nproc", "timedatectl", "locale", "read:/etc/os-release"] {
+                assert!(r.note_web(-7, v.into(), t + s(i)).is_none(), "{v}");
+            }
+        }
+        // disguises of the command line: absolute path, env prefix is a launcher (no verb), upper case is another program
+        assert_eq!(recon_verb("/bin/uname -a").as_deref(), Some("uname"));
+        assert_eq!(recon_verb("/usr/bin/id").as_deref(), Some("id"));
+        assert_eq!(recon_verb("UNAME -a"), None);
+        assert_eq!(recon_verb("cat /etc/passwd").as_deref(), Some("read:/etc/passwd"));
+        assert_eq!(recon_verb("cat /etc/os-release").as_deref(), Some("read:/etc/os-release"));
+        // attack verbs the old rule counted must not be on the harmless list
+        for a in ["id", "whoami", "ip-address", "ss", "netstat", "ifconfig", "find-perm", "sudo-l", "read:/etc/passwd", "read:/etc/shadow", "getent", "w", "who", "env",
+            "lsmod", "ps", "arp", "route", "crontab-l", "lsof-i", "read:dmi", "dmidecode", "virt-what", "systemd-detect-virt", "last", "groups", "printenv", "read:/etc/hosts"] {
+            assert!(!recon_harmless(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn recon_web_harmless_verbs_need_an_attack_verb() {
+        let t = Instant::now();
+        // evidence case (tenant 14, 0.9.22 F1): uname + lsb_release from a web chain must not report
+        let mut r = Recon::new(Duration::from_secs(120));
+        for v in ["uname", "lsb_release", "hostname", "lscpu", "read:/etc/os-release", "timedatectl"] {
+            assert!(r.note_web(-1, v.into(), t).is_none(), "{v}");
+        }
+        // ... but one attack verb afterwards completes the burst
+        assert_eq!(r.note_web(-1, "whoami".into(), t).map(|v| v.len()), Some(7));
+        // `id; uname -a` stays reported
+        let mut r = Recon::new(Duration::from_secs(120));
+        assert!(r.note_web(-2, "id".into(), t).is_none(), "one verb alone");
+        assert!(r.note_web(-2, "uname".into(), t).is_some());
+        // two attack verbs
+        let mut r = Recon::new(Duration::from_secs(120));
+        assert!(r.note_web(-3, "whoami".into(), t).is_none());
+        assert!(r.note_web(-3, "read:/etc/passwd".into(), t).is_some());
+        // order does not matter, and the window still applies
+        let mut r = Recon::new(Duration::from_secs(120));
+        assert!(r.note_web(-4, "id".into(), t).is_none());
+        assert!(r.note_web(-4, "uname".into(), t + Duration::from_secs(200)).is_none(), "id fell out of the window");
+        // find -perm, netstat, ip a count as attack verbs; renamed/odd verbs are not harmless
+        for a in ["find-perm", "ss", "netstat", "ifconfig", "ip-address", "read:/etc/shadow", "sudo-l", "ps", "dmidecode"] {
+            assert!(!recon_harmless(a), "{a}");
+        }
+        // verb detection is unchanged: the evidence commands are still recognised
+        assert_eq!(recon_verb("lsb_release -a").as_deref(), Some("lsb_release"));
+        assert_eq!(recon_verb("uname -a").as_deref(), Some("uname"));
+        assert!(recon_harmless("lsb_release") && recon_harmless("uname"));
+        // outside the web context the old rule (6 weighted verbs) is untouched
+        let mut r = Recon::new(Duration::from_secs(120));
+        assert!(r.note(9, "id".into(), 6, true, t).is_none() && r.note(9, "uname".into(), 6, true, t).is_none());
     }
 
     #[test]

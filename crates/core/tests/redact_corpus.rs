@@ -29,12 +29,12 @@ fn contains(h: &[u8], n: &str) -> bool {
 fn cases() -> Vec<Case> {
     let age = format!("AGE-SECRET-KEY-1{}\n", "Q".repeat(58));
     let p16 = format!(
-        "x: glpat-xxxxxxxxxxxxxxxxxxxx\ny: npm_0123456789abcdefghijklmnopqrstuvwxyz\nz: AIzaSyA-1234567890abcdefghijklmnopqrstu\nw: SG.aaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n{age}"
+        "x: glpat-xxxxxxxxxxxxxxxxxxxx\ny: npm_fakefakefakefakefakefakefakefakefake\nz: AIzafakefakefakefakefakefakefakefakefak\nw: SG.aaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n{age}"
     );
     let p16: &'static str = Box::leak(p16.into_boxed_str());
     let bcrypt = format!("u:$2y$10${}:19000:0:99999:7:::\n", "a".repeat(53));
     let p23 = format!(
-        "root:$6$kanarie1$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ab:19000:0:99999:7:::\na:$y$j9T$salt1234$AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfG:19000:::::\n{bcrypt}"
+        "root:$6$kanarie1$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ab:19000:0:99999:7:::\na:$y$j9T$salt1234$fakefakefakefakefakefakefakefakefakeAbCdEfG:19000:::::\n{bcrypt}"
     );
     let p23: &'static str = Box::leak(p23.into_boxed_str());
     let mut v = vec![
@@ -51,12 +51,12 @@ fn cases() -> Vec<Case> {
         pos("P08", "/etc/nginx/conf.d/api.conf", b"proxy_set_header Authorization \"Bearer kanarie-token-0123456789abcdef\";\n", &["kanarie-token"], &["proxy_set_header Authorization \"Bearer "]),
         pos("P09", "/etc/apache2/sites-enabled/x.conf", b"RequestHeader set Authorization \"Basic a2FuYXJpZS01OnBhc3M=\"\n", &["a2FuYXJpZS01"], &["RequestHeader set Authorization \"Basic "]),
         pos("P10", "/etc/cron.d/ping", b"*/5 * * * * root curl -s -H \"Authorization: Bearer kanarie-6-abcdefghij\" https://api.example.com/ping\n", &["kanarie-6"], &["curl -s -H", "https://api.example.com/ping"]),
-        pos("P11", "/etc/cron.d/deploy", b"DEPLOY=ghp_16C7e42F292c6912E7710c838347Ae178B4a\n", &["ghp_16C7"], &["DEPLOY="]), // guard:ok
-        pos("P12", "/srv/app/.env.local", b"STRIPE_LIVE=sk_live_4eC39HqLyjWDarjtT1zdp7dc\n", &["4eC39Hq"], &["STRIPE_LIVE="]), // guard:ok
+        pos("P11", "/etc/cron.d/deploy", b"DEPLOY=ghp_fakefakefakefakefakefakefakefakefake\n", &["ghp_fakefake"], &["DEPLOY="]), // guard:ok
+        pos("P12", "/srv/app/.env.local", b"STRIPE_LIVE=sk_live_fakefakefakefakefake\n", &["fakefakefakefakefake"], &["STRIPE_LIVE="]), // guard:ok
         pos("P13", "/home/a/notes.txt", b"AKIAIOSFODNN7EXAMPLE\nKey: AKIAIOSFODNN7EXAMPLE, ok\nZugang AKIAIOSFODNN7EXAMPLE, ok\n", &["AKIAIOSFODNN7EXAMPLE"], &["Zugang ", ", ok"]), // guard:ok
-        pos("P14", "/srv/app/slack.yml", b"hook: xoxb-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx\nurl: https://hooks.slack.com/services/T0000/B0000/XXXXXXXXXXXXXXXXXXXXXXXX\n", &["xoxb-1234", "T0000/B0000", "XXXXXXXXXXXXXXXX"], &["hook: ", "url: https://"]),
+        pos("P14", "/srv/app/slack.yml", b"hook: xoxb-fakefakefake-fakefakefakefa-fakefakefakefakefakefake\nurl: https://hooks.slack.com/services/T0000/B0000/XXXXXXXXXXXXXXXXXXXXXXXX\n", &["xoxb-fakefake", "T0000/B0000", "XXXXXXXXXXXXXXXX"], &["hook: ", "url: https://"]),
         pos("P15", "/srv/app/api.php", b"$jwt = \"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U\";\n", &["eyJhbGciOi", "dozjgNry"], &["$jwt = \""]),
-        pos("P16", "/srv/app/ci.yml", p16.as_bytes(), &["glpat-xxxx", "npm_0123", "AIzaSyA", "SG.aaaa", "AGE-SECRET-KEY-1QQ"], &["x: ", "y: ", "z: ", "w: "]),
+        pos("P16", "/srv/app/ci.yml", p16.as_bytes(), &["glpat-xxxx", "npm_fakefake", "AIzafak", "SG.aaaa", "AGE-SECRET-KEY-1QQ"], &["x: ", "y: ", "z: ", "w: "]),
         pos("P17", "/srv/app/conf.php", b"$c = ['host' => 'db', 'password' => 'zwei woerter', 'port' => 3306];\n", &["zwei", "woerter"], &["'host' => 'db'", "'port' => 3306"]),
         pos("P18", "/srv/app/c.json", b"{\"db\":{\"user\":\"a\",\"password\":\"correct horse battery staple\",\"port\":1}}\n", &["correct", "horse", "staple"], &["\"user\":\"a\"", "\"port\":1"]),
         pos("P19", "/srv/app/appsettings.json", b"\"ConnectionStrings\":{\"Default\":\"Server=db;Database=x;User Id=sa;Password=Ab c;Encrypt=true\"}\n", &["Ab c", "Ab ", "REDACTED*** c"], &["Server=db;Database=x;User Id=sa;", "Encrypt=true"]),
@@ -64,7 +64,7 @@ fn cases() -> Vec<Case> {
         pos("P21", "/srv/app/.env.prod", b"DB_PASSWORD=M\xfcller123\nPWD2=x\xe4\xf6\ncaf\xe9 password=abc\nTOKEN_X=\x93geheim\x94 tail\n", &["ller123", "abc", "geheim", "x\u{e4}"], &["DB_PASSWORD=", "PWD2="]),
         pos("P22", "/srv/app/v.yml", b"secret: |\n  kanarie-11\n  kanarie-12\n\n  kanarie-13b\nname: x\n", &["kanarie-11", "kanarie-12", "kanarie-13b"], &["secret: ", "name: x\n"]),
         pos("P23", "/etc/shadow.bak", p23.as_bytes(), &["kanarie1$abcdef", "j9T$salt1234", "$2y$10$"], &["root:", ":19000:0:99999:7:::", "a:"]),
-        pos("P24", "/srv/app/.htpasswd.bak", b"a:$apr1$kanarie$AbCdEfGhIjKlMnOpQrStU1\n", &["kanarie$AbCd"], &["a:"]),
+        pos("P24", "/srv/app/.htpasswd.bak", b"a:$apr1$kanarie$fakefakefakefakeQrStU1\n", &["kanarie$fakefake"], &["a:"]),
         pos("P25", "/srv/app/env.ps1", b"DB_PASSWORD=kanarie-13\r\nNAME=x\r\n", &["kanarie-13"], &["\r\nNAME=x\r\n", "DB_PASSWORD="]),
         pos("P27", "/srv/app/.env", b"\xef\xbb\xbfDB_PASSWORD=kanarie-bom\n", &["kanarie-bom"], &[]),
         pos("P28", "/srv/app/x.conf", b"user = a\npassword=kanarie-nolf", &["kanarie-nolf"], &["user = a"]),
@@ -371,5 +371,29 @@ fn perf_vs_old() {
         let nw = redact(&data);
         let t_new = t.elapsed();
         println!("PERF {n}: bytes={} old={t_old:?} new={t_new:?} ratio={:.2} out_equal={}", data.len(), t_new.as_secs_f64() / t_old.as_secs_f64().max(1e-9), o == nw);
+    }
+}
+
+/// Test (C-Tester, 0.9.22 F13): the corpus uses `fakefake` values so that secret scanners stay quiet; this test keeps the
+/// realistic shape (mixed case and digits, as real tokens look) covered. The values are built at run time from pieces, so no
+/// token-like literal is in the source tree.
+#[test]
+fn realistic_token_shapes_are_masked_by_the_prefix_rules() {
+    let body = |n: usize| -> String { "aB3xY9kQ".chars().cycle().take(n).collect() };
+    let toks: Vec<String> = vec![
+        format!("{}_{}", "ghp", body(36)),
+        format!("{}_{}", "ghs", body(36)),
+        format!("{}_{}_{}", "github_pat", "11AAAAAAA0", body(59)),
+        format!("{}-{}-{}-{}", "xoxb", "123456789012", "1234567890123", body(24)),
+        format!("{}_{}", "npm", body(36)),
+        format!("{}{}", "AIza", body(35)),
+    ];
+    for t in &toks {
+        let secret = &t[t.len() - 20..];
+        // as value of an innocent key in a file (prefix rule, not the key name) and inside a command line / URL
+        let file = redact(format!("note = {t}\n").as_bytes());
+        assert!(!contains(&file, secret), "file redaction leaks {}...: {}", &t[..6], String::from_utf8_lossy(&file));
+        let cmd = tyrosd_core::chainwire::scrub(&format!("git push https://{t}@github.com/o/r"), tyrosd_core::chainwire::MAX_STR);
+        assert!(!cmd.contains(secret), "chain scrub leaks {}...: {cmd}", &t[..6]);
     }
 }

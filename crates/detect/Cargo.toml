@@ -11,3 +11,8 @@ serde.workspace = true
 regex.workspace = true
 tyrosd-proto.workspace = true
 tyrosd-core.workspace = true
+
+# Test: real processes (only with `--lab` in a throw-away container as root, otherwise skipped)
+[[test]]
+name = "real_procs"
+harness = false

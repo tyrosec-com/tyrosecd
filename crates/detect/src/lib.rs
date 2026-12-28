@@ -103,6 +103,26 @@ fn docker_cli_plugin(exe: &str, parent_exe: Option<&str>) -> bool {
     matches!(parent_exe, Some("/usr/bin/docker" | "/bin/docker")) && plugin.is_match(exe) && !exe.contains("/../")
 }
 
+/// 0.9.22 (F6): `go run` / `go test` start the freshly built program from `/tmp/go-build<digits>/b001/exe/<name>` (or
+/// `/tmp/go-build<digits>/b001/<pkg>.test`). Not odd if the **direct parent** is the Go tool: its program is named `go`
+/// and is a system program (`trust::system_program_file`, like RB-1) - or, inside a container whose files the host cannot
+/// see, lies at a known Go install path. A program of the same name started by anything else (or by a renamed `go`) is still
+/// reported. `links` = [process, parent, ...] from `proc::links`.
+fn go_build_artifact(exe: &str, links: &[proc::Link], file_ok: &dyn Fn(&str) -> bool) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = R.get_or_init(|| Regex::new(r"^/tmp/go-build[0-9]{1,12}/b001/(?:exe/[A-Za-z0-9._-]{1,80}|[A-Za-z0-9._-]{1,80}\.test)$").unwrap());
+    if !r.is_match(exe) {
+        return false;
+    }
+    let Some(go) = links.get(1) else { return false };
+    if go.comm != "go" || base(&go.exe) != "go" || !trust::program_dir(&go.exe) {
+        return false;
+    }
+    const CONTAINER_GO: &[&str] = &["/usr/local/go/bin/go", "/usr/bin/go", "/usr/lib/go/bin/go", "/usr/local/bin/go"];
+    file_ok(&go.exe)
+        || (CONTAINER_GO.contains(&go.exe.as_str()) && links.iter().skip(2).any(|l| l.comm.starts_with("containerd-shim") || matches!(l.comm.as_str(), "runc" | "crun" | "conmon")))
+}
+
 /// typical mining pool ports
 /// (without 5555/6666/7777/9000 – legitimate services such as MinIO, Portainer, php-fpm often run there)
 const MINING_PORTS: &[u16] = &[3333, 3334, 3357, 4444, 14433, 14444, 20580, 45560, 45700];
@@ -683,6 +703,8 @@ pub fn on_exec(pid: u32) -> Option<Detection> {
     if let Some(why) = odd_exe(&p.exe, (!p.gone).then_some(pid as i32))
         .filter(|_| !runc_self_clone(&p.exe, &parents))
         .filter(|_| !docker_cli_plugin(&p.exe, parent_exe().as_deref()))
+        // Tester 0.9.22: never in web context - a web shell can run `go run` itself and would hide behind the real Go tool
+        .filter(|_| !(web_parent.is_none() && web_user.is_none() && p.exe.starts_with("/tmp/go-build") && go_build_artifact(&p.exe, &proc::links(p.pid, 12), &trust::system_program_file)))
     {
         // package management (verified program, process or ancestor) or the agent itself
         if !trust::installer_ancestor(anc, 16) && !trust::own_descendant(anc, 16) {
@@ -1523,6 +1545,42 @@ mod dbus_tests {
 
 #[cfg(test)]
 mod tests {
+    fn link(comm: &str, exe: &str) -> proc::Link {
+        proc::Link { comm: comm.into(), exe: exe.into(), cmdline: String::new() }
+    }
+
+    #[test]
+    fn go_build_artifacts_need_a_go_parent_from_a_system_path() {
+        let exe = "/tmp/go-build3047386514/b001/exe/generate_cert";
+        let ok = |_: &str| true;
+        let no = |_: &str| false;
+        let chain = |go: proc::Link| vec![link("generate_cert", exe), go, link("bash", "/usr/bin/bash")];
+        // evidence case (tenant 14, 26.12.2026): go run in a container /tmp
+        assert!(super::go_build_artifact(exe, &chain(link("go", "/usr/local/go/bin/go")), &ok));
+        assert!(super::go_build_artifact("/tmp/go-build1/b001/pkg.test", &chain(link("go", "/usr/bin/go")), &ok));
+        // the exemption is only for the odd_exe rule: the path is still odd
+        assert!(super::odd_exe(exe, None).is_some());
+        // counter-checks: same name from another parent, renamed go, go from /tmp, file not a system program, deeper/other paths
+        assert!(!super::go_build_artifact(exe, &chain(link("bash", "/usr/bin/bash")), &ok), "not started by go");
+        assert!(!super::go_build_artifact(exe, &chain(link("go", "/tmp/go")), &ok), "go from /tmp");
+        assert!(!super::go_build_artifact(exe, &chain(link("go", "/tmp/x/go")), &ok));
+        assert!(!super::go_build_artifact(exe, &chain(link("go", "/usr/bin/bash")), &ok), "comm forged, program is bash");
+        assert!(!super::go_build_artifact(exe, &chain(link("go", "/usr/local/go/bin/go")), &no), "host file check fails, no container");
+        assert!(!super::go_build_artifact(exe, &[link("generate_cert", exe)], &ok), "no parent");
+        assert!(!super::go_build_artifact(exe, &chain(link("go", "/home/u/go")), &ok), "go outside the program folders");
+        for bad in ["/tmp/go-build1/b001/exe/../../x", "/tmp/go-build1/b002/exe/x", "/tmp/go-buildx/b001/exe/x", "/tmp/go-build1/b001/exe/a/b", "/tmp/go-build1/b001/x",
+            "/var/tmp/go-build1/b001/exe/x", "/tmp/evil/go-build1/b001/exe/x", "/tmp/go-build1/b001/exe/x y"] {
+            assert!(!super::go_build_artifact(bad, &[link("x", bad), link("go", "/usr/bin/go")], &ok), "{bad}");
+        }
+        // container: the host cannot see the file, a Go install path with a container runtime above counts
+        let c = vec![link("generate_cert", exe), link("go", "/usr/local/go/bin/go"), link("bash", "/bin/bash"), link("containerd-shim", "/usr/bin/containerd-shim-runc-v2")];
+        assert!(super::go_build_artifact(exe, &c, &no));
+        let c2 = vec![link("generate_cert", exe), link("go", "/usr/local/go/bin/go"), link("bash", "/bin/bash")];
+        assert!(!super::go_build_artifact(exe, &c2, &no), "no container runtime above");
+        let c3 = vec![link("generate_cert", exe), link("go", "/opt/evil/go"), link("containerd-shim", "/x")];
+        assert!(!super::go_build_artifact(exe, &c3, &no), "unknown go path");
+    }
+
     use super::*;
 
     #[test]

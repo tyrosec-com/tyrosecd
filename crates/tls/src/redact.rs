@@ -359,7 +359,7 @@ mod tests {
             ("mail=max.muster@example.org", "max.muster"),
             ("mail=max.muster%40example.org", "max.muster"),
             ("sid=abcdef012345", "abcdef012345"),
-            ("x=ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD", "0123456789abcdefghijkl"), // guard:ok
+            ("x=ghp_fakefakefakefakefakefakefakefakefakefake", "fakefakefakefakefakefa"), // guard:ok
             ("api_key=AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"), // guard:ok
             ("pw%3Dsecret123", "secret123"),
         ] {

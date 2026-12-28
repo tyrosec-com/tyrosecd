@@ -60,6 +60,23 @@ fn ssh_origin(mut pid: i32) -> Option<String> {
     None
 }
 
+/// "Trusted chain: systemctl ← needrestart ← unattended-upgr" for a live process (exited links end the chain: fail open, no line)
+fn trusted_chain_line(pid: i32) -> Option<String> {
+    if pid <= 1 {
+        return None;
+    }
+    trusted_chain_text(&tyrosd_detect::proc::trusted_chain(pid as u32, 8))
+}
+
+fn trusted_chain_text(chain: &[String]) -> Option<String> {
+    if chain.len() < 2 {
+        return None;
+    }
+    // the separator must not be producible by a process name
+    let clean = |c: &String| c.chars().filter(|c| c.is_ascii_graphic()).take(32).collect::<String>();
+    Some(format!("\nTrusted chain: {}", chain.iter().take(8).map(clean).collect::<Vec<_>>().join(" ← ")))
+}
+
 /// "Last words" for the stop report: who stopped the agent. A signal from systemd (PID 1) means `systemctl stop`
 /// – then the matching command from the process memory of the last 30 seconds is named.
 pub fn stopped_by() -> String {
@@ -70,6 +87,11 @@ pub fn stopped_by() -> String {
             e.uid.map(|u| u.to_string()).unwrap_or_else(|| "?".into()));
         if chain.len() > 1 {
             s.push_str(&format!("\nProcess chain: {}", chain.join(" ← ")));
+        }
+        // 0.9.22 F3: the same chain with names vouched for by the program file (`?name` = not a system program of that name) –
+        // the central server relaxes a needrestart/package-manager restart only on this line, never on the plain names above
+        if let Some(t) = trusted_chain_line(e.pid) {
+            s.push_str(&t);
         }
         if let Some(ip) = ssh_origin(e.pid) {
             s.push_str(&format!("\nSSH session from {ip}"));
@@ -920,6 +942,37 @@ mod stop_tests {
         );
         assert!(maintenance_command(&[e(3, 1, "needrestart", "needrestart -r a")], own).is_some());
         assert_eq!(maintenance_command(&[e(4, own, "apt", "apt update")], own), None, "never the agent itself");
+    }
+
+    /// 0.9.22 F3: the stop report carries a chain whose names are vouched for by the program file; a forged name is `?name`
+    #[test]
+    fn trusted_chain_line_marks_forged_names() {
+        use tyrosd_detect::proc::{trusted_names, Link};
+        let l = |comm: &str, exe: &str, cmd: &str| Link { comm: comm.into(), exe: exe.into(), cmdline: cmd.into() };
+        let sys = |p: &str| p.starts_with("/usr/bin/") || p.starts_with("/usr/sbin/") || p.starts_with("/bin/");
+        // the real maintenance run: systemctl <- needrestart (perl script) <- unattended-upgr (python script)
+        let real = vec![
+            l("systemctl", "/usr/bin/systemctl", "systemctl restart tyrosecd.service"),
+            l("needrestart", "/usr/bin/perl", "/usr/bin/perl /usr/sbin/needrestart -r a"),
+            l("unattended-upgr", "/usr/bin/python3.12", "/usr/bin/python3 /usr/bin/unattended-upgrade"),
+        ];
+        let t = trusted_chain_text(&trusted_names(&real, &sys)).unwrap();
+        assert_eq!(t, "\nTrusted chain: systemctl ← needrestart ← unattended-upgr");
+        // a copy of bash in /tmp named needrestart: not a system program, so `?needrestart`
+        let fake = vec![
+            l("systemctl", "/usr/bin/systemctl", "systemctl restart tyrosecd.service"),
+            l("needrestart", "/tmp/needrestart", "/tmp/needrestart"),
+            l("unattended-upgr", "/tmp/x/unattended-upgr", "./unattended-upgr"),
+        ];
+        let t = trusted_chain_text(&trusted_names(&fake, &sys)).unwrap();
+        assert_eq!(t, "\nTrusted chain: systemctl ← ?needrestart ← ?unattended-upgr");
+        // a perl one-liner under the script name does not vouch either
+        let inline = vec![l("systemctl", "/usr/bin/systemctl", "x"), l("needrestart", "/usr/bin/perl", "perl -e system('x')")];
+        assert_eq!(trusted_chain_text(&trusted_names(&inline, &sys)).unwrap(), "\nTrusted chain: systemctl ← ?needrestart");
+        // exited process / separator tricks
+        assert_eq!(trusted_chain_text(&["systemctl".to_string()]), None);
+        let t = trusted_chain_text(&["a ← b".to_string(), "x".to_string()]).unwrap();
+        assert_eq!(t.matches('←').count(), 1, "{t}");
     }
 
     #[test]

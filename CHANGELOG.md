@@ -3,6 +3,34 @@
 Each version listed here corresponds exactly to the Git tag `v<version>` and to the signed binary under
 `https://get.tyrosec.com/releases/<version>/` (rebuild: [VERIFY.md](VERIFY.md)).
 
+## 0.9.22
+False-alarm fixes; no detection became weaker for real attacks. No new message and no new setting: every new field is additive text, an older central server or an older agent keeps the old behaviour (nothing is relaxed without the new evidence).
+- `recon_burst` (web context): harmless system queries (`uname`, `lsb_release`, `hostname`, `lscpu`, `lsblk`, `timedatectl`, OS/kernel/CPU files, ...) no longer
+  report on their own. A report needs at least one other discovery verb (`id`, `whoami`, `/etc/passwd`, `/etc/shadow`, network listings, `find -perm`, ...)
+  plus one more different verb; `id; uname -a` from a web server chain is still critical. Outside the web context the rule is unchanged.
+- `odd_exe`: programs that `go run` / `go test` start from `/tmp/go-build<n>/b001/exe/<name>` (or `<pkg>.test`) are no longer reported, but only when the
+  direct parent is the Go tool from a system path (program named `go`, root-owned, not writable by others; in a container a known Go install path below a
+  container runtime). The same name started by any other process is still reported.
+- `webshell_written`: outside the web folders (download or page in /tmp, container overlay /tmp) the checkout-skimmer pattern alone (`skimmer_form_harvest`) is
+  `medium` instead of `high`. Any other pattern (PHP tag patterns, eval/decoders, exec of request input, known shells, other skimmer rules) and shop-like
+  paths stay `high`; files in web folders stay `critical`.
+- Fewer repeated hints: the catch-all hint of `web_sensitive_file_served` ("Application answers every address with HTTP 200 (catch-all)") is sent once per website and day instead of once per hour. The detection itself is unchanged: it still works from the log alone (no request of the agent), and a real file of another size on the same website is still reported as before.
+- Test data of the redaction (core, detect, tls) now uses clearly invented placeholder values (`fakefake...`) instead of values that look like real credentials, so public secret scanners stay quiet. The redaction rules are unchanged.
+- Docker/Podman image layers (F4): a file event below `/var/lib/docker/overlay2/<id>/diff/` or `/var/lib/containers/storage/overlay/<id>/diff/` carries the note `layer_new` when the layer
+  directory itself was created less than 30 minutes ago (birth time of the directory, one `statx`; a container's writable layer - `<id>-init` next to it or a `merged` folder - never counts).
+  The central server then reports `container_layer_new` (info, once per layer and hour) instead of a critical `binary_changed` for an image pull or rebuild, but only when the writer is unknown or a container tool (`dockerd`, `podman`, ...) whose program file lies in a system folder. A change in an existing layer, a path
+  that only looks similar, any other container type, an unknown birth time and an older agent stay critical.
+- Stop report (F3): a new line `Trusted chain: systemctl <- needrestart <- unattended-upgr` names the parents of the stopping process with names vouched for by the program file (`?name` = not a
+  system program of that name; forged names never count). The central server lowers an agent restart by `needrestart` under a package manager to info only with this line, package activity (events marked `pkg`)
+  in the 30 minutes before, a root `systemctl restart` and the agent running again within 60 seconds; otherwise it stays medium as before.
+- Central server side (F2, needs the central server to be updated, no agent change): a change of a resource drop-in `tyrosecd.service.d/*.conf` from an SSH session is no longer critical when the content only sets
+  resource limits above a safe floor (MemoryMax >= 128M, CPUQuota >= 50 %, TasksMax >= 64, ...): info for a source that logged in before, medium for a new source; protection-relevant content or an unclear chain stays critical.
+
+- Verification note: the placeholder values of the redaction tests that imitate payment-provider keys (`sk_live_…`, `rk_live_…`) were shortened
+  from 24 to 20 characters in this published source (the redaction recognises them from 16 characters) so that public secret scanners do not take the
+  invented values for real keys. The released binary was built before this change, so the two test-data files (`crates/core/testdata/chain-redact-v1.json`,
+  `crates/core/tests/redact_corpus.rs`) differ and `verify.sh` will report a different hash for 0.9.22; nothing else differs.
+
 ## 0.9.21
 Attack map data, session course, TLS findings and new detection checks. Strand A (data for the attack map): web traffic per website, packet counters, SSH session course, inventory additions. Every new part can be switched off on its own
 and fails open (a missing tool, permission or format never stops the agent); the new messages are additive (an older central server ignores them).

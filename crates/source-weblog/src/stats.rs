@@ -672,7 +672,8 @@ mod tests {
     fn sums_are_equal() {
         let now = 1_766_311_200 + 100;
         assert_eq!(1_766_311_200 % 300, 0);
-        let mut c = Collector::new(1_766_311_200 - 100);
+        // no CPU guard here (a loaded test host could trip the 3 % guard and make the counts lower bounds): this test is about the sums
+        let mut c = Collector::with_budget(1_766_311_200 - 100, 1_000_000, 1_000_000_000_000_000);
         let mut n = 0u64;
         let lines = [
             ("a.lab", "GET", "/", 200, Some("https://www.google.com/")),

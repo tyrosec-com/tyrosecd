@@ -120,7 +120,7 @@ mod tests {
         clean("ngrok authtoken 2abcdefghij1234567890ABCDE_1234567890abcdefghij1234567", "2abcdefghij");
         clean("ngrok config add-authtoken SECRETVALUE123", "SECRETVALUE123");
         clean("sh -c TS_AUTHKEY=tskey-auth-xxxxxxxxxxxx tailscaled", "xxxxxxxxxxxx");
-        clean("GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789 run.sh", "ghp_abcdefghij"); // guard:ok
+        clean("GITHUB_TOKEN=ghp_fakefakefakefakefakefakefakefakefake run.sh", "ghp_fakefakefa"); // guard:ok
         clean("git clone https://user:SECRETPASS@example.com/r.git", "SECRETPASS");
         clean("RUNNER_TOKEN=glrt-abcdefghij12345 gitlab-runner run", "glrt-abcdefghij12345");
         clean("curl -H 'Authorization: Bearer x' --token tskey-client-abcdefgh12345", "tskey-client");

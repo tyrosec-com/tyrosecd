@@ -7,14 +7,14 @@ use tyrosd_core::chainwire::{normalize, parse, scrub, scrub_file, scrub_path, MA
 #[test]
 fn request_paths_lose_parameters_query_and_secret_looking_segments() {
     for (p, bad) in [
-        ("/a.php;jsessionid=Geheim99", "Geheim99"),
-        ("/a.php%3Ftoken=Geheim99", "Geheim99"),
-        ("/a.php\u{ff1f}token=Geheim99", "Geheim99"),
-        ("/x;token=Geheim99/y.php", "Geheim99"),
-        ("/a.php#access_token=Geheim99", "Geheim99"),
-        ("/a/Geheim99token0123456789abcdef/x.php", "Geheim99token0123456789abcdef"),
+        ("/a.php;jsessionid=fakefakefake", "fakefakefake"),
+        ("/a.php%3Ftoken=fakefakefake", "fakefakefake"),
+        ("/a.php\u{ff1f}token=fakefakefake", "fakefakefake"),
+        ("/x;token=fakefakefake/y.php", "fakefakefake"),
+        ("/a.php#access_token=fakefakefake", "fakefakefake"),
+        ("/a/Fakefake99token0123456789abcdef/x.php", "Fakefake99token0123456789abcdef"),
         ("/reset/AbCdEfGh0123456789IjKlMnOp", "AbCdEfGh0123456789IjKlMnOp"),
-        ("/a\u{200b}.php?x=Geheim99", "Geheim99"),
+        ("/a\u{200b}.php?x=fakefakefake", "fakefakefake"),
     ] {
         let o = scrub_path(p);
         assert!(!o.contains(bad), "`{p}` -> `{o}`");
@@ -31,8 +31,8 @@ fn request_paths_lose_parameters_query_and_secret_looking_segments() {
 #[test]
 fn file_names_keep_their_look_but_not_their_secrets() {
     assert_eq!(scrub_file("/var/www/html/uploads/a8F3k2Zq9XwL5mP1bC7dE4g.php", 300), "/var/www/html/uploads/a8F3k2Zq9XwL5mP1bC7dE4g.php");
-    assert!(!scrub_file("/home/u/.mysql_password=Geheim99", 300).contains("Geheim99"));
-    assert!(!scrub_file("/tmp/https://u:Geheim99@h/x", 300).contains("Geheim99"));
+    assert!(!scrub_file("/home/u/.mysql_password=fakefakefake", 300).contains("fakefakefake"));
+    assert!(!scrub_file("/tmp/https://u:fakefakefake@h/x", 300).contains("fakefakefake"));
     // 40 characters and more of such a word are masked whatever it is
     assert!(!scrub_file(&format!("/tmp/{}.php", "aB3".repeat(20)), 300).contains(&"aB3".repeat(20)));
 }
@@ -40,8 +40,8 @@ fn file_names_keep_their_look_but_not_their_secrets() {
 #[test]
 fn a_long_hostile_text_is_cut_before_the_patterns_and_is_fast() {
     // a secret behind the first 1200 characters is cut, not found by luck
-    let s = format!("{} --password Geheim99", "a ".repeat(700));
-    assert!(!scrub(&s, MAX_STR).contains("Geheim99"));
+    let s = format!("{} --password fakefakefake", "a ".repeat(700));
+    assert!(!scrub(&s, MAX_STR).contains("fakefakefake"));
     let inputs = vec![
         format!("mysql {}", "- p ".repeat(300)),
         format!("curl {}", " -u a".repeat(240)),

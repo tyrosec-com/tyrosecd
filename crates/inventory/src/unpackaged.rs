@@ -768,7 +768,20 @@ mod tests {
             return; // no /bin/sh to copy (exotic build container): nothing to test
         }
         let home = d.join("solr-9.7.0").to_string_lossy().into_owned();
-        let mut child = std::process::Command::new(&java).args(["-c", "sleep 5", &format!("-Dsolr.install.dir={home}")]).spawn().unwrap();
+        // a parallel test may fork while the copy is still open for writing in this process: the exec then fails with ETXTBSY (os error 26); try again
+        let mut child = {
+            let mut tries = 0;
+            loop {
+                match std::process::Command::new(&java).args(["-c", "sleep 5", &format!("-Dsolr.install.dir={home}")]).spawn() {
+                    Ok(c) => break c,
+                    Err(e) if e.raw_os_error() == Some(26) && tries < 40 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => panic!("spawn: {e}"),
+                }
+            }
+        };
         std::thread::sleep(std::time::Duration::from_millis(300));
         let found = service_homes();
         let _ = child.kill();

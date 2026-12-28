@@ -92,6 +92,21 @@ pub fn scan_file(path: &str) -> Vec<&'static str> {
     hits
 }
 
+/// 0.9.22 (F5): severity of a hit outside the web folders (`web` = false, e.g. a download in /tmp or in a container's
+/// overlay /tmp). Nobody serves or runs such a file, so the checkout-skimmer pattern alone (`skimmer_form_harvest`: the
+/// words "checkout"/"payment" near a fetch to an address - a documentation page matches it) is only `medium`. Every other
+/// hit (PHP tag patterns, eval/decoder, exec of request input, known shells, other skimmer rules ...) stays `high`, and so
+/// does a path that looks like a shop (`shop`, `checkout`, `magento`, `woocommerce`, `prestashop`, `opencart`).
+pub fn severity_outside_web(path: &str, hits: &[&str]) -> &'static str {
+    let l = path.to_ascii_lowercase();
+    let shop = ["shop", "checkout", "magento", "woocommerce", "prestashop", "opencart", "shopware", "cart"].iter().any(|k| l.contains(k));
+    if !shop && !hits.is_empty() && hits.iter().all(|h| *h == "skimmer_form_harvest") {
+        "medium"
+    } else {
+        "high"
+    }
+}
+
 /// 0.9.19: `.html`/`.htm` file that cannot run code: no PHP tag in the content, no further executable extension in the
 /// name (`x.php.html`: Apache's `AddHandler` runs any name with `.php` in it) and no `.htaccess` in the folder chain that
 /// lets the web server run `.html` as PHP (`AddType`/`AddHandler` with php and html/htm). Everything else keeps the
@@ -594,6 +609,34 @@ mod skimmer_tests {
         assert_eq!(super::nextcloud_root(&f.to_string_lossy()).as_deref(), Some(root.as_path()));
         assert!(super::nextcloud_root("/var/www/shop/js/x.js").is_none());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn download_in_tmp_with_only_the_checkout_pattern_is_medium() {
+        // evidence (tenant 14, 26.12.2026): curl wrote a documentation page into the overlay /tmp of a container
+        let page = b"<html><body>Checkout guide: payment flow. See fetch('https://docs.example.org/api') for the details</body></html>";
+        let hits = scan_bytes(page, false, true);
+        assert_eq!(hits, vec!["skimmer_form_harvest"]);
+        let p = "/var/lib/docker/overlay2/0123abcd/diff/tmp/tmp.XyZ12345/doc/i.html";
+        assert_eq!(severity_outside_web(p, &hits), "medium");
+        assert_eq!(severity_outside_web("/tmp/i.html", &hits), "medium");
+        // real skimmer on a shop path outside the usual webroot, and any other pattern, stay high
+        assert_eq!(severity_outside_web("/srv/magento2/pub/i.html", &hits), "high");
+        assert_eq!(severity_outside_web("/opt/shop/x.js", &hits), "high");
+        assert_eq!(severity_outside_web(p, &["skimmer_form_harvest", "skimmer_exfil"]), "high");
+        assert_eq!(severity_outside_web(p, &[]), "high");
+        // web shell features in /tmp stay high, also together with the checkout words
+        for shell in [&b"<?php eval(base64_decode($_POST['x']));"[..], b"<?php system($_GET['c']);", b"<?php assert($_REQUEST['a']);",
+            b"<?php preg_replace('/x/e', $_POST['y'], 'x');", b"<?php passthru($_POST['c']); // checkout fetch('https://a.example/')"] {
+            let h = scan_bytes(shell, true, true);
+            assert!(!h.is_empty(), "{}", String::from_utf8_lossy(shell));
+            assert_eq!(severity_outside_web("/tmp/tmp.X/doc/i.php", &h), "high", "{}", String::from_utf8_lossy(shell));
+        }
+        // a PHP tag file with the harvest words: the PHP rules do not match, but the file is never treated as an HTML page only
+        // when other hits exist; the scan itself is unchanged
+        let h = scan_bytes(b"<?php eval(base64_decode($x)); /* checkout fetch('https://a.example/') */", true, true);
+        assert!(h.contains(&"eval_decode"));
+        assert_eq!(severity_outside_web("/tmp/x.php", &h), "high");
     }
 
     #[test]
